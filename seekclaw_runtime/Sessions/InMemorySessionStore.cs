@@ -11,6 +11,7 @@ namespace SeekClaw.Runtime.Sessions;
 public sealed class InMemorySessionStore : ISessionStore
 {
     private readonly ConcurrentDictionary<string, AgentSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private long _nextMessageId;
 
     public AgentSession Create(
         WorkspaceInfo workspace,
@@ -41,11 +42,13 @@ public sealed class InMemorySessionStore : ISessionStore
         return session;
     }
 
-    public void Append(AgentSession session, ChatMessage message)
+    public void Append(AgentSession session, ChatMessage message, bool suggestInputTitle = true)
     {
         lock (session)
         {
             session.Messages.Add(message);
+            session.MessageIds.Add(Interlocked.Increment(ref _nextMessageId));
+            if (message.Role == ChatRole.User) session.Header.HasStarted = true;
             session.Header.UpdatedAt = DateTimeOffset.UtcNow;
         }
     }
@@ -63,6 +66,23 @@ public sealed class InMemorySessionStore : ISessionStore
         }
     }
 
+    public SessionModelContext ReadModelContext(AgentSession session)
+    {
+        lock (session)
+            return Owns(session) ? session.ModelContext : SessionModelContext.Empty;
+    }
+
+    public void SaveModelContext(AgentSession session, SessionModelContext state)
+    {
+        var snapshot = state.Snapshot();
+        lock (session)
+        {
+            if (Owns(session)) session.ModelContext = snapshot;
+        }
+    }
+
+    private bool Owns(AgentSession session) => ReferenceEquals(_sessions.GetValueOrDefault(session.Header.Id), session);
+
     public void ReplaceHistory(AgentSession session, IReadOnlyList<ChatMessage> messages)
     {
         lock (session)
@@ -70,6 +90,10 @@ public sealed class InMemorySessionStore : ISessionStore
             var snapshot = messages.ToArray();
             session.Messages.Clear();
             session.Messages.AddRange(snapshot);
+            session.MessageIds.Clear();
+            for (var index = 0; index < snapshot.Length; index++)
+                session.MessageIds.Add(Interlocked.Increment(ref _nextMessageId));
+            session.ModelContext = SessionModelContext.Empty;
             session.ContextCheckpoint = null;
             session.Header.UpdatedAt = DateTimeOffset.UtcNow;
         }
@@ -81,12 +105,15 @@ public sealed class InMemorySessionStore : ISessionStore
             ?? throw new KeyNotFoundException($"Session {sourceSessionId} not found.");
         var forked = Create(workspace, source.Header.ReasoningLevel, source.Header.NetworkEnabled,
             modelRef: source.Header.ModelRef);
+        forked.Header.HasStarted = source.Header.HasStarted;
         forked.Header.Title = title ?? source.Header.Title;
         forked.Header.TitleSource = "manual";
         lock (source)
         {
             var count = keepMessageCount > 0 ? Math.Min(keepMessageCount, source.Messages.Count) : source.Messages.Count;
             forked.Messages.AddRange(source.Messages.Take(count));
+            for (var index = 0; index < count; index++)
+                forked.MessageIds.Add(Interlocked.Increment(ref _nextMessageId));
             if (source.ContextCheckpoint is { } checkpoint && checkpoint.CoveredMessageCount <= count)
                 forked.ContextCheckpoint = checkpoint;
         }
@@ -98,6 +125,10 @@ public sealed class InMemorySessionStore : ISessionStore
 
     public AgentSession? LoadLatest(WorkspaceInfo workspace)
         => _sessions.Values.Where(s => s.Header.ParentSessionId is null).MaxBy(s => s.Header.UpdatedAt);
+
+    public IReadOnlySet<string> ObservedModelRefs() => _sessions.Values.Select(session => session.Header)
+        .Where(header => header.HasStarted).Select(header => header.ModelRef).OfType<string>()
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     public IReadOnlyList<SessionHeader> List(WorkspaceInfo workspace, bool includeArchived = false)
         => _sessions.Values
@@ -113,6 +144,9 @@ public sealed class InMemorySessionStore : ISessionStore
             var count = Math.Max(0, keepMessageCount);
             if (count >= session.Messages.Count) return;
             session.Messages.RemoveRange(count, session.Messages.Count - count);
+            if (count < session.MessageIds.Count)
+                session.MessageIds.RemoveRange(count, session.MessageIds.Count - count);
+            session.ModelContext = SessionModelContext.Empty;
             if (session.ContextCheckpoint is { } checkpoint && checkpoint.CoveredMessageCount > count)
                 session.ContextCheckpoint = null;
             session.Header.UpdatedAt = DateTimeOffset.UtcNow;
@@ -128,7 +162,9 @@ public sealed class InMemorySessionStore : ISessionStore
         bool? networkEnabled = null,
         string? modelRef = null,
         bool clearModelRef = false,
-        bool setModelRefIfMissing = false)
+        bool setModelRefIfMissing = false,
+        bool markStarted = false,
+        bool setReasoningLevelOnlyWhenBinding = false)
     {
         if (!_sessions.TryGetValue(sessionId, out var session))
             throw new KeyNotFoundException($"Session {sessionId} not found.");
@@ -138,10 +174,13 @@ public sealed class InMemorySessionStore : ISessionStore
             session.Header.TitleSource = "manual";
         }
         if (archived.HasValue) session.Header.Archived = archived.Value;
-        if (reasoningLevel.HasValue) session.Header.ReasoningLevel = reasoningLevel.Value;
+        if (markStarted) session.Header.HasStarted = true;
         if (networkEnabled.HasValue) session.Header.NetworkEnabled = networkEnabled.Value;
         lock (session)
         {
+            var bindingNewModel = modelRef is not null && session.Header.ModelRef is null;
+            if (reasoningLevel.HasValue && (!setReasoningLevelOnlyWhenBinding || bindingNewModel))
+                session.Header.ReasoningLevel = reasoningLevel.Value;
             if ((modelRef is not null || clearModelRef) && (!setModelRefIfMissing || session.Header.ModelRef is null))
                 session.Header.ModelRef = modelRef;
         }

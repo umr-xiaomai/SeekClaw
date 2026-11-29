@@ -14,7 +14,6 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import type { ChatMessage, ConversationWidget, SubAgentActivity } from '../types'
 import { formatMessageTime } from '../app-helpers'
 import type { ToolDiffPreview } from '../conversation-diffs'
-import ImagePreviewDialog from './ImagePreviewDialog.vue'
 import MessageAttachments from './MessageAttachments.vue'
 import ToolActivityList from './ToolActivityList.vue'
 import ConversationWidgets from './ConversationWidgets.vue'
@@ -74,7 +73,6 @@ const emit = defineEmits<{
 }>()
 
 const systemOpen = ref(false)
-const preview = ref<{ src: string; name: string } | null>(null)
 const isCopied = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -116,15 +114,6 @@ const systemBody = computed(() => {
   const marker = content.indexOf('\n')
   return marker >= 0 ? content.slice(marker + 1).trim() : ''
 })
-
-function imageUrl(id: string): string | undefined {
-  return props.imageSources[id]
-}
-
-function previewImage(id: string, name: string): void {
-  const src = imageUrl(id)
-  if (src) preview.value = { src, name }
-}
 
 interface TextPart {
   type: 'text' | 'link'
@@ -263,14 +252,12 @@ const isVisible = computed(() => {
           <span>任务指令</span>
         </summary>
         <div class="task-prompt-body">
-          <MessageAttachments :files="message.files" :images="message.images" :image-sources="imageSources"
-            @preview-image="previewImage" />
+          <MessageAttachments :files="message.files" :images="message.images" :image-sources="imageSources" />
           <div v-if="message.content" class="task-prompt-text">{{ message.content }}</div>
         </div>
       </details>
       <div v-else class="user-message-stack">
-        <MessageAttachments :files="message.files" :images="message.images" :image-sources="imageSources"
-          @preview-image="previewImage" />
+        <MessageAttachments :files="message.files" :images="message.images" :image-sources="imageSources" />
         <div v-if="message.content" class="user-bubble">{{ message.content }}</div>
         <footer v-if="!streaming && !readOnly" class="user-footer" :class="{ active: isCopied }">
           <span v-if="message.createdAt" class="message-time">
@@ -333,7 +320,6 @@ const isVisible = computed(() => {
     </div>
   </article>
 
-  <ImagePreviewDialog :src="preview?.src" :name="preview?.name" @close="preview = null" />
 </template>
 
 <style scoped>
@@ -426,7 +412,7 @@ const isVisible = computed(() => {
 .system-card-text {
   margin: 0;
   color: var(--text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.6;
   white-space: pre-wrap;
@@ -574,7 +560,7 @@ const isVisible = computed(() => {
 .message.is-intermediate { margin-bottom: 16px; }
 .message.is-progress { margin: 3px 0; }
 .message.is-progress:has(.markdown-body) { margin: 8px 0 4px; }
-.is-progress .assistant-message { font-size: 14px; line-height: 1.68; }
+.is-progress .assistant-message { font-size: var(--text-base); line-height: var(--leading-prose); }
 
 .model-error-card {
   display: flex;

@@ -20,6 +20,8 @@ export interface ThreadActionsContext {
   reconnectDaemon: () => Promise<void>
 }
 
+type TaskIdentity = Pick<ThreadItem, 'id' | 'sessionId' | 'projectId'>
+
 export function createThreadActions(context: ThreadActionsContext) {
   const {
     projects,
@@ -35,6 +37,7 @@ export function createThreadActions(context: ThreadActionsContext) {
     refreshProjectSessions,
     reconnectDaemon
   } = context
+  const pendingArchiveActions = new Set<string>()
 
   function chooseAfterRemoval(projectId?: string): void {
     // The selected task is about to change; stale session reads must not update
@@ -70,17 +73,40 @@ export function createThreadActions(context: ThreadActionsContext) {
     if (activeThreadId.value === thread.id) chooseAfterRemoval(project?.id)
   }
 
-  async function restoreTask(thread: ThreadItem): Promise<void> {
+  function findCurrentTask(target: TaskIdentity): ThreadItem | undefined {
+    return threads.value.find((thread) =>
+      thread.id === target.id && thread.sessionId === target.sessionId && thread.projectId === target.projectId)
+  }
+
+  function getArchivedTask(target: TaskIdentity) {
+    const thread = findCurrentTask(target)
+    if (!thread?.archived || thread.running || pendingArchiveActions.has(thread.id)) return
     const project = projects.value.find((item) => item.id === thread.projectId)
-    if ((thread.projectId && !project) || !thread.sessionId || thread.running) return
-    await window.seekclaw.daemon.request('session.archive', {
-      id: thread.sessionId,
-      ...sessionScope(thread, project),
-      archived: false
-    })
-    thread.archived = false
-    thread.updatedAt = Date.now()
-    taskSettingsThreadId.value = ''
+    if (thread.projectId && !project) return
+    return { thread, project }
+  }
+
+  async function restoreTask(target: ThreadItem): Promise<void> {
+    const current = getArchivedTask(target)
+    if (!current?.thread.sessionId) return
+    const { thread, project } = current
+    const { id, sessionId, projectId } = thread
+    pendingArchiveActions.add(id)
+    try {
+      await window.seekclaw.daemon.request('session.archive', {
+        id: sessionId,
+        ...sessionScope(thread, project),
+        archived: false
+      })
+      const restored = findCurrentTask({ id, sessionId, projectId })
+      if (restored) {
+        restored.archived = false
+        restored.updatedAt = Date.now()
+      }
+      taskSettingsThreadId.value = ''
+    } finally {
+      pendingArchiveActions.delete(id)
+    }
   }
 
   async function archiveProjectTasks(project: ProjectItem): Promise<void> {
@@ -134,89 +160,14 @@ export function createThreadActions(context: ThreadActionsContext) {
     if (activeAffected) chooseAfterRemoval()
   }
 
-  async function deleteTask(thread: ThreadItem): Promise<void> {
-    const project = projects.value.find((item) => item.id === thread.projectId)
-    if ((thread.projectId && !project) || thread.running) return
-    if (!await confirmAction({
-      title: '删除任务',
-      message: `永久删除任务“${thread.title}”？此操作无法撤销。`,
-      confirmLabel: '永久删除',
-      danger: true
-    })) return
-    if (thread.sessionId) {
-      await window.seekclaw.daemon.request('session.delete', {
-        id: thread.sessionId,
-        ...sessionScope(thread, project)
-      })
-    }
-    clearTaskDraft(thread.id)
-    threads.value = threads.value.filter((item) => item.id !== thread.id)
-    taskSettingsThreadId.value = ''
-    if (activeThreadId.value === thread.id) chooseAfterRemoval(project?.id)
-  }
-
-  async function deleteGlobalTasks(): Promise<void> {
-    const targets = threads.value.filter((thread) => !thread.projectId)
-    if (targets.length === 0 || targets.some((thread) => thread.running)) return
-    if (!await confirmAction({
-      title: '删除全部任务',
-      message: `永久删除全部 ${targets.length} 个任务？此操作无法撤销。`,
-      confirmLabel: '全部删除',
-      danger: true
-    })) return
-
-    const activeAffected = targets.some((thread) => thread.id === activeThreadId.value)
-    for (const thread of targets) {
+  async function removeArchivedTask(target: TaskIdentity): Promise<boolean> {
+    // Confirmation and earlier deletes in a batch can outlive the archived state.
+    const current = getArchivedTask(target)
+    if (!current) return false
+    const { thread, project } = current
+    pendingArchiveActions.add(thread.id)
+    try {
       if (thread.sessionId) {
-        await window.seekclaw.daemon.request('session.delete', { id: thread.sessionId, global: true })
-      }
-      clearTaskDraft(thread.id)
-      threads.value = threads.value.filter((item) => item.id !== thread.id)
-    }
-    taskSettingsThreadId.value = ''
-    if (activeAffected) chooseAfterRemoval()
-  }
-
-  async function deleteProjectTasks(project: ProjectItem): Promise<void> {
-    if (!project.loaded) await refreshProjectSessions(project).catch(() => undefined)
-    const targets = threads.value.filter((thread) => thread.projectId === project.id)
-    if (targets.length === 0 || targets.some((thread) => thread.running)) return
-    if (!await confirmAction({
-      title: '删除所有会话',
-      message: `永久删除项目“${project.name}”的全部 ${targets.length} 个会话？此操作无法撤销。`,
-      confirmLabel: '全部删除',
-      danger: true
-    })) return
-
-    const activeAffected = targets.some((thread) => thread.id === activeThreadId.value)
-    for (const thread of targets) {
-      if (thread.sessionId) {
-        await window.seekclaw.daemon.request('session.delete', {
-          id: thread.sessionId,
-          workspace: project.path
-        })
-      }
-      clearTaskDraft(thread.id)
-      threads.value = threads.value.filter((item) => item.id !== thread.id)
-    }
-    taskSettingsThreadId.value = ''
-    if (activeAffected) chooseAfterRemoval(project.id)
-  }
-
-  async function deleteArchivedTasks(): Promise<void> {
-    const targets = threads.value.filter((thread) => thread.archived)
-    if (targets.length === 0 || targets.some((thread) => thread.running)) return
-    if (!await confirmAction({
-      title: '清空已归档任务',
-      message: `永久删除全部 ${targets.length} 个已归档任务？此操作无法撤销。`,
-      confirmLabel: '全部删除',
-      danger: true
-    })) return
-
-    const activeAffected = targets.some((thread) => thread.id === activeThreadId.value)
-    for (const thread of targets) {
-      const project = projects.value.find((item) => item.id === thread.projectId)
-      if (thread.sessionId && (project || !thread.projectId)) {
         await window.seekclaw.daemon.request('session.delete', {
           id: thread.sessionId,
           ...sessionScope(thread, project)
@@ -224,12 +175,49 @@ export function createThreadActions(context: ThreadActionsContext) {
       }
       clearTaskDraft(thread.id)
       threads.value = threads.value.filter((item) => item.id !== thread.id)
+      if (taskSettingsThreadId.value === thread.id) taskSettingsThreadId.value = ''
+      return true
+    } finally {
+      pendingArchiveActions.delete(thread.id)
     }
-    taskSettingsThreadId.value = ''
-    if (activeAffected) {
-      activeThreadId.value = ''
-      const project = projects.value.find((project) => project.id === selectedProjectId.value)
-      chooseAfterRemoval(project?.id)
+  }
+
+  async function deleteTask(thread: ThreadItem): Promise<void> {
+    const { id, sessionId, projectId } = thread
+    const target = { id, sessionId, projectId }
+    const current = getArchivedTask(target)
+    if (!current) return
+    if (!await confirmAction({
+      title: '删除任务',
+      message: `永久删除任务“${current.thread.title}”？此操作无法撤销。`,
+      confirmLabel: '永久删除',
+      danger: true
+    })) return
+    if (await removeArchivedTask(target) && activeThreadId.value === id) chooseAfterRemoval(projectId)
+  }
+
+  async function deleteArchivedTasks(): Promise<void> {
+    const archived = threads.value.filter((thread) => thread.archived)
+    if (archived.length === 0 || archived.some((thread) => thread.running)) return
+    const targets = archived.map(({ id, sessionId, projectId }) => ({ id, sessionId, projectId }))
+    if (!await confirmAction({
+      title: '清空已归档任务',
+      message: `永久删除全部 ${targets.length} 个已归档任务？此操作无法撤销。`,
+      confirmLabel: '全部删除',
+      danger: true
+    })) return
+
+    let removedActiveId: string | undefined
+    try {
+      for (const target of targets) {
+        if (await removeArchivedTask(target) && target.id === activeThreadId.value) removedActiveId = target.id
+      }
+    } finally {
+      if (removedActiveId && activeThreadId.value === removedActiveId) {
+        activeThreadId.value = ''
+        const project = projects.value.find((item) => item.id === selectedProjectId.value)
+        chooseAfterRemoval(project?.id)
+      }
     }
   }
 
@@ -286,8 +274,6 @@ export function createThreadActions(context: ThreadActionsContext) {
     archiveProjectTasks,
     archiveGlobalTasks,
     deleteTask,
-    deleteGlobalTasks,
-    deleteProjectTasks,
     deleteArchivedTasks,
     deleteProject
   }

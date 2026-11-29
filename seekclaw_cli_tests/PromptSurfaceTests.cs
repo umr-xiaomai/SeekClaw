@@ -5,17 +5,16 @@ namespace SeekClaw.Cli.Tests;
 public sealed class PromptSurfaceTests
 {
     [Fact]
-    public void HistoryReplay_RewrapsMultilinePromptWithoutLosingTextOrIndent()
+    public void SubmittedMultilinePrompt_WrapsAtCommitWidthWithIndentAndIsTakenOnce()
     {
         var history = new TerminalHistory();
-        history.AddPrompt("甲乙丙丁戊己\r\nsecond line", 24);
-        history.TakeDraw(24);
+        history.AddPrompt("甲乙丙丁戊己\r\nsecond line", 8, CliPalette.Default);
 
-        var replay = history.TakeDraw(8, replay: true);
-        var text = replay.Rows.Select(Ansi.StripStyles).Select(row => row.TrimEnd());
+        var rows = history.TakePending();
+        var text = rows.Select(Ansi.StripStyles).Select(row => row.TrimEnd());
 
         Assert.Equal(["", "› 甲乙丙丁", "  戊己", "  second l", "  ine", ""], text);
-        Assert.All(replay.Rows, row => Assert.InRange(Ansi.VisibleLength(row), 0, 10));
-        Assert.Empty(history.TakeDraw(8).Rows);
+        Assert.All(rows, row => Assert.InRange(Ansi.VisibleLength(row), 0, 10));
+        Assert.Empty(history.TakePending());
     }
 }

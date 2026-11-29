@@ -39,6 +39,9 @@ const api: DesktopApi = {
     }
   },
   notify: (title, body) => ipcRenderer.invoke('app:notify', title, body),
+  usage: {
+    dashboard: query => ipcRenderer.invoke('usage:dashboard', toIpcPayload(query))
+  },
   project: {
     openTerminal: (path) => ipcRenderer.invoke('project:open-terminal', path),
     gitOverview: (path) => ipcRenderer.invoke('project:git-overview', path),

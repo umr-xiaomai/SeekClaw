@@ -27,6 +27,7 @@ describe('task title editing', () => {
   it('preserves workspace and lifecycle controls in the normal settings view', async () => {
     const html = await render(false)
 
-    for (const label of ['任务设置', '工作目录', 'Git worktree', '归档', '删除', '保存标题']) expect(html).toContain(label)
+    for (const label of ['任务设置', '工作目录', 'Git worktree', '归档', '保存标题']) expect(html).toContain(label)
+    expect(html).not.toContain('删除')
   })
 })

@@ -68,6 +68,8 @@ const MUTATING_SYNC_METHODS = new Set([
   'provider.remove',
   'provider.toggle',
   'model.switch',
+  'model.defaults.import',
+  'model.update',
   'agent.mode.switch',
   'skill.toggle',
   'skill.import',

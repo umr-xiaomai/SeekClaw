@@ -1,0 +1,120 @@
+/* Shared PI-Desktop neutral palette. SeekClaw's component-facing aliases are
+   kept here so the shell, chat, and workspaces resolve the same theme. */
+:root {
+  color-scheme: light;
+  --ui-canvas: var(--dark-ui-canvas, #fff);
+  --ui-rail: var(--dark-ui-rail, #f3f3f3);
+  --ui-secondary: var(--dark-ui-secondary, #f9f9f9);
+  --ui-tertiary: var(--dark-ui-tertiary, #f3f3f3);
+  --ui-inset: var(--dark-ui-inset, #ededed);
+  --ui-elevated: var(--dark-ui-elevated, #fff);
+  --ui-ink: var(--dark-ui-ink, #1a1c1f);
+  --ui-faint: var(--dark-ui-faint, #afafaf);
+  --ui-hover: var(--dark-ui-hover, rgb(26 28 31 / 5%));
+  --ui-active: var(--dark-ui-active, rgb(26 28 31 / 8%));
+  --ui-border: color-mix(in oklab, var(--ui-ink) 8%, transparent);
+  --ui-border-subtle: color-mix(in oklab, var(--ui-ink) 5%, transparent);
+  --ui-border-strong: var(--dark-ui-border-strong, rgb(26 28 31 / 12%));
+  --ui-shadow-dialog: 0 16px 48px light-dark(rgb(0 0 0 / 12%), rgb(0 0 0 / 55%));
+  --toolbar-height: 46px;
+  --app-titlebar-height: max(var(--toolbar-height), env(titlebar-area-height, 0px));
+  /* Window Controls Overlay exposes the usable rectangle at the current zoom.
+     A zero-width rectangle (fullscreen) reserves no native caption space. */
+  --window-caption-end: max(0px, min(env(titlebar-area-width, 0px),
+    calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))));
+  --window-caption-start: env(titlebar-area-x, 0px);
+  --sidebar-width: 275px;
+
+  --bg: var(--ui-canvas);
+  --sidebar: var(--ui-rail);
+  --sidebar-panel: var(--ui-rail);
+  --surface: var(--ui-canvas);
+  --surface-raised: var(--ui-elevated);
+  --surface-subtle: var(--ui-secondary);
+  --surface-hover: var(--ui-hover);
+  --surface-active: var(--ui-active);
+  --text: var(--ui-ink);
+  --text-secondary: var(--dark-text-secondary, rgb(26 28 31 / 74%));
+  --text-muted: var(--dark-text-muted, #5d5d5d);
+  --border: var(--ui-border);
+  --border-strong: var(--ui-border-strong);
+  --danger: light-dark(#e02e2a, #ff6764);
+  --success: light-dark(#00a240, #40c977);
+  --warning: light-dark(#e25507, #ff8549);
+  /* Small text also appears on tinted banners. Use darker inks on light surfaces. */
+  --danger-text: light-dark(#b42320, #ff6764);
+  --success-text: light-dark(#007033, #40c977);
+  --warning-text: light-dark(#a84005, #ff8549);
+  --danger-foreground: light-dark(#fff, #181818);
+  --accent: var(--ui-ink);
+  --accent-soft: color-mix(in oklab, var(--accent) 10%, transparent);
+  --accent-foreground: var(--ui-canvas);
+  --shadow: var(--ui-shadow-dialog);
+  --composer-shadow: 0 3px 7.5px #0000000a, 0 0 20px #0000000d;
+  --popover-shadow: 0 8px 28px light-dark(rgb(0 0 0 / 12%), rgb(0 0 0 / 32%)), 0 1px 4px light-dark(rgb(0 0 0 / 5%), rgb(0 0 0 / 16%));
+  --dialog-shadow: var(--ui-shadow-dialog);
+  --radius-control: 10px;
+  --radius-popover: 12px;
+  --radius-dialog: 16px;
+}
+
+/* Concrete colors also keep hidden destinations in sync during a theme change. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --dark-ui-canvas: #181818;
+  --dark-ui-rail: #000;
+  --dark-ui-secondary: #212121;
+  --dark-ui-tertiary: #282828;
+  --dark-ui-inset: #0d0d0d;
+  --dark-ui-elevated: #282828;
+  --dark-ui-ink: #fff;
+  --dark-ui-faint: #ffffff61;
+  --dark-ui-hover: rgb(255 255 255 / 6%);
+  --dark-ui-active: rgb(255 255 255 / 10%);
+  --dark-ui-border-strong: rgb(255 255 255 / 14%);
+  --dark-text-secondary: rgb(255 255 255 / 70%);
+  --dark-text-muted: rgb(255 255 255 / 52%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]), :root[data-theme="system"] {
+    color-scheme: dark;
+    --dark-ui-canvas: #181818;
+    --dark-ui-rail: #000;
+    --dark-ui-secondary: #212121;
+    --dark-ui-tertiary: #282828;
+    --dark-ui-inset: #0d0d0d;
+    --dark-ui-elevated: #282828;
+    --dark-ui-ink: #fff;
+    --dark-ui-faint: #ffffff61;
+    --dark-ui-hover: rgb(255 255 255 / 6%);
+    --dark-ui-active: rgb(255 255 255 / 10%);
+    --dark-ui-border-strong: rgb(255 255 255 / 14%);
+    --dark-text-secondary: rgb(255 255 255 / 70%);
+    --dark-text-muted: rgb(255 255 255 / 52%);
+  }
+}
+:root[data-runtime-mode="web"] {
+  --window-caption-start: 0px;
+  --window-caption-end: 0px;
+}
+
+@supports (color: contrast-color(black)) {
+  :root { --accent-foreground: contrast-color(var(--accent)); }
+}
+
+/* Scoped components use the semantic tone for both badges and text. Keep the
+   small labels readable while retaining the original color in tinted fills. */
+:root :is(.status-text.clean, .status-indicator.is-connected, .stat-add, .tool-diff-line.diff-addition) {
+  color: var(--success-text);
+}
+
+:root :is(.status-text.warning, .tool-call.is-waiting > summary, .tool-call.is-interrupted > summary) {
+  color: var(--warning-text);
+}
+
+:root :is(.context-menu-item.danger, .scheduled-tasks-error, .status-error, .artifact-card-error,
+  .process-state.is-error, .status-indicator.is-error, .stat-del, .tool-diff-line.diff-deletion,
+  .subagent-detail-status.failed, .subagent-overview-badge.failed, .child-load-error, .status-failed, .activity-error) {
+  color: var(--danger-text);
+}

@@ -9,7 +9,14 @@ public sealed class SessionTurnCoordinator(string? lockDirectory = null)
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
 
-    public async Task<IDisposable> AcquireAsync(string key, CancellationToken ct)
+    public async Task<IDisposable> AcquireAsync(string key, CancellationToken ct) =>
+        (await AcquireCoreAsync(key, wait: true, ct).ConfigureAwait(false))!;
+
+    /// <summary>Returns null immediately if either lock for this key is already held.</summary>
+    public Task<IDisposable?> TryAcquireAsync(string key, CancellationToken ct) =>
+        AcquireCoreAsync(key, wait: false, ct);
+
+    private async Task<IDisposable?> AcquireCoreAsync(string key, bool wait, CancellationToken ct)
     {
         Entry entry;
         lock (_gate)
@@ -17,11 +24,16 @@ public sealed class SessionTurnCoordinator(string? lockDirectory = null)
             if (!_entries.TryGetValue(key, out entry!)) _entries[key] = entry = new Entry();
             entry.Users++;
         }
-        try { await entry.Semaphore.WaitAsync(ct).ConfigureAwait(false); }
-        catch { ReleaseReference(key, entry); throw; }
+
         FileStream? file = null;
+        var semaphoreAcquired = false;
+        var leased = false;
         try
         {
+            semaphoreAcquired = await entry.Semaphore.WaitAsync(wait ? Timeout.Infinite : 0, ct).ConfigureAwait(false);
+            if (!semaphoreAcquired) return null;
+
+            ct.ThrowIfCancellationRequested();
             if (lockDirectory is not null)
             {
                 Directory.CreateDirectory(lockDirectory);
@@ -29,14 +41,37 @@ public sealed class SessionTurnCoordinator(string? lockDirectory = null)
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
-                    try { file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); break; }
+                    try
+                    {
+                        file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                        break;
+                    }
                     catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 or 11)
-                    { await Task.Delay(50, ct).ConfigureAwait(false); }
+                    {
+                        if (!wait) return null;
+                        await Task.Delay(50, ct).ConfigureAwait(false);
+                    }
                 }
             }
-            return new Lease(() => { file?.Dispose(); entry.Semaphore.Release(); ReleaseReference(key, entry); });
+
+            var lease = new Lease(() => Release(key, entry, file, semaphoreAcquired: true));
+            leased = true;
+            return lease;
         }
-        catch { file?.Dispose(); entry.Semaphore.Release(); ReleaseReference(key, entry); throw; }
+        finally
+        {
+            if (!leased) Release(key, entry, file, semaphoreAcquired);
+        }
+    }
+
+    private void Release(string key, Entry entry, FileStream? file, bool semaphoreAcquired)
+    {
+        try { file?.Dispose(); }
+        finally
+        {
+            if (semaphoreAcquired) entry.Semaphore.Release();
+            ReleaseReference(key, entry);
+        }
     }
 
     private void ReleaseReference(string key, Entry entry)

@@ -2,6 +2,7 @@ using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Events;
 using System.Threading.Channels;
 using System.Text;
+using System.Diagnostics;
 
 namespace SeekClaw.Cli.Ui;
 
@@ -9,6 +10,8 @@ namespace SeekClaw.Cli.Ui;
 public sealed class TerminalRenderer : IDisposable
 {
     private readonly IEventSubscription _subscription;
+    private readonly Lock _enqueueGate = new();
+    private readonly Task _runtimePump;
     private readonly Channel<UiChange> _uiChanges = Channel.CreateUnbounded<UiChange>(new() { SingleReader = true });
     private readonly LiveRegion _live;
     private readonly TerminalHistory _history = new();
@@ -20,7 +23,10 @@ public sealed class TerminalRenderer : IDisposable
     private readonly bool _showTurnDividers;
     private readonly Timer _resizeMonitor;
     private readonly Task _renderTask;
-    private TerminalSize _observedSize;
+    private static readonly TimeSpan MinimumFrameInterval = TimeSpan.FromMilliseconds(1000d / 120);
+    private readonly Func<TerminalSize> _readSize;
+    private long _lastDrawSize;
+    private int _resizeQueued;
     private CliPalette _requestedPalette;
     private CliPalette _palette;
     private LineEditorFrame? _inputFrame;
@@ -29,11 +35,17 @@ public sealed class TerminalRenderer : IDisposable
     private readonly StringBuilder _streamBuffer = new();
     private IReadOnlyList<string> _streamRenderedLines = [];
     private readonly Dictionary<string, ActiveTool> _activeTools = [];
+    private readonly Dictionary<string, string> _activeSubAgents = [];
     private readonly List<ToolDisplay.Presentation> _explored = [];
     private int _streamWidth;
+    private int? _reviewEndRow;
+    private long _reviewScrollPages;
+    private bool _reviewingStream;
+    private bool _previewCanScroll;
     private string? _streamDirectory;
     private bool _turnActive;
     private bool _thinkingActive;
+    private bool _contextCompactionRetry;
     private bool _streamDirty;
     private string _status = "";
     private string _statusDetail = "";
@@ -46,7 +58,11 @@ public sealed class TerminalRenderer : IDisposable
         TaskCompletionSource? Drawn = null,
         LineEditorFrame? Input = null,
         bool SetInput = false,
-        bool SubmitInput = false)
+        bool SubmitInput = false,
+        string? Clipboard = null,
+        bool Resize = false,
+        RuntimeEvent? Event = null,
+        int? ReviewPages = null)
     {
         public static readonly UiChange Redraw = new();
     }
@@ -65,8 +81,15 @@ public sealed class TerminalRenderer : IDisposable
         Func<string?>? getActiveModel = null,
         Func<string?>? getWorkingDirectory = null,
         CliPalette? palette = null)
+        : this(bus, output is null ? LiveRegion.ForConsole() : new LiveRegion(output), TerminalSize.Read,
+            showTurnDividers, getModeText, getContextWindow, getActiveModel, getWorkingDirectory, palette) { }
+
+    internal TerminalRenderer(IEventBus bus, LiveRegion live, Func<TerminalSize> readSize,
+        bool showTurnDividers = false, Func<string>? getModeText = null, Func<int?>? getContextWindow = null,
+        Func<string?>? getActiveModel = null, Func<string?>? getWorkingDirectory = null, CliPalette? palette = null)
     {
-        _live = new LiveRegion(output ?? Console.Out);
+        _live = live;
+        _readSize = readSize;
         _showTurnDividers = showTurnDividers;
         _getModeText = getModeText;
         _getContextWindow = getContextWindow;
@@ -74,11 +97,12 @@ public sealed class TerminalRenderer : IDisposable
         _getWorkingDirectory = getWorkingDirectory;
         _requestedPalette = _palette = palette ?? CliPalette.Default;
         _subscription = bus.Subscribe();
-        _observedSize = TerminalSize.Read();
+        // System.Console has no portable resize event. The timer wakes the owner only
+        // when the screen changed, and never writes anything to the terminal itself.
+        _lastDrawSize = SizeKey(_readSize());
+        _resizeMonitor = new Timer(CheckForResize, null, 100, 100);
+        _runtimePump = Task.Run(ForwardRuntimeAsync);
         _renderTask = Task.Run(RenderLoopAsync);
-        // System.Console does not expose a portable resize event. Measure periodically,
-        // but only request a draw when the terminal dimensions actually change.
-        _resizeMonitor = new Timer(CheckForResize, null, 200, 200);
     }
 
     public CliPalette Palette => Volatile.Read(ref _requestedPalette);
@@ -88,86 +112,139 @@ public sealed class TerminalRenderer : IDisposable
     {
         ArgumentNullException.ThrowIfNull(palette);
         if (Interlocked.Exchange(ref _requestedPalette, palette) != palette)
-            _uiChanges.Writer.TryWrite(UiChange.Redraw);
+            Enqueue(UiChange.Redraw);
     }
 
     /// <summary>Queues an application notice or submitted input for scrollback.</summary>
-    public void WriteLine (string line = "") => _uiChanges.Writer.TryWrite(new UiChange(Line: line));
+    public void WriteLine (string line = "") => Enqueue(new UiChange(Line: line));
 
     /// <summary>Replaces the editable input area below live agent output.</summary>
     public void SetInputFrame (LineEditorFrame? frame) =>
-        _uiChanges.Writer.TryWrite(new UiChange(Input: frame, SetInput: true));
+        Enqueue(new UiChange(Input: frame, SetInput: true));
 
     /// <summary>Moves the submitted editor line into scrollback in a single terminal update.</summary>
-    public void SubmitInput (string line) => _uiChanges.Writer.TryWrite(new UiChange(Line: line, SetInput: true, SubmitInput: true));
+    public void SubmitInput (string line) => Enqueue(new UiChange(Line: line, SetInput: true, SubmitInput: true));
 
-    private void CheckForResize (object? state)
+    internal void CopyToClipboard(string text) => Enqueue(new UiChange(Clipboard: text));
+
+    /// <summary>Moves by pages in the current response. Zero resumes following the live tail.</summary>
+    internal void ScrollStreamPreview(int pages) => Enqueue(new UiChange(ReviewPages: pages));
+
+    internal bool HandleStreamReviewKey(ConsoleKeyInfo key)
     {
-        var size = TerminalSize.Read();
-        if (size == _observedSize) return;
-        _observedSize = size;
-        _uiChanges.Writer.TryWrite(UiChange.Redraw);
+        if (key.Modifiers != 0) return false;
+        switch (key.Key)
+        {
+            case ConsoleKey.PageUp:
+                ScrollStreamPreview(-1);
+                return true;
+            case ConsoleKey.PageDown:
+                ScrollStreamPreview(1);
+                return true;
+            case ConsoleKey.Escape:
+                var wasReviewing = Volatile.Read(ref _reviewingStream);
+                ScrollStreamPreview(0);
+                return wasReviewing;
+            default:
+                return false;
+        }
     }
 
-    private async Task RenderLoopAsync ()
+    internal void RequestResize() => Enqueue(new UiChange(Resize: true));
+
+    private static long SizeKey(TerminalSize size) => ((long)size.Width << 32) | (uint)size.Height;
+
+    private void CheckForResize(object? state)
     {
-        Task<bool>? nextRuntimeEvent = null;
-        Task<bool>? nextUiChange = null;
-        var runtimeClosed = false;
+        if (SizeKey(_readSize()) == Volatile.Read(ref _lastDrawSize) || Interlocked.Exchange(ref _resizeQueued, 1) != 0) return;
+        RequestResize();
+    }
+
+    private bool Enqueue(UiChange change)
+    {
+        // A runtime publication is already in the subscription before the REPL queues
+        // a later command or flush. Transfer it first so both sources share one order.
+        lock (_enqueueGate)
+        {
+            ForwardRuntimeEvents();
+            return _uiChanges.Writer.TryWrite(change);
+        }
+    }
+
+    private async Task ForwardRuntimeAsync()
+    {
+        // Only this pump waits for readiness. Every read is serialized with Enqueue.
+        while (await _subscription.Reader.WaitToReadAsync().ConfigureAwait(false))
+            lock (_enqueueGate) ForwardRuntimeEvents();
+    }
+
+    private void ForwardRuntimeEvents()
+    {
+        while (_subscription.Reader.TryRead(out var evt))
+            _uiChanges.Writer.TryWrite(new UiChange(Event: evt));
+    }
+
+    private async Task RenderLoopAsync()
+    {
+        var uiReader = _uiChanges.Reader;
+        long? lastFrame = null;
         try
         {
-            while (true)
+            while (await uiReader.WaitToReadAsync().ConfigureAwait(false))
             {
-                var size = TerminalSize.Read();
-                var drawn = new List<TaskCompletionSource>();
-                while (_uiChanges.Reader.TryRead(out var change))
+                // One deadline per dirty frame. Further events collect in the same batch
+                // without delaying that deadline. Idle input/status never schedules a draw.
+                if (lastFrame is { } previous)
                 {
-                    UpdatePalette();
+                    var remaining = MinimumFrameInterval - Stopwatch.GetElapsedTime(previous);
+                    if (remaining > TimeSpan.Zero) await Task.Delay(remaining).ConfigureAwait(false);
+                }
+
+                var size = _readSize();
+                var drawn = new List<TaskCompletionSource>();
+                var control = new StringBuilder();
+                var startedDrain = Stopwatch.GetTimestamp();
+                UpdatePalette();
+                while (uiReader.TryRead(out var change))
+                {
+                    if (change.Event is { } evt) Apply(evt, size);
+                    if (change.ReviewPages is { } pages)
+                    {
+                        if (pages == 0)
+                        {
+                            _reviewEndRow = null;
+                            _reviewScrollPages = 0;
+                        }
+                        else _reviewScrollPages += pages;
+                    }
+                    if (change.Resize) Interlocked.Exchange(ref _resizeQueued, 0);
                     if (change.SetInput) _inputFrame = change.Input;
                     if (change.Line is { } line)
                     {
                         if (change.SubmitInput) _history.AddPrompt(line, AssistantWidth(size), _palette);
                         else _history.Add(line);
                     }
+                    if (change.Clipboard is { } text)
+                        control.Append("\x1b]52;c;").Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(text))).Append("\x1b\\");
                     if (change.Drawn is { } waiter) drawn.Add(waiter);
+                    if (Stopwatch.GetElapsedTime(startedDrain) >= MinimumFrameInterval) break;
                 }
-                UpdatePalette();
-                while (_subscription.Reader.TryRead(out var evt))
-                    Apply(evt, size);
 
-                var input = _inputFrame;
+                var input = _inputFrame = _inputFrame?.AtSize(size.Width, _palette);
                 var footer = BuildFooterStatus();
+                var live = BuildLiveLines(size, input?.Lines.Count ?? 0, footer);
                 if (input is { FooterRow: >= 0 })
                 {
                     var mode = AgentModeExtensions.Parse(_getModeText?.Invoke() ?? "edit");
-                    input = input.WithFooter(LineEditor.FormatFooter(size.Width, $"{mode} · / for commands", footer));
+                    var hint = _reviewEndRow is not null ? "PgDn · Esc live" : _previewCanScroll ? "PgUp review" : "/ for commands";
+                    input = input.WithFooter(LineEditor.FormatFooter(size.Width, $"{mode} · {hint}", footer));
                 }
-                var live = BuildLiveLines(size, input?.Lines.Count ?? 0, footer);
                 if (input is not null) live.AddRange(input.Lines);
-                var history = _history.TakeDraw(AssistantWidth(size), replay: !_live.CanEraseAfterResize(size), palette: _palette);
-                _live.Update(history.Rows, live, size, input?.CursorRowsBelow ?? 0, input?.CursorColumn ?? 0,
-                    replaceHistory: history.Replay, palette: _palette);
+                _live.Update(_history.TakePending(), live, size, input?.CursorRowsBelow ?? 0, input?.CursorColumn ?? 0,
+                    palette: _palette, control: control.Length == 0 ? null : control.ToString());
+                Volatile.Write(ref _lastDrawSize, SizeKey(size));
+                lastFrame = Stopwatch.GetTimestamp();
                 foreach (var waiter in drawn) waiter.TrySetResult();
-
-                // Dispose may close both writers after the drains above. Finish any
-                // runtime events produced in that interval before clearing the screen.
-                if (_uiChanges.Reader.Completion.IsCompleted && _subscription.Reader.Completion.IsCompleted) return;
-                nextUiChange ??= _uiChanges.Reader.WaitToReadAsync().AsTask();
-                if (runtimeClosed)
-                {
-                    await nextUiChange.ConfigureAwait(false);
-                }
-                else
-                {
-                    nextRuntimeEvent ??= _subscription.Reader.WaitToReadAsync().AsTask();
-                    await Task.WhenAny(nextUiChange, nextRuntimeEvent).ConfigureAwait(false);
-                    if (nextRuntimeEvent.IsCompleted)
-                    {
-                        runtimeClosed = !await nextRuntimeEvent.ConfigureAwait(false);
-                        nextRuntimeEvent = null;
-                    }
-                }
-                if (nextUiChange.IsCompleted) nextUiChange = null;
             }
         }
         finally
@@ -193,6 +270,7 @@ public sealed class TerminalRenderer : IDisposable
                 _modelRef = "";
                 ResetStream();
                 _activeTools.Clear();
+                _activeSubAgents.Clear();
                 _explored.Clear();
                 _status = "Thinking";
                 _statusDetail = "";
@@ -210,19 +288,27 @@ public sealed class TerminalRenderer : IDisposable
                 _history.Add($"│   Task: {subStart.TaskPrompt}".Style(Ansi.Magenta + Ansi.Dim));
                 break;
 
-            case SubAgentProgressEvent subProg:
+            // Codex chatwidget::active_cell / flush_active_cell: replace the live
+            // snapshot on deltas and enqueue a stable history cell at completion.
+            case SubAgentProgressEvent subProg when _turnActive:
                 var subDetail = string.IsNullOrWhiteSpace(subProg.Detail) ? "" : $" ({subProg.Detail})";
-                _history.Add($"│   [{subProg.Role}] {subProg.Status}{subDetail}".Style(Ansi.Gray));
+                _activeSubAgents[subProg.SubAgentId] = $"│   [{subProg.Role}] {subProg.Status}{subDetail}".Style(Ansi.Gray);
                 break;
 
             case SubAgentCompletedEvent subDone:
+                _activeSubAgents.Remove(subDone.SubAgentId);
                 var symbol = subDone.Success ? "✓" : "✗";
                 var color = subDone.Success ? Ansi.Green : Ansi.Red;
                 _history.Add($"└─► [SubAgent: {subDone.Role}] {symbol} ({subDone.Elapsed.TotalSeconds:0.1}s): {subDone.Summary}".Style(color + Ansi.Bold));
                 _history.Add("");
                 break;
 
+            case StatusEvent { Status: "Context budget", Detail: { } detail } when !string.IsNullOrWhiteSpace(detail):
+                _history.Add(("• " + Ansi.StripControls(detail.Trim())).Style(Ansi.Dim));
+                break;
+
             case StatusEvent status:
+                if (_contextCompactionRetry) break;
                 _status = Ansi.StripControls(status.Status);
                 _statusDetail = Ansi.StripControls(status.Detail ?? "");
                 break;
@@ -232,6 +318,7 @@ public sealed class TerminalRenderer : IDisposable
                 break;
 
             case ThinkingDeltaEvent:
+                EndCompactionRetry();
                 _thinkingActive = true;
                 break;
 
@@ -240,6 +327,7 @@ public sealed class TerminalRenderer : IDisposable
                 break;
 
             case AssistantTextDeltaEvent delta:
+                if (delta.Delta.Length > 0) EndCompactionRetry();
                 if (_streamBuffer.Length == 0)
                 {
                     CommitExploration(size.Width);
@@ -249,8 +337,14 @@ public sealed class TerminalRenderer : IDisposable
                 _streamDirty = true;
                 break;
 
-            case AssistantStreamResetEvent:
+            case AssistantStreamResetEvent reset:
                 ResetStream();
+                if (reset.ContextCompactionRetry)
+                {
+                    _contextCompactionRetry = true;
+                    _status = "Compacting context and retrying";
+                    _statusDetail = "";
+                }
                 break;
 
             case AssistantMessageCompletedEvent message:
@@ -261,6 +355,7 @@ public sealed class TerminalRenderer : IDisposable
 
             case ToolCallStartedEvent tool:
             {
+                EndCompactionRetry();
                 var display = ToolDisplay.Describe(tool);
                 if (!display.IsExploration) CommitExploration(size.Width);
                 _activeTools[tool.CallId] = new ActiveTool(display);
@@ -352,6 +447,7 @@ public sealed class TerminalRenderer : IDisposable
                     _history.Add(new string('─', Math.Max(0, size.Width - 1)).Style(Ansi.Gray));
                 _turnActive = false;
                 _activeTools.Clear();
+                _activeSubAgents.Clear();
                 break;
         }
     }
@@ -359,7 +455,13 @@ public sealed class TerminalRenderer : IDisposable
     private List<string> BuildLiveLines (TerminalSize size, int inputRows, string footer)
     {
         var lines = new List<string>();
-        if (!_turnActive) return lines;
+        if (!_turnActive)
+        {
+            _reviewScrollPages = 0;
+            _previewCanScroll = false;
+            Volatile.Write(ref _reviewingStream, false);
+            return lines;
+        }
 
         var preview = BuildStreamPreview(size);
         var runningExploration = _activeTools.Values.Where(tool => tool.Display.IsExploration).Select(tool => tool.Display).ToArray();
@@ -382,15 +484,36 @@ public sealed class TerminalRenderer : IDisposable
             lines.Add("• ".Style(Ansi.Dim) + (status + detail).Style(Ansi.Bold) + " (Ctrl+C to interrupt)".Style(Ansi.Dim));
         }
 
+        // Leave input and the footer room even when many child agents are active.
+        var agentRows = Math.Max(0, LiveRegion.MaxLiveRows(size) - lines.Count - inputRows
+            - (inputRows == 0 && footer.Length > 0 ? 1 : 0) - (preview.Count > 0 ? 1 : 0));
+        lines.AddRange(_activeSubAgents.Values.Take(agentRows));
+
         var rowBeforeFooter = lines.Count;
         if (inputRows == 0 && footer.Length > 0) lines.Add(footer.Style(Ansi.Dim));
-        var available = Math.Max(0, size.Height - 1 - lines.Count - inputRows);
-        // The leading cell spacer only goes to history together with some content.
-        static int WithSpacer(int count) => count > 0 ? count + 1 : 0;
-        var emitted = _history.ShowDraft(preview, available, WithSpacer(_streamMarkdown.SpillableRows),
-            WithSpacer(_streamMarkdown.StableRows), palette: _palette);
-        lines.InsertRange(rowBeforeFooter, preview.Skip(emitted).Take(available));
+        var available = Math.Max(0, LiveRegion.MaxLiveRows(size) - lines.Count - inputRows);
+        lines.InsertRange(rowBeforeFooter, PreviewPage(preview, available));
         return lines;
+    }
+
+    private IEnumerable<string> PreviewPage(IReadOnlyList<string> preview, int available)
+    {
+        // ProviderManager may retry after any delta, including complete Markdown blocks.
+        // Review the same in-memory rows the live tail uses. Native history is irreversible.
+        _previewCanScroll = available > 0 && preview.Count > available;
+        var pages = _reviewScrollPages;
+        _reviewScrollPages = 0;
+        if (!_previewCanScroll)
+        {
+            _reviewEndRow = null;
+            Volatile.Write(ref _reviewingStream, false);
+            return preview.Take(available);
+        }
+
+        var end = (int)Math.Clamp((_reviewEndRow ?? preview.Count) + pages * available, available, preview.Count);
+        _reviewEndRow = end < preview.Count ? end : null;
+        Volatile.Write(ref _reviewingStream, _reviewEndRow is not null);
+        return preview.Skip(end - available).Take(available);
     }
 
     private void CommitExploration (int width)
@@ -424,12 +547,22 @@ public sealed class TerminalRenderer : IDisposable
     private void CompleteAssistant (string source, TerminalSize size)
     {
         var directory = _streamDirectory ?? _getWorkingDirectory?.Invoke();
-        _history.CompleteAssistant(source, AssistantCell.Render(source, AssistantWidth(size), directory, _palette), directory, _palette);
+        _history.CompleteAssistant(source, AssistantWidth(size), directory, _palette);
+    }
+
+    private void EndCompactionRetry()
+    {
+        if (!_contextCompactionRetry) return;
+        _contextCompactionRetry = false;
+        _status = "Thinking";
+        _statusDetail = "";
     }
 
     private void ResetStream ()
     {
-        _history.DiscardDraft();
+        EndCompactionRetry();
+        _reviewEndRow = null;
+        _reviewScrollPages = 0;
         _streamBuffer.Clear();
         _streamDirectory = null;
         _streamMarkdown.Reset();
@@ -482,7 +615,7 @@ public sealed class TerminalRenderer : IDisposable
     public void Flush ()
     {
         var drawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_uiChanges.Writer.TryWrite(new UiChange(Drawn: drawn))) return;
+        if (!Enqueue(new UiChange(Drawn: drawn))) return;
         Task.WhenAny(drawn.Task, _renderTask).GetAwaiter().GetResult().GetAwaiter().GetResult();
     }
 
@@ -490,6 +623,7 @@ public sealed class TerminalRenderer : IDisposable
     {
         _resizeMonitor.Dispose();
         _subscription.Dispose();
+        _runtimePump.GetAwaiter().GetResult();
         _uiChanges.Writer.TryComplete();
         _renderTask.GetAwaiter().GetResult();
     }

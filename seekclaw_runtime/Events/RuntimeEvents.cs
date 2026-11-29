@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
 using SeekClaw.Runtime.Presentation;
 using SeekClaw.Runtime.Goals;
+using SeekClaw.Runtime.Providers;
+using SeekClaw.Runtime.Sessions;
 
 namespace SeekClaw.Runtime.Events;
 
@@ -31,7 +33,8 @@ public sealed record StatusEvent(string Status, string? Detail = null) : Runtime
 public sealed record AssistantTextDeltaEvent(string Delta) : RuntimeEvent;
 
 /// <summary>Replace only the current uncommitted stream when its model request is retried.</summary>
-public sealed record AssistantStreamResetEvent(string ModelRef, int TextLength, int ThinkingLength) : RuntimeEvent;
+public sealed record AssistantStreamResetEvent(
+    string ModelRef, int TextLength, int ThinkingLength, bool ContextCompactionRetry = false) : RuntimeEvent;
 
 public sealed record AssistantMessageCompletedEvent(string Text) : RuntimeEvent;
 
@@ -85,7 +88,11 @@ public sealed record UsageRecordedEvent(
     decimal Cost,
     TimeSpan Elapsed,
     long TotalInputTokens,
-    long CachedInputTokens) : RuntimeEvent;
+    long CachedInputTokens) : RuntimeEvent
+{
+    public ContextUsage? ContextUsage { get; init; }
+    public MainRequestUsage? RequestUsage { get; init; }
+}
 
 // ---------------------------------------------------------------- workflow & plan
 

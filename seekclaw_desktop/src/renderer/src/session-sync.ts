@@ -2,6 +2,7 @@ import type { Ref } from 'vue'
 import type { DaemonState } from '../../shared/ipc'
 import type { ProjectItem, ThreadItem } from './types'
 import { applySessionTitle } from './session-title'
+import { readContextUsage, readTurnUsage } from './context-window'
 import {
   hydrateMessages,
   normalizeReasoningLevel,
@@ -39,6 +40,7 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
         applySessionTitle(existing, saved)
         existing.updatedAt = new Date(saved.updatedAt).getTime()
         existing.archived = Boolean(saved.archived)
+        existing.hasStarted ||= saved.hasStarted
         existing.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
         existing.modelRef = saved.modelRef ?? undefined
         existing.networkEnabled = saved.networkEnabled ?? true
@@ -53,6 +55,7 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
           sessionId: saved.id,
           sessionLoaded: false,
           modelRef: saved.modelRef ?? undefined,
+          hasStarted: saved.hasStarted,
           reasoningLevel: normalizeReasoningLevel(saved.reasoningLevel),
           networkEnabled: saved.networkEnabled ?? true,
           archived: Boolean(saved.archived)
@@ -84,6 +87,7 @@ export async function refreshGlobalSessions(context: SessionSyncContext): Promis
       applySessionTitle(existing, saved)
       existing.updatedAt = new Date(saved.updatedAt).getTime()
       existing.archived = Boolean(saved.archived)
+      existing.hasStarted ||= saved.hasStarted
       existing.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
       existing.modelRef = saved.modelRef ?? undefined
       existing.networkEnabled = saved.networkEnabled ?? true
@@ -97,6 +101,7 @@ export async function refreshGlobalSessions(context: SessionSyncContext): Promis
         sessionId: saved.id,
         sessionLoaded: false,
         modelRef: saved.modelRef ?? undefined,
+        hasStarted: saved.hasStarted,
         reasoningLevel: normalizeReasoningLevel(saved.reasoningLevel),
         networkEnabled: saved.networkEnabled ?? true,
         archived: Boolean(saved.archived)
@@ -115,12 +120,61 @@ export async function refreshAllProjectSessions(
   ])
 }
 
+export type RuntimeSessionWithUsage = RuntimeSession & { contextUsage?: unknown; turnUsage?: unknown }
+
+const sessionReloads = new WeakMap<ThreadItem, object>()
+
+export function beginThreadSessionReload(thread: ThreadItem): (saved?: RuntimeSessionWithUsage) => boolean {
+  const reload = {}
+  sessionReloads.set(thread, reload)
+  const { sessionId, modelRef, reasoningLevel, stats, contextUsage, turnUsage } = thread
+  const tail = thread.messages.at(-1)?.id
+  return (saved) => {
+    // Neither reloads started before this one nor responses for a superseded
+    // model/session or in-flight turn may overwrite newer renderer state.
+    if (sessionReloads.get(thread) !== reload || thread.running || thread.sessionId !== sessionId
+      || thread.modelRef !== modelRef || thread.reasoningLevel !== reasoningLevel
+      || thread.stats !== stats || thread.contextUsage !== contextUsage || thread.turnUsage !== turnUsage
+      || thread.messages.at(-1)?.id !== tail || (saved && saved.id !== sessionId)) return false
+    sessionReloads.delete(thread)
+    if (!saved) {
+      thread.sessionLoaded = false
+      return true
+    }
+
+    const nextStats = sessionStats(saved)
+    const nextModel = saved.modelRef ?? undefined
+    const retainedUsageStillCurrent = stats && modelRef === nextModel
+      && stats.totalInputTokens === nextStats.totalInputTokens
+      && stats.outputTokens === nextStats.outputTokens && stats.outputElapsedMs === nextStats.outputElapsedMs
+    if ('contextUsage' in saved) thread.contextUsage = readContextUsage(saved.contextUsage)
+    else if (!retainedUsageStillCurrent) thread.contextUsage = undefined
+    if ('turnUsage' in saved) {
+      const metrics = readTurnUsage(saved.turnUsage)
+      thread.turnUsage = metrics ? { metrics } : undefined
+    } else if (!retainedUsageStillCurrent) thread.turnUsage = undefined
+    thread.messages = hydrateMessages(saved, thread.messages)
+    thread.sessionLoaded = true
+    thread.executionWorkspace = saved.executionWorkspace
+    thread.worktree = saved.worktree
+    applySessionTitle(thread, saved)
+    thread.archived = Boolean(saved.archived)
+    thread.hasStarted ||= saved.hasStarted
+    thread.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
+    thread.modelRef = nextModel
+    thread.networkEnabled = saved.networkEnabled ?? true
+    thread.stats = nextStats
+    return true
+  }
+}
+
 export async function reloadThreadSession(
   context: Pick<SessionSyncContext, 'daemonState'>,
   thread: ThreadItem,
   project?: ProjectItem
 ): Promise<void> {
   if (!thread.sessionId || thread.running || !context.daemonState.value.connected) return
+  const apply = beginThreadSessionReload(thread)
   try {
     const response = await window.seekclaw.daemon.request('session.get', {
       id: thread.sessionId,
@@ -128,17 +182,8 @@ export async function reloadThreadSession(
     })
     // 让出事件循环，避免后台同步任务卡顿前台动画与交互
     await new Promise((resolve) => setTimeout(resolve, 0))
-    const saved = JSON.parse(response.data) as RuntimeSession
-    thread.messages = hydrateMessages(saved, thread.messages)
-    thread.sessionLoaded = true
-    thread.executionWorkspace = saved.executionWorkspace
-    thread.worktree = saved.worktree
-    applySessionTitle(thread, saved)
-    thread.archived = Boolean(saved.archived)
-    thread.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
-    thread.modelRef = saved.modelRef ?? undefined
-    thread.stats = sessionStats(saved)
+    apply(JSON.parse(response.data) as RuntimeSessionWithUsage)
   } catch {
-    thread.sessionLoaded = false
+    apply()
   }
 }

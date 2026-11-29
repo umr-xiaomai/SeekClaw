@@ -21,6 +21,8 @@ const visible = ref(props.open)
 const openPath = ref<number[]>([])
 const activeIndices = ref<number[]>([contextMenuFocusIndex(props.items, -1, 'first')])
 const positions = ref<Array<Record<string, string>>>([])
+// Keep the first row focusable while the initial layout is being calculated.
+const unpositionedPanel = { opacity: '0', pointerEvents: 'none' }
 const panelElements = new Map<number, HTMLElement>()
 const rowElements = new Map<string, HTMLElement>()
 let restoreTarget: HTMLElement | null = null
@@ -50,7 +52,7 @@ function positionPanels(): void {
   const next: Array<Record<string, string>> = []
   for (const panel of panels.value) {
     const element = panelElements.get(panel.depth)
-    if (!element) { next.push({ visibility: 'hidden', width: `${props.width}px` }); continue }
+    if (!element) { next.push({ ...unpositionedPanel, width: `${props.width}px` }); continue }
     const size = element.getBoundingClientRect()
     const parent = panel.depth > 0
       ? rowElements.get(`${panel.depth - 1}:${openPath.value[panel.depth - 1]}`)?.getBoundingClientRect()
@@ -65,14 +67,14 @@ function positionPanels(): void {
         top: parent.top + dy, bottom: parent.bottom + dy }, size, viewport)
       : positionContextMenu(props.anchor, size, viewport)
     next.push({ left: `${position.left}px`, top: `${position.top}px`, width: `${position.width}px`,
-      maxHeight: `${position.maxHeight}px`, visibility: 'visible' })
+      maxHeight: `${position.maxHeight}px` })
   }
   positions.value = next
 }
 
 function focusRow(depth: number, index: number): void {
   void nextTick(() => {
-    if (!visible.value) return
+    if (!mounted || !visible.value) return
     const panel = panelElements.get(depth)
     const row = rowElements.get(`${depth}:${index}`)
     if (!row) { panel?.focus({ preventScroll: true }); return }
@@ -173,11 +175,12 @@ function isInside(target: EventTarget | null): boolean {
   return target instanceof Node && [...panelElements.values()].some((panel) => panel.contains(target))
 }
 
+function isButtonAnchor(target: EventTarget | null): boolean {
+  return 'rect' in props.anchor && target instanceof Node && Boolean(restoreTarget?.contains(target))
+}
+
 function handleOutsidePointer(event: PointerEvent): void {
-  if (isInside(event.target)) return
-  // A button anchor owns its toggle click. A point menu closes on any outside click.
-  if ('rect' in props.anchor && event.target instanceof Node && restoreTarget?.contains(event.target)) return
-  close()
+  if (!isInside(event.target) && !isButtonAnchor(event.target)) close()
 }
 
 function handleScroll(event: Event): void {
@@ -186,7 +189,8 @@ function handleScroll(event: Event): void {
 }
 
 function handleFocus(event: FocusEvent): void {
-  if (!isInside(event.target)) close()
+  // The anchor can regain focus on pointerdown before its click toggles the menu.
+  if (!isInside(event.target) && !isButtonAnchor(event.target)) close()
 }
 
 function handleWindowBlur(): void { close() }
@@ -239,7 +243,7 @@ onBeforeUnmount(() => { mounted = false; removeListeners() })
     <template v-if="visible">
       <div v-for="panel in panels" :id="`${menuId}-${panel.depth}`" :key="panel.depth"
         :ref="(el) => setElement(panelElements, panel.depth, el)" class="context-menu" role="menu"
-        :aria-label="panel.label" :style="positions[panel.depth] ?? { width: `${width}px`, visibility: 'hidden' }"
+        :aria-label="panel.label" :style="positions[panel.depth] ?? { ...unpositionedPanel, width: `${width}px` }"
         tabindex="-1" @keydown="handleKeydown($event, panel.depth)" @contextmenu.prevent>
         <template v-for="(entry, index) in panel.items" :key="entry.id ?? `separator-${index}`">
           <div v-if="!isContextMenuAction(entry)" class="context-menu-separator" role="separator" />
@@ -274,8 +278,8 @@ onBeforeUnmount(() => { mounted = false; removeListeners() })
   overflow: auto;
   padding: 4px;
   color: var(--text);
-  background: var(--surface-raised);
-  border: 1px solid var(--border);
+  background: var(--workspace-overlay, var(--surface-raised));
+  border: 1px solid var(--workspace-divider, var(--border));
   border-radius: 12px;
   box-shadow: var(--popover-shadow);
   scrollbar-width: thin;
@@ -287,10 +291,10 @@ onBeforeUnmount(() => { mounted = false; removeListeners() })
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 32px;
-  padding: 6px 8px;
+  min-height: 30px;
+  padding: 5px 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   color: inherit;
   background: transparent;
   font-size: 13px;

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { KeyRound, ShieldCheck } from '@lucide/vue'
+import { KeyRound } from '@lucide/vue'
 import { loginWebWithToken } from '../web-bridge'
 
 const emit = defineEmits<{
@@ -40,15 +40,7 @@ async function handleSubmit(): Promise<void> {
 <template>
   <div class="web-login-shell">
     <form class="web-login-card" @submit.prevent="handleSubmit">
-      <div class="web-login-brand">
-        <span class="web-login-icon">
-          <ShieldCheck :size="24" />
-        </span>
-        <div>
-          <h1>SeekClaw 局域网访问</h1>
-          <p>已连接到宿主机桌面端，请输入访问口令继续使用全部功能。</p>
-        </div>
-      </div>
+      <h1 class="web-login-title">SeekClaw 局域网访问</h1>
 
       <label class="web-login-field">
         <span>访问口令 (Access Token)</span>
@@ -75,3 +67,21 @@ async function handleSubmit(): Promise<void> {
     </form>
   </div>
 </template>
+
+<style scoped>
+.web-login-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 650;
+  text-align: start;
+}
+
+.web-login-input-wrap input::placeholder {
+  font-family: var(--font-sans);
+}
+
+.web-login-submit {
+  color: var(--accent-foreground);
+}
+</style>

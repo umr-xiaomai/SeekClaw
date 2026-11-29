@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '../types'
 import {
   cleanMarkdownPreview,
-  extractConversationTurns
+  extractConversationTurns,
+  groupConversationTimeline,
+  type ConversationTurn
 } from './conversation-turns'
 
 describe('conversation-turns', () => {
@@ -94,5 +96,48 @@ describe('conversation-turns', () => {
     expect(turns.length).toBe(1)
     expect(turns[0]?.id).toBe('msg-1')
     expect(turns[0]?.userText).toBe('帮我检查代码')
+  })
+})
+
+const makeTurns = (count: number): ConversationTurn[] => Array.from({ length: count }, (_, index) => ({
+  id: `turn-${index + 1}`,
+  index: index + 1,
+  userText: `Inspect task ${index + 1}`,
+  assistantPreview: '',
+  timestamp: 1730455200000 + index * 60_000
+}))
+
+describe('groupConversationTimeline', () => {
+  it.each([
+    [9, [1, 1, 1, 1, 1, 1, 1, 1, 1]],
+    [10, [10]],
+    [11, [10, 1]]
+  ])('groups %i turns oldest first, keeping each turn identity', (count, sizes) => {
+    const turns = makeTurns(count)
+    const markers = groupConversationTimeline(turns)
+    expect(markers.map((marker) => marker.turns.length)).toEqual(sizes)
+    const flattened = markers.flatMap((marker) => marker.turns)
+    expect(flattened.map((turn) => turn.id)).toEqual(turns.map((turn) => turn.id))
+    expect(flattened.at(-1)).toBe(turns.at(-1))
+  })
+
+  it('compresses 1007 turns into 100 capsules and 7 dots in one pass', () => {
+    const turns = makeTurns(1007)
+    const markers = groupConversationTimeline(turns)
+    expect(markers).toHaveLength(107)
+    expect(markers.slice(0, 100).every((marker) => marker.grouped && marker.turns.length === 10)).toBe(true)
+    expect(markers.slice(100).map((marker) => [marker.grouped, marker.id])).toEqual(
+      turns.slice(1000).map((turn) => [false, turn.id])
+    )
+    expect(markers[99]?.turns[7]).toBe(turns[997])
+  })
+
+  it('uses a concise literal prompt or falls back to the turn range for attachments', () => {
+    const turns = makeTurns(11)
+    turns[0]!.userText = '  ## Check `audio mixing`\nMore details'
+    turns[10]!.userText = '[图片]'
+    expect(groupConversationTimeline(turns).map((marker) => [marker.heading, marker.range])).toEqual([
+      ['Check audio mixing', '第 1–10 轮'], ['第 11 轮', '第 11 轮']
+    ])
   })
 })

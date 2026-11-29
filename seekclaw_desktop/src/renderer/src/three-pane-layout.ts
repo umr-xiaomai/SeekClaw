@@ -1,5 +1,20 @@
+import { loadStoredSidebarWidth, SIDEBAR_WIDTH_STORAGE_KEY } from './app-helpers'
+
+export const DESKTOP_SIDEBAR_WIDTH = 275
+
+export function loadDesktopSidebarWidth(storage?: Pick<Storage, 'getItem' | 'setItem'>): number {
+  try {
+    const store = storage ?? localStorage
+    // Keep the existing migration and distinguish a saved 240px from its old default.
+    const width = loadStoredSidebarWidth(store)
+    return Number(store.getItem(SIDEBAR_WIDTH_STORAGE_KEY)) === width ? width : DESKTOP_SIDEBAR_WIDTH
+  } catch {
+    return DESKTOP_SIDEBAR_WIDTH
+  }
+}
+
 export interface ThreePaneLayoutInput {
-  /** Available width of `.app-body` (viewport width minus ActivityBar). */
+  /** Available width of `.app-body`. */
   availableWidth: number
   sidebarOpen: boolean
   preferredSidebarWidth: number
@@ -16,7 +31,7 @@ export interface ThreePaneLayoutResult {
   mainWidth: number
 }
 
-export const DEFAULT_MIN_SIDEBAR_WIDTH = 188
+export const DEFAULT_MIN_SIDEBAR_WIDTH = 180
 export const DEFAULT_MIN_RIGHT_WIDTH = 300
 export const DEFAULT_MIN_MAIN_WIDTH = 360
 

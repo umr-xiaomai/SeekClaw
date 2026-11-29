@@ -86,7 +86,7 @@ static async Task<int> RunChatAsync(string[] promptWords, bool continueLast, str
         config.Model = model.Model.Id;
     }
 
-    var loop = new ChatLoop(runtime);
+    var loop = new ChatLoop(runtime, useRunModelOverride: modelOverride is not null);
     if (!useLiveTerminal)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);

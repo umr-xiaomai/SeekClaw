@@ -56,6 +56,24 @@ describe('conversation activities', () => {
     expect(html).not.toContain('sessionId')
   })
 
+  it('sweeps the running command summary and shows its terminal details on demand', async () => {
+    const tool: ToolActivity = { id: 'run', name: 'exec_command', state: 'running', input: '{"cmd":"pnpm test"}' }
+    const render = (expanded: boolean, awaitingApproval = false) => renderToString(createSSRApp({
+      render: () => h(ToolCallRow, { tool, expanded, awaitingApproval })
+    }))
+    const collapsed = await render(false)
+    expect(collapsed).toMatch(/class="(?=[^"]*\bactivity-label\b)[^"]*\bthinking-shimmer\b[^\"]*"/)
+    expect(collapsed).not.toContain('tool-terminal-header')
+    const expanded = await render(true)
+    expect(expanded).toContain('Shell')
+    expect(expanded).toContain('$ pnpm test')
+    const waiting = await render(false, true)
+    expect(waiting).toContain('等待批准')
+    expect(waiting).not.toContain('thinking-shimmer')
+    tool.state = 'done'
+    expect(await render(false)).not.toContain('thinking-shimmer')
+  })
+
   it('leaves terminal input values out of the transcript and marks pending approval', async () => {
     const tool: ToolActivity = {
       id: 'write', name: 'write_stdin', state: 'running',

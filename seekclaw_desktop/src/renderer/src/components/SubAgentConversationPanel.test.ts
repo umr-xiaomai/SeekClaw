@@ -29,7 +29,7 @@ describe('SubAgentConversationPanel Codex layout & shared turn rendering', () =>
     }
   })
 
-  it('renders resizable handle, pill tab with close button, Codex detail header, and removes legacy header/footer chrome', async () => {
+  it('renders shared dock controls and keeps the subagent detail header', async () => {
     const html = await renderToString(createSSRApp({
       render: () => h(SubAgentConversationPanel, {
         agent: {
@@ -59,11 +59,12 @@ describe('SubAgentConversationPanel Codex layout & shared turn rendering', () =>
       })
     }))
 
-    expect(html).toContain('subagent-panel-resize-handle')
+    expect(html).toContain('workspace-side-panel workspace-dock subagent-conversation-panel')
+    expect(html).toContain('workspace-side-panel-resize')
     expect(html).toContain('--subagent-panel-width:520px')
-    expect(html).toContain('subagent-tab-pill')
+    expect(html).toContain('workspace-side-panel-header')
     expect(html).toContain('子智能体')
-    expect(html).toContain('subagent-tab-close')
+    expect(html).toContain('workspace-side-panel-dismiss')
     expect(html).toContain('关闭子智能体')
     expect(html).toContain('subagent-back-btn')
     expect(html).toContain('agent-emblem')

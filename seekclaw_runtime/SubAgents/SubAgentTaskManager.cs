@@ -76,6 +76,7 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
                     var result = await run(running.Steering, cancellation.Token).ConfigureAwait(false);
                     record["status"] = result.Cancelled ? "cancelled" : result.Error is null ? "completed" : "failed";
                     record["output"] = result.Text; record["error"] = result.Error;
+                    if (result.InvokedModelRef is { } invokedModelRef) record["model"] = invokedModelRef;
                     if (result.Maintenance is { } maintenance) await maintenance.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { record["status"] = "cancelled"; record.Remove("output"); }
@@ -136,6 +137,16 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
         }
         if (finishing is not null) await finishing.WaitAsync(ct).ConfigureAwait(false);
         return null;
+    }
+
+    internal async Task WaitForCurrentRunAsync(string parent, string id, CancellationToken ct)
+    {
+        var record = Get(parent, id);
+        if (_running.TryGetValue(id, out var running))
+            await running.Task.WaitAsync(ct).ConfigureAwait(false);
+        else if (record["status"]?.GetValue<string>() == "running"
+            && Get(parent, id)["status"]?.GetValue<string>() == "running")
+            throw new InvalidOperationException("Sub-agent is owned by another running runtime.");
     }
 
     public async Task<JsonObject> WaitAsync(string parent, string id, int milliseconds, CancellationToken ct)

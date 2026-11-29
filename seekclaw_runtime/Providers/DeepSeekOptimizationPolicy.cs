@@ -18,13 +18,11 @@ internal static class DeepSeekOptimizationPolicy
     public static bool Applies(LlmRequest request) =>
         request.OptimizeDeepSeek && IsDeepSeek(request.Provider, request.Model);
 
-    public static bool IsThinkingEnabled(LlmRequest request) =>
-        request.EnableThinking && ThinkingLevel(request) != ReasoningLevel.None;
+    public static bool UsesThinkingWire(LlmRequest request) =>
+        Applies(request) || ModelCapabilityResolver.UsesDeepSeekReasoningProtocol(request.Model);
 
-    private static ReasoningLevel ThinkingLevel(LlmRequest request) =>
-        request.Model.Capabilities.SupportedReasoningLevels is not null
-            ? ReasoningLevelAdapter.Normalize(request.Provider, request.Model, request.ReasoningLevel)
-            : request.ReasoningLevel;
+    public static bool IsThinkingEnabled(LlmRequest request) =>
+        ReasoningLevelAdapter.DeepSeekEffort(request) is not null;
 
     /// <summary>
     /// On OpenAI Chat Completions with DeepSeek optimization enabled, pass back
@@ -78,31 +76,18 @@ internal static class DeepSeekOptimizationPolicy
     /// </summary>
     public static JsonObject? ThinkingWire(LlmRequest request)
     {
-        if (!Applies(request)) return null;
-        return new JsonObject
-        {
-            ["type"] = IsThinkingEnabled(request) ? "enabled" : "disabled",
-        };
-    }
-
-    /// <summary>
-    /// Anthropic Messages API reasoning effort wire object:
-    /// <c>{"effort": "low" | "high" | "max"}</c>, omitted when thinking is disabled.
-    /// </summary>
-    public static JsonObject? AnthropicOutputConfigWire(LlmRequest request)
-    {
-        if (!Applies(request) || !IsThinkingEnabled(request))
+        if (!UsesThinkingWire(request) || ModelCapabilityResolver.WasReasoningRejected(request.Provider, request.Model))
             return null;
-
-        var effort = ThinkingLevel(request) switch
-        {
-            ReasoningLevel.Low => "low",
-            ReasoningLevel.Medium or ReasoningLevel.High => "high",
-            ReasoningLevel.Max or ReasoningLevel.XHigh or ReasoningLevel.Ultra => "max",
-            _ => "high",
-        };
-        return new JsonObject { ["effort"] = effort };
+        var effective = ReasoningLevelAdapter.Normalize(request.Provider, request.Model, request.ReasoningLevel);
+        if (effective == ReasoningLevel.Auto) return null;
+        return new JsonObject { ["type"] = IsThinkingEnabled(request) ? "enabled" : "disabled" };
     }
+
+    /// <summary>DeepSeek's Anthropic-compatible Messages API uses output_config.effort.</summary>
+    public static JsonObject? AnthropicOutputConfigWire(LlmRequest request) =>
+        UsesThinkingWire(request) && ReasoningLevelAdapter.DeepSeekEffort(request) is { } effort
+            ? new JsonObject { ["effort"] = effort }
+            : null;
 
     public static void ApplyHeaders(HttpRequestMessage message, LlmRequest request)
     {
@@ -162,11 +147,7 @@ internal static class DeepSeekOptimizationPolicy
             || msg.Contains("rate_limit_error", StringComparison.OrdinalIgnoreCase))
             return "RATE_LIMIT";
 
-        if (msg.Contains("context_length_exceeded", StringComparison.OrdinalIgnoreCase)
-            || msg.Contains("maximum context length", StringComparison.OrdinalIgnoreCase)
-            || msg.Contains("context window", StringComparison.OrdinalIgnoreCase)
-            || msg.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase)
-            || msg.Contains("too many tokens", StringComparison.OrdinalIgnoreCase))
+        if (statusCode is null or 200 or 400 or 413 or 422 && LlmApiErrors.IsContextMessage(msg))
             return "CONTEXT_WINDOW_EXCEEDED";
 
         if (statusCode is 400 or 413

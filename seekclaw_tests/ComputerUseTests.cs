@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using SeekClaw.Runtime;
 using SeekClaw.Runtime.ComputerUse;
@@ -280,7 +281,7 @@ public sealed class ComputerUseTests : IAsyncDisposable
         var driver = new MockWorkingDriver();
 
         // 3072x1920 physical, 1536x960 capture (e.g. 50% downsampled)
-        driver.LastCapture = new ScreenCapture(
+        driver.NextCapture = new ScreenCapture(
             Bytes: [0x01],
             Width: 1536,
             Height: 960,
@@ -291,6 +292,8 @@ public sealed class ComputerUseTests : IAsyncDisposable
 
         var tool = new ComputerTool(prompts, driver, new ComputerUseConfig());
         var context = CreateToolContext();
+        var screenshot = await tool.ExecuteAsync(new JsonObject { ["action"] = "screenshot" }, context, CancellationToken.None);
+        Assert.True(screenshot.Success);
 
         var res = await tool.ExecuteAsync(new JsonObject
         {
@@ -302,6 +305,321 @@ public sealed class ComputerUseTests : IAsyncDisposable
         // Transformed from 768, 480 to 1536, 960
         Assert.Equal(1536, driver.LastClickX);
         Assert.Equal(960, driver.LastClickY);
+    }
+
+    [Fact]
+    public async Task InspectScreenshot_UsesConversationGeometryAndRejectsForeignOrSupersededIds()
+    {
+        var prompts = new MockPromptProvider();
+        var driver = new MockWorkingDriver { NextCapture = new([1], 100, 100, PhysicalWidth: 200,
+            PhysicalHeight: 300, OriginX: -200, OriginY: 50) };
+        var inspect = new ComputerInspectTool(prompts, driver);
+        var tool = new ComputerTool(prompts, driver, new() { ActionDelayMs = 0 });
+        var owner = CreateToolContext();
+        var other = CreateToolContext("conversation-b");
+        var observed = await inspect.ExecuteAsync(new() { ["take_screenshot"] = true }, owner, default);
+        var id = observed.StructuredContent?["observation_id"]?.GetValue<string>();
+        Assert.NotNull(id);
+        Assert.Single(observed.Images!);
+        Assert.Equal(-200, observed.StructuredContent?["screen_origin_x"]?.GetValue<int>());
+        Assert.False((await tool.ExecuteAsync(Click(10, 20, id), other, default)).Success);
+        Assert.False((await tool.ExecuteAsync(Click(100, 0, id), owner, default)).Success);
+        Assert.Equal(0, driver.Clicks);
+
+        Assert.True((await tool.ExecuteAsync(Click(10, 20, id), owner, default)).Success);
+        Assert.Equal((-180, 110), (driver.LastClickX, driver.LastClickY));
+        Assert.True((await tool.ExecuteAsync(Click(10, 20), other, default)).Success);
+        Assert.Equal((10, 20), (driver.LastClickX, driver.LastClickY));
+        Assert.False((await tool.ExecuteAsync(Click(10, 20), owner, default)).Success);
+
+        var screenPoint = Click(-10, 20);
+        screenPoint["coordinate_space"] = "screen";
+        Assert.True((await tool.ExecuteAsync(screenPoint, owner, default)).Success);
+        Assert.Equal((-10, 20), (driver.LastClickX, driver.LastClickY));
+        Assert.False((await tool.ExecuteAsync(Click(10, 20, id), owner, default)).Success);
+    }
+
+    [Fact]
+    public async Task CaptureFailure_InvalidatesReference_AndDoesNotHideSuccessfulInput()
+    {
+        var driver = new MockWorkingDriver();
+        var tool = new ComputerTool(new MockPromptProvider(), driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var capture = new JsonObject { ["action"] = "screenshot" };
+        Assert.True((await tool.ExecuteAsync(capture, context, default)).Success);
+        driver.NextCapture = null;
+        var failed = await tool.ExecuteAsync(capture, context, default);
+        Assert.False(failed.Success);
+        Assert.Null(failed.Images);
+        Assert.NotNull(failed.StructuredContent?["screenshot_error"]);
+        Assert.False((await tool.ExecuteAsync(Click(10, 20), context, default)).Success);
+        Assert.Equal(0, driver.Clicks);
+
+        var click = Click(10, 20);
+        click["coordinate_space"] = "screen";
+        click["auto_screenshot"] = true;
+        var result = await tool.ExecuteAsync(click, context, default);
+        Assert.True(result.Success);
+        Assert.Contains("Post-action screenshot unavailable", result.Output);
+        Assert.Equal(1, driver.Clicks);
+    }
+
+    [Fact]
+    public async Task ForegroundChanges_DuringOrAfterCapture_RejectStaleActions()
+    {
+        var driver = new MockWorkingDriver { SupportsForegroundIdentity = true, ForegroundIdentity = "first-hwnd" };
+        await using var wrapped = new DriverFaultSandbox(driver);
+        var tool = new ComputerTool(new MockPromptProvider(), wrapped, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var capture = new JsonObject { ["action"] = "screenshot" };
+        Assert.True((await tool.ExecuteAsync(capture, context, default)).Success);
+        driver.ForegroundIdentity = "other-hwnd";
+        var action = await tool.ExecuteAsync(Click(10, 20), context, default);
+        Assert.False(action.Success);
+        Assert.Contains("foreground window changed", action.Output);
+        Assert.Equal(0, driver.Clicks);
+
+        driver.CaptureOverride = _ =>
+        {
+            driver.ForegroundIdentity = "third-hwnd";
+            return Task.FromResult(driver.NextCapture);
+        };
+        Assert.False((await tool.ExecuteAsync(capture, context, default)).Success);
+    }
+
+    [Fact]
+    public async Task InspectAndInput_SerializeAndCancelQueuedWork()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var driver = new MockWorkingDriver();
+        driver.CaptureOverride = async ct =>
+        {
+            entered.SetResult();
+            await release.Task.WaitAsync(ct);
+            return driver.NextCapture;
+        };
+        var prompts = new MockPromptProvider();
+        var inspect = new ComputerInspectTool(prompts, driver);
+        var tool = new ComputerTool(prompts, driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        using var cancel = new CancellationTokenSource();
+        var observation = inspect.ExecuteAsync(new() { ["take_screenshot"] = true }, context, default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = tool.ExecuteAsync(Click(10, 20), context, cancel.Token);
+        Assert.False(queued.IsCompleted);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        Assert.Equal(0, driver.Clicks);
+        release.SetResult();
+        Assert.True((await observation).Success);
+        Assert.True((await tool.ExecuteAsync(Click(10, 20), context, default)).Success);
+    }
+
+    [Fact]
+    public async Task Shutdown_CancelsActiveAndQueuedCallsAndDisposesDriverOnce()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var driver = new MockWorkingDriver
+        {
+            CaptureOverride = async ct =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return null;
+            }
+        };
+        var tool = new ComputerTool(new MockPromptProvider(), driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var active = tool.ExecuteAsync(new() { ["action"] = "screenshot" }, context, default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = tool.ExecuteAsync(Click(10, 20), context, default);
+        var session = ComputerUseSession.For(driver);
+        await session.CloseAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await session.CloseAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => active);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tool.ExecuteAsync(Click(10, 20), context, default));
+        Assert.Equal(1, driver.Disposals);
+        Assert.Equal(0, driver.Clicks);
+    }
+
+    [Fact]
+    public void WindowsInput_PartialKeyBatchReleasesOnlyAcceptedPressesEvenOnCancellation()
+    {
+        WindowsDriver.Win32.INPUT[] batch = Enumerable.Range(1, 6).Select(index =>
+            new WindowsDriver.Win32.INPUT { type = (uint)index }).ToArray();
+        var sent = new List<uint[]>();
+        using var cancellation = new CancellationTokenSource();
+        var failure = WindowsDriver.SendBatch(batch, 3, cancellation.Token, inputs =>
+        {
+            sent.Add(inputs.Select(input => input.type).ToArray());
+            cancellation.Cancel();
+            return sent.Count == 1 ? 2u : (uint)inputs.Length;
+        });
+        Assert.Contains("accepted 2 of 6", failure);
+        Assert.Equal(new uint[] { 5, 6 }, sent[1]);
+        Assert.Throws<OperationCanceledException>(() => WindowsDriver.SendBatch(batch, 3, cancellation.Token,
+            _ => throw new InvalidOperationException("Canceled work must not reach SendInput.")));
+    }
+
+    [Theory]
+    [InlineData(0u, 0u, null)]
+    [InlineData(3u, 1u, 4u)]
+    public void WindowsInput_PartialUnicodePairCleansUpOnlyUnreleasedUnit(uint accepted, uint cleanupAccepted, uint? release)
+    {
+        WindowsDriver.Win32.INPUT[] batch = Enumerable.Range(1, 4).Select(index =>
+            new WindowsDriver.Win32.INPUT { type = (uint)index }).ToArray();
+        var calls = 0;
+        var failure = WindowsDriver.SendBatch(batch, 0, default, inputs =>
+        {
+            if (++calls == 1) return accepted;
+            Assert.Equal(release, Assert.Single(inputs).type);
+            return cleanupAccepted;
+        }, interleavedPairs: true);
+        Assert.Contains($"accepted {accepted} of 4", failure);
+        Assert.Equal(release.HasValue ? 2 : 1, calls);
+    }
+
+    [Fact]
+    public async Task UiTreeCoordinates_UseExplicitScreenSpaceEvenWithDownsampledFrame()
+    {
+        var driver = new MockWorkingDriver { NextCapture = new([1], 960, 540, PhysicalWidth: 1920, PhysicalHeight: 1080) };
+        var prompts = new MockPromptProvider();
+        var inspection = new ComputerInspectTool(prompts, driver);
+        var tool = new ComputerTool(prompts, driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var inspected = await inspection.ExecuteAsync(new() { ["take_screenshot"] = true }, context, default);
+        Assert.Contains("Center:(140, 215)", inspected.Output);
+        var click = Click(140, 215);
+        click["coordinate_space"] = "screen";
+        Assert.True((await tool.ExecuteAsync(click, context, default)).Success);
+        Assert.Equal((140, 215), (driver.LastClickX, driver.LastClickY));
+    }
+
+    [Fact]
+    public async Task GeometryOrWindowBoundsChange_RejectsBoundInput()
+    {
+        var driver = new MockWorkingDriver
+        {
+            SupportsForegroundIdentity = true, ForegroundIdentity = "hwnd:0,0,100,100",
+            SupportsLiveCaptureGeometry = true, LiveGeometry = ScreenMetrics.Default
+        };
+        await using var wrapped = new DriverFaultSandbox(driver);
+        var tool = new ComputerTool(new MockPromptProvider(), wrapped, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var screenshot = new JsonObject { ["action"] = "screenshot" };
+        var result = await tool.ExecuteAsync(screenshot, context, default);
+        var id = result.StructuredContent?["screenshot"]?["observation_id"]?.GetValue<string>();
+        Assert.NotNull(id);
+        Assert.Equal("bound", result.StructuredContent?["screenshot"]?["geometry_binding"]?.GetValue<string>());
+
+        driver.LiveGeometry = ScreenMetrics.Default with { OriginX = -100 };
+        var movedScreen = await tool.ExecuteAsync(Click(10, 20, id), context, default);
+        Assert.False(movedScreen.Success);
+        Assert.Contains("screen geometry changed", movedScreen.Output);
+
+        driver.LiveGeometry = ScreenMetrics.Default;
+        Assert.False((await tool.ExecuteAsync(Click(10, 20, id), context, default)).Success);
+        var refreshed = await tool.ExecuteAsync(screenshot, context, default);
+        var refreshedId = refreshed.StructuredContent?["screenshot"]?["observation_id"]?.GetValue<string>();
+        Assert.NotNull(refreshedId);
+        Assert.NotEqual(id, refreshedId);
+        Assert.False((await tool.ExecuteAsync(Click(10, 20, id), context, default)).Success);
+        driver.ForegroundIdentity = "hwnd:101,0,200,100";
+        var movedWindow = await tool.ExecuteAsync(Click(10, 20, refreshedId), context, default);
+        Assert.False(movedWindow.Success);
+        Assert.Contains("foreground window changed", movedWindow.Output);
+        Assert.Equal(0, driver.Clicks);
+
+        driver.CaptureOverride = _ =>
+        {
+            driver.LiveGeometry = ScreenMetrics.Default with { OriginX = -100 };
+            return Task.FromResult(driver.NextCapture);
+        };
+        Assert.False((await tool.ExecuteAsync(screenshot, context, default)).Success);
+    }
+
+    [Theory]
+    [InlineData(false, "unsupported", true)]
+    [InlineData(true, "unavailable", false)]
+    public async Task UnknownForeground_IsReportedAndNeverTreatedAsAValidatedMatch(
+        bool supportsForeground, string expectedBinding, bool expectedClick)
+    {
+        var driver = new MockWorkingDriver { SupportsForegroundIdentity = supportsForeground };
+        var tool = new ComputerTool(new MockPromptProvider(), driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var screenshot = await tool.ExecuteAsync(new() { ["action"] = "screenshot" }, context, default);
+        Assert.True(screenshot.Success);
+        var frame = screenshot.StructuredContent?["screenshot"];
+        Assert.Equal(expectedBinding, frame?["foreground_binding"]?.GetValue<string>());
+        var id = frame?["observation_id"]?.GetValue<string>();
+        Assert.NotNull(id);
+        Assert.Equal(expectedClick, (await tool.ExecuteAsync(Click(10, 20, id), context, default)).Success);
+        Assert.Equal(expectedClick ? 1 : 0, driver.Clicks);
+    }
+
+    [Fact]
+    public async Task InspectScreenshot_DiscardsHierarchyWhenForegroundChangesBetweenObservations()
+    {
+        var driver = new MockWorkingDriver { SupportsForegroundIdentity = true, ForegroundIdentity = "first" };
+        driver.OnInspect = () => driver.ForegroundIdentity = "second";
+        var inspection = new ComputerInspectTool(new MockPromptProvider(), driver);
+        var result = await inspection.ExecuteAsync(new() { ["take_screenshot"] = true }, CreateToolContext(), default);
+        Assert.True(result.Success);
+        Assert.Single(result.Images!);
+        Assert.DoesNotContain("SubmitButton", result.Output);
+        Assert.Contains("inspected bounds were discarded", result.Output);
+    }
+
+    [Fact]
+    public async Task SandboxTimeout_DoesNotReleaseNativeInputSlotUntilDriverReturns()
+    {
+        var deadlineSignaled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishDriver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var driver = new MockWorkingDriver();
+        driver.ClickOverride = async token =>
+        {
+            if (driver.Clicks == 1)
+            {
+                using var registration = token.Register(() => deadlineSignaled.TrySetResult());
+                await finishDriver.Task;
+            }
+            return ActionResult.Ok("driver returned");
+        };
+        await using var sandbox = new DriverFaultSandbox(driver, 5, TimeSpan.FromMilliseconds(50));
+        var timedOut = sandbox.ClickAsync(10, 20, MouseButton.Left, 1, default);
+        await deadlineSignaled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = sandbox.ClickAsync(10, 20, MouseButton.Left, 1, default);
+        Assert.False(timedOut.IsCompleted);
+        Assert.False(queued.IsCompleted);
+        Assert.Equal(1, driver.Clicks);
+        finishDriver.TrySetResult();
+        Assert.False((await timedOut.WaitAsync(TimeSpan.FromSeconds(5))).Success);
+        Assert.True((await queued.WaitAsync(TimeSpan.FromSeconds(5))).Success);
+    }
+
+    [Fact]
+    public async Task HelperCancellation_StopsIsolatedChildBeforeReturning()
+    {
+        var info = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30")
+            : new ProcessStartInfo("/bin/sleep", "30");
+        info.CreateNoWindow = true;
+        info.UseShellExecute = false;
+        using var child = ComputerUseProcess.Start(info, default)!;
+        using var cancellation = new CancellationTokenSource();
+        var waiting = ComputerUseProcess.WaitForExitAsync(child, cancellation.Token);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(child.HasExited);
+    }
+
+    private static JsonObject Click(int x, int y, string? observationId = null)
+    {
+        var args = new JsonObject { ["action"] = "left_click", ["coordinate"] = new JsonArray { x, y } };
+        if (observationId is not null) args["observation_id"] = observationId;
+        return args;
     }
 
     [Fact]
@@ -320,7 +638,7 @@ public sealed class ComputerUseTests : IAsyncDisposable
         Assert.True(metrics.LogicalHeight > 0);
     }
 
-    private ToolContext CreateToolContext()
+    private ToolContext CreateToolContext(string sessionId = "conversation-a")
     {
         var bus = new EventBus();
         var ws = new WorkspaceManager().Detect(_tempDir);
@@ -328,7 +646,8 @@ public sealed class ComputerUseTests : IAsyncDisposable
         {
             Workspace = ws,
             Events = bus,
-            Agent = new AgentConfig()
+            Agent = new AgentConfig(),
+            SessionId = sessionId
         };
     }
 
@@ -390,17 +709,29 @@ public sealed class ComputerUseTests : IAsyncDisposable
         public IAccessibilityProvider AccessibilityProvider => this;
 
         public ScreenCapture? LastCapture { get; set; }
+        public ScreenCapture? NextCapture { get; set; } = new([0x89, 0x50, 0x4E, 0x47], 1920, 1080);
+        public Func<CancellationToken, Task<ScreenCapture?>>? CaptureOverride { get; set; }
+        public bool SupportsForegroundIdentity { get; set; }
+        public string? ForegroundIdentity { get; set; }
+        public bool SupportsLiveCaptureGeometry { get; set; }
+        public ScreenMetrics? LiveGeometry { get; set; }
+        public Action? OnInspect { get; set; }
+        public Func<CancellationToken, Task<ActionResult>>? ClickOverride { get; set; }
+        public int Clicks { get; private set; }
+        public int Disposals { get; private set; }
         public ScreenMetrics Metrics { get; set; } = ScreenMetrics.Default;
         public ScreenMetrics GetScreenMetrics() => Metrics;
+        public ScreenMetrics? GetLiveCaptureGeometry() => LiveGeometry;
 
         public DriverCapabilities GetCapabilities() =>
             new(true, true, true, true, true, false, PlatformName, "Working mock");
 
         public Task<ScreenCapture?> CaptureScreenAsync(int monitorIndex, CancellationToken ct) =>
-            Task.FromResult<ScreenCapture?>(new ScreenCapture([0x89, 0x50, 0x4E, 0x47], 1920, 1080));
+            CaptureOverride?.Invoke(ct) ?? Task.FromResult(LastCapture = NextCapture);
 
         public Task<UiHierarchyResult> GetVisualElementsAsync(CancellationToken ct)
         {
+            OnInspect?.Invoke();
             var elements = new List<UiElementInfo>
             {
                 new("btn_submit", "SubmitButton", "Button", 100, 200, 80, 30)
@@ -410,6 +741,8 @@ public sealed class ComputerUseTests : IAsyncDisposable
 
         public Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct)
         {
+            Clicks++;
+            if (ClickOverride is { } click) return click(ct);
             LastClickX = x;
             LastClickY = y;
             return Task.FromResult(ActionResult.Ok($"Clicked at ({x}, {y})", "click", x, y));
@@ -427,6 +760,8 @@ public sealed class ComputerUseTests : IAsyncDisposable
         public Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct) =>
             Task.FromResult(ActionResult.Ok($"Scrolled {deltaY}", "scroll", x, y));
 
+        public Task<string?> GetActiveWindowIdentityAsync(CancellationToken ct) => Task.FromResult(ForegroundIdentity);
+
         public Task<string?> GetActiveWindowTitleAsync(CancellationToken ct) =>
             Task.FromResult<string?>("Mock Active Window");
 
@@ -439,7 +774,11 @@ public sealed class ComputerUseTests : IAsyncDisposable
         public Task<bool> FocusWindowAsync(string titleOrId, CancellationToken ct) =>
             Task.FromResult(true);
 
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync()
+        {
+            Disposals++;
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class MockPromptProvider : IPromptProvider

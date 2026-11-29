@@ -14,7 +14,7 @@ import ProcessActivityGroup from './ProcessActivityGroup.vue'
 import SubAgentActivityList from './SubAgentActivityList.vue'
 import ToolCallRow from './ToolCallRow.vue'
 import ViewedImagesActivity from './ViewedImagesActivity.vue'
-import { phaseStatusText, preparingToolLabel } from './tool-presentation'
+import { groupCompletedFileEdits, phaseStatusText, preparingToolLabel, type DisplayToolActivity } from './tool-presentation'
 
 const props = withDefaults(defineProps<{
   turn: ConversationTurnProjection
@@ -126,7 +126,7 @@ const allEvents = computed(() => {
     return true
   })
 })
-type ActivityStep = { kind: 'activity'; id: string; tools: ToolActivity[]; reasoning: string[] }
+type ActivityStep = { kind: 'activity'; id: string; tools: DisplayToolActivity[]; reasoning: string[] }
 type MessageStep = { kind: 'message'; id: string; item: ConversationProcessItem }
 type LifecycleStep = { kind: 'lifecycle'; id: string; events: SubAgentLifecycleEvent[] }
 type ProcessStep = ActivityStep | MessageStep | LifecycleStep
@@ -251,7 +251,18 @@ const processSteps = computed(() => {
       steps.push({ kind: 'activity', id: `reasoning:${props.turn.id}`, tools: [], reasoning: pendingReasoning })
     }
   }
-  return steps
+  const mergedEdits = groupCompletedFileEdits(steps.flatMap((step) => step.kind === 'activity' ? step.tools : []))
+  if (!mergedEdits.size) return steps
+  // Keep the first row in place, even when later edits crossed a message or tool section.
+  for (const step of steps) {
+    if (step.kind !== 'activity') continue
+    step.tools = step.tools.flatMap((tool) => {
+      const merged = mergedEdits.get(tool.id)
+      return merged === null ? [] : [merged ?? tool]
+    })
+  }
+  return steps.filter((step) => step.kind !== 'activity' || step.tools.length > 0
+    || (!props.turn.running && step.reasoning.length > 0))
 })
 function awaitsApproval(tool: ToolActivity): boolean {
   return props.approvalCallIds?.has(tool.callId ?? tool.id) === true
@@ -436,12 +447,14 @@ function onToggle(event: Event): void {
               :expanded="activityDisclosures.has(`tool:${step.tools[0]!.id}`)"
               @update:expanded="setSingleToolDisclosure(step, step.tools[0]!, $event)"
               @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
+              @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
               @open-sub-agent="emit('openSubAgent', $event)" />
             <ProcessActivityGroup v-else :tools="step.tools" :reasoning="turn.running ? undefined : step.reasoning"
               :expanded="activityDisclosures.has(step.id)" :activity-disclosures="activityDisclosures"
               :approval-call-ids="turn.running ? approvalCallIds : undefined" :active-approval-call-id="activeApprovalCallId"
               @update:expanded="setActivityDisclosure(step.id, $event)" @set-activity-disclosure="setActivityDisclosure"
               @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
+              @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
               @open-sub-agent="emit('openSubAgent', $event)" />
           </template>
           <ViewedImagesActivity v-else-if="step.kind === 'viewed-images'" :images="step.images" :image-sources="imageSources"
@@ -498,17 +511,18 @@ function onToggle(event: Event): void {
 .conversation-process:has(+ .collapse-wipe-host:not(:empty)) { margin-bottom: 4px; }
 .conversation-process.is-entering { animation: process-header-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 @keyframes process-header-enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
-.conversation-process > summary { display: flex; align-items: center; gap: 8px; min-height: 27px; width: fit-content; max-width: 100%; padding: 2px 0; border-radius: 5px; cursor: pointer; list-style: none; font-size: 13px; line-height: 1.45; }
+.conversation-process > summary { display: flex; align-items: center; gap: 6px; min-height: 28px; width: fit-content; max-width: 100%; padding: 3px 6px; margin-inline-start: -6px; border-radius: 7px; cursor: pointer; list-style: none; font-size: 13px; line-height: 1.45; }
 .conversation-process > summary::-webkit-details-marker { display: none; }
-.conversation-process > summary:hover, .conversation-process[open] > summary { color: var(--text-secondary); }
+.conversation-process > summary:hover { background: var(--chat-control-hover); }
+.conversation-process > summary:hover, .conversation-process[open] > summary { color: var(--text); }
 .conversation-process > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .process-chevron, .process-state { flex-shrink: 0; }
-.process-chevron { transition: transform 120ms ease; }
+.process-chevron { opacity: 0.7; transition: transform 120ms ease; }
 .conversation-process[open] > summary .process-chevron { transform: rotate(90deg); }
-.process-title { flex-shrink: 0; font-weight: 550; }
+.process-title { flex-shrink: 0; color: var(--text-secondary); font-weight: 500; }
 .process-state.is-error { color: var(--danger); }
 .process-description { min-width: 0; overflow: hidden; color: var(--text-muted); text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
-.process-history { gap: 2px; margin: 4px 0 8px 6px; padding: 2px 0 2px 14px; border-left: 1px solid var(--border); overflow: clip; block-size: auto; opacity: 1; transition: block-size 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease; }
+.process-history { gap: 1px; margin: 4px 0 9px 6px; padding: 2px 0 2px 12px; border-inline-start: 1px solid var(--border); overflow: clip; block-size: auto; opacity: 1; transition: block-size 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease; }
 @starting-style { .conversation-process[open] > .process-history { block-size: 0; opacity: 0; } }
 .process-step { display: flow-root; min-width: 0; }
 .process-notice { display: flex; align-items: center; gap: 8px; min-height: 27px; color: var(--text-muted); font-size: 13px; line-height: 1.45; }

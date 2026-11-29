@@ -91,6 +91,7 @@ public sealed class SeekClawDatabase
             PRAGMA busy_timeout=10000;
 
             DROP TABLE IF EXISTS session_context_checkpoints;
+            DROP TABLE IF EXISTS session_model_context;
             DROP TABLE IF EXISTS messages;
             DROP TABLE IF EXISTS session_goals;
             DROP TABLE IF EXISTS execution_records;
@@ -181,6 +182,14 @@ public sealed class SeekClawDatabase
             CREATE INDEX IF NOT EXISTS ix_session_context_checkpoints_message
                 ON session_context_checkpoints(covered_through_id);
 
+            CREATE TABLE IF NOT EXISTS session_model_context (
+                scope TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                projection_json TEXT NOT NULL,
+                PRIMARY KEY (scope, session_id),
+                FOREIGN KEY (scope, session_id) REFERENCES sessions(scope, id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS session_goals (
                 scope TEXT NOT NULL,
                 session_id TEXT NOT NULL,
@@ -249,12 +258,24 @@ public sealed class SeekClawDatabase
         EnsureColumn(connection, "sessions", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(connection, "sessions", "output_tokens", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(connection, "sessions", "output_elapsed_ms", "INTEGER NOT NULL DEFAULT 0");
+        if (EnsureColumn(connection, "sessions", "has_started", "INTEGER NOT NULL DEFAULT 0"))
+        {
+            using var backfill = connection.CreateCommand();
+            backfill.CommandText = """
+                UPDATE sessions SET has_started = 1
+                WHERE llm_rounds > 0 OR execution_steps > 0 OR EXISTS (
+                    SELECT 1 FROM messages WHERE messages.scope = sessions.scope
+                        AND messages.session_id = sessions.id
+                        AND json_valid(payload_json) AND json_extract(payload_json, '$.role') = 'user');
+                """;
+            backfill.ExecuteNonQuery();
+        }
         EnsureColumn(connection, "scheduled_tasks", "session_id", "TEXT NULL");
         EnsureColumn(connection, "scheduled_tasks", "run_in_worktree", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(connection, "scheduled_tasks", "notification_policy", "TEXT NOT NULL DEFAULT 'always'");
     }
 
-    private static void EnsureColumn(
+    private static bool EnsureColumn(
         SqliteConnection connection,
         string table,
         string column,
@@ -262,10 +283,11 @@ public sealed class SeekClawDatabase
     {
         using var check = connection.CreateCommand();
         check.CommandText = $"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}';";
-        if (Convert.ToInt64(check.ExecuteScalar()) != 0) return;
+        if (Convert.ToInt64(check.ExecuteScalar()) != 0) return false;
 
         using var alter = connection.CreateCommand();
         alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
         alter.ExecuteNonQuery();
+        return true;
     }
 }

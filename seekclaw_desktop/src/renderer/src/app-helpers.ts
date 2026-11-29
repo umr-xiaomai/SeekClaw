@@ -1,5 +1,5 @@
 import { ReasoningLevel } from './types'
-import type { ModelReasoningCapabilities } from './model-reasoning'
+import type { ModelReasoningCapabilities, ResolvedModelReasoning } from './model-reasoning'
 import { parseConversationWidgets } from './conversation-widgets'
 import { countDiffLines } from './diff-parser'
 import { isInternalUserMessage } from './internal-messages'
@@ -52,6 +52,7 @@ export interface RuntimeSessionHeader {
   archived?: boolean
   createdAt: string
   updatedAt: string
+  hasStarted?: boolean
   reasoningLevel?: string
   modelRef?: string | null
   networkEnabled?: boolean
@@ -106,9 +107,14 @@ export interface RuntimeProject {
 }
 
 export interface RuntimeModelCatalogItem {
+  configuredDefault?: boolean
   ref: string
+  id?: string
+  alias?: string
+  displayName?: string
   active: boolean
   requestDefaultReasoningLevel?: string
+  reasoning?: ResolvedModelReasoning
   capabilities?: ModelReasoningCapabilities & { vision?: boolean }
 }
 
@@ -116,7 +122,7 @@ export function normalizeReasoningLevel(value?: string): ReasoningLevel {
   const normalized = value?.toLocaleLowerCase()
   return Object.values(ReasoningLevel).includes(normalized as ReasoningLevel)
     ? normalized as ReasoningLevel
-    : ReasoningLevel.High
+    : ReasoningLevel.Auto
 }
 
 export function formatPromptWithFiles(content: string, files?: FileAttachment[]): string {

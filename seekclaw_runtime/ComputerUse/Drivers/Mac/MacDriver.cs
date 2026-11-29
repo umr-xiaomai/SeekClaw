@@ -49,6 +49,7 @@ public sealed class MacDriver : IComputerDriver, IScreenCapture, IInputControlle
 
             return UiHierarchyResult.Ok("macOS Desktop", []);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             return UiHierarchyResult.Failed($"macOS visual inspection failed: {ex.Message}");
@@ -68,14 +69,14 @@ public sealed class MacDriver : IComputerDriver, IScreenCapture, IInputControlle
         };
         try
         {
-            using var proc = Process.Start(psi);
+            using var proc = ComputerUseProcess.Start(psi, ct);
             if (proc != null)
             {
-                var title = (await proc.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false)).Trim();
-                await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                var title = (await ComputerUseProcess.ReadOutputAsync(proc, ct).ConfigureAwait(false)).Trim();
                 return string.IsNullOrEmpty(title) ? null : title;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { }
 
         return null;
@@ -100,13 +101,14 @@ public sealed class MacDriver : IComputerDriver, IScreenCapture, IInputControlle
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            using var proc = Process.Start(psi);
+            using var proc = ComputerUseProcess.Start(psi, ct);
             if (proc != null)
             {
-                await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                await ComputerUseProcess.WaitForExitAsync(proc, ct).ConfigureAwait(false);
                 return proc.ExitCode == 0;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { }
 
         return false;

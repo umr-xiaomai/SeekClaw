@@ -1,20 +1,21 @@
 <script setup lang="ts">
 import { ArrowUpRight, Check, ChevronRight, Circle, CircleAlert, CircleDot, FileOutput, FileText, Image, ListChecks, PanelTop, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
 import { computed, ref } from 'vue'
-import { parseUnifiedDiff } from '../diff-parser'
+import { createToolDiffPreview, type ToolDiffPreview } from '../conversation-diffs'
 import { subAgentsFromTool } from '../subagent-activity'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import McpToolContent from './McpToolContent.vue'
 import SubAgentActivityList from './SubAgentActivityList.vue'
-import { commandResult, toolDiffStats, toolDisplayState, toolInput, toolKind, toolLabel, toolPlan, toolTarget } from './tool-presentation'
+import { commandResult, toolDiffStats, toolDisplayState, toolInput, toolKind, toolLabel, toolPlan, toolTarget, type DisplayToolActivity } from './tool-presentation'
 
 const props = withDefaults(defineProps<{
-  tool: ToolActivity
+  tool: DisplayToolActivity
   expanded?: boolean
   awaitingApproval?: boolean
 }>(), { expanded: undefined, awaitingApproval: false })
 const emit = defineEmits<{
   openDiff: [filePath: string, diff: string]
+  openDiffPreview: [preview: ToolDiffPreview, trigger: HTMLButtonElement]
   openBrowserResult: [tool: ToolActivity]
   openSubAgent: [activity: SubAgentActivity]
   'update:expanded': [expanded: boolean]
@@ -43,26 +44,29 @@ const planStatus = {
   done: { icon: Check, label: '已完成' }
 }
 const command = computed(() => commandResult(props.tool))
+const terminalOutput = computed(() => command.value?.output ?? props.tool.output)
+const highlightRunning = computed(() => kind.value === 'shell' && state.value === 'running' && !isWaiting.value)
 const diffStats = computed(() => toolDiffStats(props.tool))
 const hasDiffBadge = computed(() => diffStats.value.addedLines > 0 || diffStats.value.removedLines > 0)
 const hasBrowserResult = computed(() => kind.value === 'browser' && state.value !== 'running'
   && Boolean(props.tool.output || props.tool.content?.length || props.tool.structuredContent != null))
 
 const MAX_INLINE_DIFF_LINES = 60
+const patches = computed(() => (props.tool.fileEdits ?? [props.tool]).flatMap((edit) =>
+  edit.diff?.trim() ? [{ path: edit.filePath || target.value || '变更预览', diff: edit.diff }] : []))
+const diffPreview = computed(() => isExpanded.value && patches.value.length ? createToolDiffPreview(patches.value) : null)
 const inlineDiffPreview = computed(() => {
-  if (!isExpanded.value || !props.tool.diff) return null
-  const files = parseUnifiedDiff(props.tool.diff, props.tool.filePath || target.value || 'patch')
-  if (files.length === 0) return null
   let remaining = MAX_INLINE_DIFF_LINES
   let hiddenLines = 0
-  const preview = files.flatMap((file) => {
-    const lines = file.hunks.flatMap((hunk) => hunk.lines)
+  const files = (diffPreview.value?.files ?? []).flatMap((file) => file.edits.flatMap((edit, index) => {
+    const lines = edit.hunks.flatMap((hunk) => hunk.lines)
     const visible = lines.slice(0, remaining)
     remaining -= visible.length
     hiddenLines += lines.length - visible.length
-    return visible.length ? [{ path: file.displayPath, lines: visible }] : []
-  })
-  return preview.length ? { files: preview, hiddenLines } : null
+    const label = file.edits.length > 1 ? `${file.path} · 第 ${index + 1} 次编辑` : file.path
+    return visible.length ? [{ label, lines: visible }] : []
+  }))
+  return { files, hiddenLines }
 })
 
 function onToggle(event: Event): void {
@@ -73,21 +77,25 @@ function onToggle(event: Event): void {
   emit('update:expanded', open)
 }
 
-function openFullDiff(): void {
-  if (props.tool.diff) emit('openDiff', props.tool.filePath || target.value || '变更预览', props.tool.diff)
+function openFullDiff(event: MouseEvent): void {
+  if (props.tool.fileEdits && diffPreview.value && event.currentTarget instanceof HTMLButtonElement) {
+    emit('openDiffPreview', diffPreview.value, event.currentTarget)
+  } else if (props.tool.diff) {
+    emit('openDiff', props.tool.filePath || target.value || '变更预览', props.tool.diff)
+  }
 }
 </script>
 
 <template>
   <SubAgentActivityList v-if="subAgents.length" :agents="subAgents" @open-sub-agent="emit('openSubAgent', $event)" />
   <details v-else class="tool-call" :class="{
-    'is-running': state === 'running',
+    'is-running': state === 'running', 'is-shell': kind === 'shell',
     'is-interrupted': state === 'interrupted', 'is-waiting': isWaiting
   }"
     :open="isExpanded" @toggle="onToggle">
     <summary :title="target || tool.name">
       <component :is="icon" :size="14" class="activity-icon" aria-hidden="true" />
-      <span class="activity-label">
+      <span class="activity-label" :class="{ 'thinking-shimmer': highlightRunning }">
         <span>{{ label }}</span>
         <code v-if="summaryTarget && kind === 'shell'" class="activity-command">{{ summaryTarget }}</code>
         <span v-else-if="summaryTarget" class="activity-target">{{ summaryTarget }}</span>
@@ -96,14 +104,23 @@ function openFullDiff(): void {
         <span class="stat-add">+{{ diffStats.addedLines }}</span>
         <span class="stat-del">-{{ diffStats.removedLines }}</span>
       </span>
-      <span v-if="state === 'running' && !isWaiting" class="run-dot" aria-hidden="true" />
       <ChevronRight :size="12" class="activity-chevron" aria-hidden="true" />
     </summary>
     <div v-if="isExpanded" class="tool-call-body">
-      <div class="tool-call-meta">
-        <span>{{ tool.name }}</span>
-        <span v-if="command?.exitCode !== undefined">退出码 {{ command.exitCode }}</span>
-        <span v-else-if="command?.status === 'running'">命令会话仍在运行</span>
+      <section v-if="kind === 'shell'" class="tool-terminal" aria-label="命令详情">
+        <header class="tool-terminal-header">
+          <span>Shell</span>
+          <span v-if="command?.exitCode !== undefined" class="tool-terminal-status">退出码 {{ command.exitCode }}</span>
+          <span v-else-if="state === 'running' || command?.status === 'running'">正在运行</span>
+          <span v-else-if="state === 'error'">命令执行失败</span>
+        </header>
+        <div v-if="input || terminalOutput" class="tool-terminal-scroll" tabindex="0" aria-label="命令和输出">
+          <pre v-if="input" class="tool-terminal-input" aria-label="命令">{{ input }}</pre>
+          <pre v-if="terminalOutput" class="tool-terminal-output" aria-label="工具输出">{{ terminalOutput }}</pre>
+        </div>
+      </section>
+      <div v-else class="tool-call-meta">
+        <span>{{ tool.fileEdits ? `${tool.fileEdits.length} 次编辑` : tool.name }}</span>
       </div>
       <template v-if="plan">
         <p v-if="plan.explanation" class="tool-plan-explanation">{{ plan.explanation }}</p>
@@ -118,22 +135,22 @@ function openFullDiff(): void {
           </li>
         </ol>
       </template>
-      <pre v-else-if="input" class="tool-call-code" aria-label="工具参数" tabindex="0">{{ input }}</pre>
-      <template v-if="inlineDiffPreview">
-        <section v-for="file in inlineDiffPreview.files" :key="file.path" class="tool-inline-diff" :aria-label="`差异预览 ${file.path}`">
-          <div class="tool-diff-path" :title="file.path">{{ file.path }}</div>
+      <pre v-else-if="input && kind !== 'shell' && !tool.fileEdits" class="tool-call-code" aria-label="工具参数" tabindex="0">{{ input }}</pre>
+      <template v-if="diffPreview">
+        <section v-for="file in inlineDiffPreview.files" :key="file.label" class="tool-inline-diff" :aria-label="`差异预览 ${file.label}`">
+          <div class="tool-diff-path" :title="file.label">{{ file.label }}</div>
           <div v-for="(line, index) in file.lines" :key="index" class="tool-diff-line" :class="`diff-${line.type}`">
             <span class="tool-diff-gutter" aria-hidden="true">{{ line.newLineNumber ?? line.oldLineNumber ?? '' }}</span>
             <span class="tool-diff-text"><span aria-hidden="true">{{ line.type === 'addition' ? '+' : line.type === 'deletion' ? '−' : ' ' }} </span>{{ line.content }}</span>
           </div>
         </section>
         <p v-if="inlineDiffPreview.hiddenLines" class="tool-diff-more">另有 {{ inlineDiffPreview.hiddenLines }} 行未显示</p>
+        <pre v-for="(patch, index) in diffPreview.unparsed" :key="index" class="tool-call-code" aria-label="差异预览" tabindex="0">{{ patch.diff }}</pre>
       </template>
-      <pre v-else-if="tool.diff" class="tool-call-code" aria-label="差异预览" tabindex="0">{{ tool.diff }}</pre>
       <McpToolContent v-if="kind === 'mcp' || tool.content?.length || tool.structuredContent != null" :tool="tool" embedded />
-      <pre v-else-if="command ? command.output : tool.output" class="tool-call-code" aria-label="工具输出" tabindex="0">{{ command ? command.output : tool.output }}</pre>
-      <div v-if="tool.diff || hasBrowserResult" class="tool-call-actions">
-        <button v-if="tool.diff" class="tool-action" type="button" @click="openFullDiff">
+      <pre v-else-if="tool.output && kind !== 'shell' && !tool.fileEdits" class="tool-call-code" aria-label="工具输出" tabindex="0">{{ tool.output }}</pre>
+      <div v-if="patches.length || hasBrowserResult" class="tool-call-actions">
+        <button v-if="patches.length" class="tool-action" type="button" @click="openFullDiff">
           在右侧查看差异 <ArrowUpRight :size="12" aria-hidden="true" />
         </button>
         <button v-if="hasBrowserResult" class="tool-action" type="button" @click="emit('openBrowserResult', tool)">
@@ -149,34 +166,65 @@ function openFullDiff(): void {
 .tool-call > summary {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: fit-content;
   min-width: 0;
   max-width: 100%;
-  min-height: 29px;
-  padding: 2px 0;
-  border-radius: 5px;
+  min-height: 26px;
+  margin-inline-start: -5px;
+  padding: 3px 5px;
+  border-radius: 6px;
   cursor: pointer;
   list-style: none;
 }
 .tool-call > summary::-webkit-details-marker { display: none; }
 .tool-call > summary:hover, .tool-call[open] > summary { color: var(--text); }
+.tool-call > summary:hover { background: var(--chat-control-hover); }
 .tool-call > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .activity-icon, .activity-chevron { flex: none; }
 .activity-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .activity-command, .activity-target { margin-left: 5px; color: var(--text-secondary); }
-.activity-command { font: 12px/1.5 var(--font-mono); }
-.activity-chevron { transition: transform 130ms ease; }
+.activity-command { font: inherit; }
+.activity-label.thinking-shimmer :is(.activity-command, .activity-target) { color: inherit; }
+.activity-chevron { opacity: .62; transition: transform 130ms ease, opacity 130ms ease; }
+.tool-call > summary:is(:hover, :focus-visible) .activity-chevron, .tool-call[open] .activity-chevron { opacity: 1; }
 .tool-call[open] > summary .activity-chevron { transform: rotate(90deg); }
 .tool-diff-stats { display: inline-flex; align-items: center; gap: 5px; flex: none; font: 11px/1.4 var(--font-mono); }
 .stat-add { color: var(--success); }
 .stat-del { color: var(--danger); }
 .is-running > summary { color: var(--text-secondary); }
-.is-running .activity-command { color: var(--text); }
 .is-waiting > summary, .is-interrupted > summary { color: var(--warning); }
-.run-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: tool-pulse 1.7s ease-in-out infinite; }
-@keyframes tool-pulse { 50% { opacity: .35; } }
 .tool-call-body { min-width: 0; margin: 2px 0 3px 7px; padding: 4px 0 7px 13px; border-left: 1px solid var(--border); }
+.is-shell .tool-call-body { margin: 3px 0 7px 22px; padding: 0; border: 0; }
+.tool-terminal {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--chat-card-bg);
+}
+.tool-terminal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+.tool-terminal-header > :first-child { color: var(--text-secondary); font-weight: 550; }
+.tool-terminal-status { font-variant-numeric: tabular-nums; }
+.tool-terminal-scroll { max-height: 244px; overflow: auto; padding: 2px 10px 9px; }
+.tool-terminal-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tool-terminal-input, .tool-terminal-output {
+  min-width: max-content;
+  margin: 0;
+  color: var(--text-secondary);
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre;
+}
+.tool-terminal-input { color: var(--text-muted); }
+.tool-terminal-input + .tool-terminal-output { margin-top: 7px; }
 .tool-call-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 4px; font-size: 11px; overflow-wrap: anywhere; }
 .tool-plan-explanation { margin: 0 0 4px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .tool-plan-steps { display: grid; gap: 4px; margin: 0 0 7px; padding: 0; list-style: none; }
@@ -213,6 +261,5 @@ function openFullDiff(): void {
 .tool-action:hover { background: var(--surface-hover); color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
   .activity-chevron { transition: none; }
-  .run-dot { animation: none; }
 }
 </style>

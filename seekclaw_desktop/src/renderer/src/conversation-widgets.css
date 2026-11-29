@@ -51,23 +51,7 @@
 .widget-editor-actions { justify-content: flex-end; }
 .widget-format { padding: 2px 6px; color: var(--text-muted); font: 10px var(--font-mono); background: var(--surface-hover); border-radius: 5px; }
 .schedule-widget { grid-column: 1 / -1; }
-/* Docked right-hand preview panel matching Codex sidebars */
-.artifact-preview-panel {
-  position: relative;
-  z-index: 6;
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  width: min(var(--artifact-panel-width, 560px), 100%);
-  height: 100%;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  color: var(--text);
-  background: var(--surface);
-  border-left: 1px solid var(--border);
-  container-type: inline-size;
-}
+.artifact-preview-panel { --workspace-panel-width: var(--artifact-panel-width, 560px); }
 .artifact-preview-panel.is-resizing,
 .artifact-preview-panel.is-resizing * {
   user-select: none;
@@ -75,44 +59,6 @@
 }
 .artifact-preview-panel.is-resizing iframe {
   pointer-events: none;
-}
-.artifact-panel-resize-handle {
-  position: absolute;
-  z-index: 10;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 8px;
-  cursor: col-resize;
-}
-.artifact-panel-resize-handle::after {
-  position: absolute;
-  top: 50%;
-  left: 2px;
-  width: 2px;
-  height: 34px;
-  content: '';
-  background: var(--border-strong);
-  border-radius: 2px;
-  opacity: 0;
-  transform: translateY(-50%);
-  transition: opacity 140ms ease, background-color 140ms ease;
-}
-.artifact-panel-resize-handle:hover::after,
-.artifact-preview-panel.is-resizing .artifact-panel-resize-handle::after {
-  background: var(--accent);
-  opacity: 1;
-}
-.artifact-preview-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-shrink: 0;
-  gap: 10px;
-  min-height: 48px;
-  padding: 6px 12px 6px 16px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
 }
 .artifact-preview-title {
   display: grid;
@@ -143,12 +89,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.artifact-toolbar-actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 4px;
 }
 .artifact-viewport-control {
   display: flex;
@@ -230,7 +170,6 @@
   overflow-wrap: anywhere;
 }
 @media (max-width: 640px) {
-  .artifact-preview-toolbar { padding: 6px 10px 6px 12px; gap: 6px; }
   .artifact-preview-canvas.mobile { padding: 8px; }
 }
 @container (max-width: 440px) {

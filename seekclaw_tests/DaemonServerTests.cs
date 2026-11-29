@@ -34,7 +34,7 @@ public sealed class DaemonServerTests : IAsyncDisposable
         var connection = await StartServerAsync((session, _, _, _) =>
         {
             _runtime!.Events.Publish(new ProviderRetryEvent("test/model", 1, "ResponseEnded", TimeSpan.FromSeconds(1)));
-            _runtime.Events.Publish(new AssistantStreamResetEvent("test/model", 7, 12));
+            _runtime.Events.Publish(new AssistantStreamResetEvent("test/model", 7, 12, ContextCompactionRetry: true));
             _runtime.Sessions.Append(session, new ChatMessage
             {
                 Role = ChatRole.Assistant, Text = "partial", Thinking = "thought", ModelRef = "test/model",
@@ -48,6 +48,7 @@ public sealed class DaemonServerTests : IAsyncDisposable
         var reset = await connection.ReadUntilAsync(item => item["event"]!.GetValue<string>() == "stream_reset");
         Assert.Equal(7, reset["details"]!["textLength"]!.GetValue<int>());
         Assert.Equal(12, reset["details"]!["thinkingLength"]!.GetValue<int>());
+        Assert.True(reset["details"]!["contextCompactionRetry"]!.GetValue<bool>());
         var failure = await connection.ReadUntilAsync(item => item["event"]!.GetValue<string>() == "error");
         Assert.Equal("ResponseEnded", failure["data"]!.GetValue<string>());
         await connection.SendAsync(2, "session.get", new JsonObject { ["id"] = failure["sessionId"]!.GetValue<string>() });
@@ -120,6 +121,15 @@ public sealed class DaemonServerTests : IAsyncDisposable
         await connection.SendAsync(2, "session.get", new JsonObject { ["id"] = id });
         Assert.Equal("session-test/first", ParseData(await connection.ReadAsync())["modelRef"]!.GetValue<string>());
 
+        await connection.SendAsync(20, "model.switch", new JsonObject { ["model"] = "session-test/second" });
+        Assert.Equal("result", (await connection.ReadAsync())["event"]!.GetValue<string>());
+        await connection.SendAsync(21, "model.catalog");
+        var catalog = JsonNode.Parse((await connection.ReadAsync())["data"]!.GetValue<string>())!.AsArray();
+        var configuredDefault = Assert.Single(catalog, item => item!["configuredDefault"]!.GetValue<bool>());
+        Assert.Equal("session-test/second", configuredDefault!["ref"]!.GetValue<string>());
+        await connection.SendAsync(22, "session.get", new JsonObject { ["id"] = id });
+        Assert.Equal("session-test/first", ParseData(await connection.ReadAsync())["modelRef"]!.GetValue<string>());
+
         await connection.SendAsync(3, "session.update", new JsonObject { ["id"] = id, ["modelRef"] = "session-test/second" });
         Assert.Equal("session-test/second", ParseData(await connection.ReadAsync())["modelRef"]!.GetValue<string>());
 
@@ -134,6 +144,112 @@ public sealed class DaemonServerTests : IAsyncDisposable
         var cleared = ParseData(await connection.ReadAsync()).AsObject();
         Assert.True(cleared.ContainsKey("modelRef"));
         Assert.Null(cleared["modelRef"]);
+    }
+
+    [Fact]
+    public async Task ModelCapacity_ExposesIndependentSources_AndKeepsAutomaticValuesOutOfManualConfig()
+    {
+        var connection = await StartServerAsync((_, _, _, _) => Task.FromResult(new AgentTurnResult("", false, null)));
+        await connection.SendAsync(1, "provider.upsert", new JsonObject
+        {
+            ["id"] = "capacity", ["baseUrl"] = "https://example.test/v1",
+            ["modelDetails"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "unknown-capacity", ["detectedContextWindow"] = 240_000,
+                ["maxOutputAuto"] = true, ["maxOutput"] = 8_192,
+            }),
+        });
+        var provider = ParseData(await connection.ReadAsync());
+        var model = Assert.Single(provider["modelDetails"]!.AsArray())!;
+        Assert.Equal(240_000, model["effectiveContextWindow"]!.GetValue<int>());
+        Assert.Equal("detected", model["contextWindowSource"]!.GetValue<string>());
+        Assert.Equal(8_192, model["effectiveMaxOutput"]!.GetValue<int>());
+        Assert.Equal("estimate", model["maxOutputSource"]!.GetValue<string>());
+
+        await connection.SendAsync(2, "model.update", new JsonObject
+        {
+            ["provider"] = "capacity", ["id"] = "unknown-capacity", ["maxOutputAuto"] = false,
+        });
+        Assert.Equal("error", (await connection.ReadAsync())["event"]!.GetValue<string>());
+        await connection.SendAsync(3, "model.update", new JsonObject
+        {
+            ["provider"] = "capacity", ["id"] = "unknown-capacity", ["maxOutputAuto"] = false, ["maxOutput"] = 128_000,
+            ["contextWindowAuto"] = true, ["contextWindow"] = 999,
+        });
+        model = ParseData(await connection.ReadAsync());
+        Assert.Equal(240_000, model["effectiveContextWindow"]!.GetValue<int>());
+        Assert.Equal(128_000, model["effectiveMaxOutput"]!.GetValue<int>());
+        Assert.Equal("manual", model["maxOutputSource"]!.GetValue<string>());
+        var saved = new ConfigStore(Path.Combine(_tempDir, "config.json"), Path.Combine(_tempDir, "state.json"));
+        Assert.NotEqual(999, Assert.Single(saved.Config.FindProvider("capacity")!.Models).ContextWindow);
+        Assert.False(Assert.Single(saved.Config.FindProvider("capacity")!.Models).MaxOutputAuto);
+    }
+
+    [Fact]
+    public async Task CompactSession_IsScoped_AndReturnsNoopBusyAndArchivedResults()
+    {
+        var connection = await StartServerAsync((_, _, _, _) => Task.FromResult(new AgentTurnResult("", false, null)));
+        var workspace = _runtime!.Workspace;
+        var session = _runtime.Sessions.Create(workspace);
+        JsonObject Request() => new() { ["id"] = session.Header.Id, ["workspace"] = workspace.Root };
+        await connection.SendAsync(1, "session.compact", Request());
+        Assert.Equal("noop", ParseData(await connection.ReadAsync())["status"]!.GetValue<string>());
+        var key = $"{session.FilePath}|{session.Scope}|{session.Header.Id}";
+        using (await _runtime.Turns.AcquireAsync(key, CancellationToken.None))
+        {
+            await connection.SendAsync(2, "session.compact", Request());
+            Assert.Equal("busy", ParseData(await connection.ReadAsync())["status"]!.GetValue<string>());
+        }
+        await connection.SendAsync(3, "session.compact", new JsonObject { ["id"] = session.Header.Id, ["global"] = true });
+        Assert.Equal("error", (await connection.ReadAsync())["event"]!.GetValue<string>());
+        _runtime.Sessions.UpdateMetadata(workspace, session.Header.Id, archived: true);
+        await connection.SendAsync(4, "session.compact", Request());
+        Assert.Equal("failed", ParseData(await connection.ReadAsync())["status"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompactSession_LeavesOriginalTranscriptAndAdminGateAvailable(bool cancel)
+    {
+        var providers = new StubTitleProviders(new LlmCompletion { Text = "Earlier decisions summarized." });
+        providers.ResolveActive().Model.ContextWindow = 24_000;
+        providers.ResolveActive().Model.MaxOutput = 1024;
+        var connection = await StartServerAsync(null, providers: providers);
+        var workspace = _runtime!.Workspace;
+        var session = _runtime.Sessions.Create(workspace);
+        for (var i = 0; i < 12; i++)
+        {
+            _runtime.Sessions.Append(session, ChatMessage.User($"Turn {i}: " + new string('a', 2500)));
+            _runtime.Sessions.Append(session, ChatMessage.Assistant(new string('b', 2500)));
+        }
+        JsonObject Request() => new() { ["id"] = session.Header.Id, ["workspace"] = workspace.Root };
+        await connection.SendAsync(1, "session.compact", Request());
+        var summary = await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("compaction", summary.Purpose);
+        var rename = Request();
+        rename["title"] = "Still responsive";
+        await connection.SendAsync(2, "session.update", rename);
+        Assert.Equal("Still responsive", ParseData(await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 2))["title"]!.GetValue<string>());
+        JsonNode? result = null;
+        if (cancel)
+        {
+            var stop = Request();
+            stop["cancel"] = true;
+            await connection.SendAsync(3, "session.compact", stop);
+            var ack = await connection.ReadUntilAsync(item =>
+            {
+                if (item["id"]!.GetValue<int>() == 1) result = ParseData(item);
+                return item["id"]!.GetValue<int>() == 3;
+            });
+            Assert.Equal("cancelling", ParseData(ack)["status"]!.GetValue<string>());
+        }
+        else providers.ReleaseTurn.TrySetResult();
+        result ??= ParseData(await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 1));
+        Assert.Equal(cancel ? "cancelled" : "compacted", result["status"]!.GetValue<string>());
+        var saved = _runtime.Sessions.Load(workspace, session.Header.Id)!;
+        Assert.Equal(session.Messages.Select(message => message.Text), saved.Messages.Select(message => message.Text));
+        Assert.Equal(cancel, saved.ContextCheckpoint is null);
     }
 
     [Fact]
@@ -166,8 +282,10 @@ public sealed class DaemonServerTests : IAsyncDisposable
         Assert.Null(legacy["supportedReasoningLevels"]);
         Assert.True(legacy.ContainsKey("defaultReasoningLevel"));
         Assert.Null(legacy["defaultReasoningLevel"]);
-        Assert.True(legacy["reasoning"]!.GetValue<bool>());
-        Assert.Equal("high", legacy["maxReasoningLevel"]!.GetValue<string>());
+        Assert.False(legacy["reasoning"]!.GetValue<bool>());
+        var builtIn = models[1]!["reasoning"]!;
+        Assert.Equal("builtin", builtIn["source"]!.GetValue<string>());
+        Assert.Contains("medium", builtIn["ordinaryLevels"]!.AsArray().Select(item => item!.GetValue<string>()));
 
         var reloaded = new ConfigStore(Path.Combine(_tempDir, "config.json"), Path.Combine(_tempDir, "state.json"));
         var persistedCaps = reloaded.Config.FindProvider("reasoning-test")!.Models[0].Capabilities;
@@ -179,8 +297,7 @@ public sealed class DaemonServerTests : IAsyncDisposable
         await AssertNewSessionReasoning(3, new JsonObject(), "low");
         await AssertNewSessionReasoning(5, new JsonObject { ["modelRef"] = "reasoning-test/sparse", ["reasoningLevel"] = "none" }, "none");
         await AssertNewSessionReasoning(7, new JsonObject { ["modelRef"] = "reasoning-test/sparse", ["reasoningLevel"] = "ultra" }, "ultra");
-        await AssertNewSessionReasoning(9, new JsonObject { ["modelRef"] = "reasoning-test/gpt-5" },
-            _runtime!.ConfigStore.Config.Agent.ReasoningLevel.ToWireValue());
+        await AssertNewSessionReasoning(9, new JsonObject { ["modelRef"] = "reasoning-test/gpt-5" }, "medium");
 
         await connection.SendAsync(11, "model.update", new JsonObject
         {
@@ -220,6 +337,84 @@ public sealed class DaemonServerTests : IAsyncDisposable
             Assert.Equal("result", created["event"]!.GetValue<string>());
             await connection.SendAsync(requestId + 1, "session.get", new JsonObject { ["id"] = created["data"]!.GetValue<string>() });
             Assert.Equal(expected, ParseData(await connection.ReadAsync())["reasoningLevel"]!.GetValue<string>());
+        }
+    }
+
+    [Fact]
+    public async Task ReasoningDefaults_ArePerModel_AndDraftScopeSurvivesFailedAttachmentSubmitAndRewind()
+    {
+        var connection = await StartServerAsync((session, _, _, _) =>
+        {
+            Assert.True(session.Header.HasStarted);
+            return Task.FromResult(new AgentTurnResult("", false, "model failed"));
+        });
+        await Request(1, "provider.upsert", new JsonObject
+        {
+            ["id"] = "preferences", ["baseUrl"] = "https://example.test/v1",
+            ["modelDetails"] = new JsonArray(
+                new JsonObject
+                {
+                    ["id"] = "target", ["subAgentEnabled"] = null,
+                    ["catalogCapabilities"] = new JsonObject
+                    {
+                        ["protocol"] = "openai", ["supportedReasoningLevels"] = new JsonArray("max", "high", "xhigh"),
+                        ["defaultReasoningLevel"] = "high",
+                    },
+                },
+                new JsonObject { ["id"] = "unknown", ["subAgentEnabled"] = null },
+                new JsonObject { ["id"] = "manually-added" }),
+        });
+        await Request(2, "model.switch", new JsonObject { ["model"] = "preferences/target", ["reasoningLevel"] = "max" });
+        var catalog = JsonNode.Parse(await Request(3, "model.defaults.import", new JsonObject
+        {
+            ["preferences"] = new JsonObject { ["preferences/target"] = "high", ["preferences/unknown"] = "ultra" },
+        }))!.AsArray();
+        var target = Assert.Single(catalog, m => m!["ref"]!.GetValue<string>() == "preferences/target")!;
+        Assert.Equal("max", target["requestDefaultReasoningLevel"]!.GetValue<string>());
+        Assert.Equal(new[] { "high", "xhigh", "max", "ultra" }, target["reasoning"]!["selectionLevels"]!.AsArray().Select(item => item!.GetValue<string>()));
+        var unknown = Assert.Single(catalog, m => m!["ref"]!.GetValue<string>() == "preferences/unknown")!;
+        Assert.Equal(new[] { "auto", "ultra" }, unknown["reasoning"]!["selectionLevels"]!.AsArray().Select(item => item!.GetValue<string>()));
+        Assert.Equal("ultra", unknown["requestDefaultReasoningLevel"]!.GetValue<string>());
+
+        var id = await Request(4, "session.new", new JsonObject { ["modelRef"] = "preferences/target" });
+        var draft = JsonNode.Parse(await Request(5, "session.update", new JsonObject
+        {
+            ["id"] = id, ["modelRef"] = "preferences/unknown",
+        }))!;
+        Assert.False(draft["hasStarted"]!.GetValue<bool>());
+        Assert.Equal("ultra", draft["reasoningLevel"]!.GetValue<string>());
+        Assert.Equal("unknown", _runtime!.ConfigStore.Config.Model);
+        await Request(6, "session.update", new JsonObject { ["id"] = id, ["reasoningLevel"] = "auto" });
+        Assert.Equal(ReasoningLevel.Auto, _runtime.ConfigStore.Config.ReasoningPreferences["preferences/unknown"]);
+
+        await connection.SendAsync(7, "chat", new JsonObject
+        {
+            ["sessionId"] = id,
+            ["images"] = new JsonArray(new JsonObject { ["data"] = "AA==", ["mediaType"] = "image/png", ["name"] = "attachment.png" }),
+        });
+        var failure = await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 7 && item["event"]!.GetValue<string>() == "error");
+        Assert.Equal("model failed", failure["data"]!.GetValue<string>());
+        await Request(8, "session.truncate", new JsonObject { ["id"] = id, ["keepCount"] = 0 });
+        var saved = JsonNode.Parse(await Request(9, "session.get", new JsonObject { ["id"] = id }))!;
+        Assert.True(saved["hasStarted"]!.GetValue<bool>());
+        Assert.Empty(saved["messages"]!.AsArray());
+        saved = JsonNode.Parse(await Request(10, "session.update", new JsonObject { ["id"] = id, ["modelRef"] = "preferences/target" }))!;
+        Assert.Equal("max", saved["reasoningLevel"]!.GetValue<string>());
+        await Request(11, "session.update", new JsonObject { ["id"] = id, ["reasoningLevel"] = "xhigh" });
+        Assert.Equal("unknown", _runtime.ConfigStore.Config.Model);
+        Assert.Equal(ReasoningLevel.Max, _runtime.ConfigStore.Config.ReasoningPreferences["preferences/target"]);
+        Assert.True(_runtime.ConfigStore.Config.FindProvider("preferences")!.Models.Single(m => m.Id == "unknown").SubAgentEnabled);
+        Assert.True(_runtime.ConfigStore.Config.FindProvider("preferences")!.Models.Single(m => m.Id == "manually-added").SubAgentEnabled);
+        await Request(12, "model.update", new JsonObject { ["provider"] = "preferences", ["id"] = "unknown", ["subAgentEnabled"] = false });
+        await Request(13, "provider.list");
+        Assert.False(_runtime.ConfigStore.Config.FindProvider("preferences")!.Models.Single(m => m.Id == "unknown").SubAgentEnabled);
+
+        async Task<string> Request(int requestId, string method, JsonObject? args = null)
+        {
+            await connection.SendAsync(requestId, method, args);
+            var response = await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == requestId);
+            Assert.Equal("result", response["event"]!.GetValue<string>());
+            return response["data"]!.GetValue<string>();
         }
     }
 
@@ -721,42 +916,132 @@ public sealed class DaemonServerTests : IAsyncDisposable
         }
     }
 
+    private const string DesktopFileEnvelope = """
+        [用户已附加以下本地文件。请直接根据任务需求调用相应的工具（如 read_file、bash 等）读取和处理这些文件，无需让用户手动提供文件路径]：
+        - 文件名: "report.pdf" | 绝对路径: "C:\reports\report.pdf"
+        - 文件名: "notes.txt" | 绝对路径: "C:\reports\notes.txt"
+        """;
+    private const string DesktopFilePlaceholder = "请直接查看、分析并处理以上附加的文件。";
+    private const string AttachmentReply = "附件记录了季度营收增长及主要影响因素。";
+    private const string GeneratedTitle = "季度营收分析";
+
     [Theory]
-    [InlineData("修复标题加载状态")]
-    [InlineData(null)]
-    public async Task SessionTitle_GenerationBroadcastsFinishedStateWithoutReload(string? generatedTitle)
+    [InlineData("  ", true, false, false)]
+    [InlineData(DesktopFileEnvelope + "\n\n" + DesktopFilePlaceholder, false, false, false)]
+    [InlineData(DesktopFileEnvelope + "\n\n" + DesktopFilePlaceholder, true, false, false)]
+    [InlineData(DesktopFileEnvelope + "\n\n" + DesktopFilePlaceholder, false, true, false)]
+    [InlineData(DesktopFileEnvelope + "\n\n" + DesktopFilePlaceholder, false, false, true)]
+    public async Task SessionTitle_AttachmentOnlyUsesFinalReplyAfterChatDone(
+        string message, bool withImage, bool manualRename, bool titleProviderFails)
     {
-        var connection = await StartServerAsync(
-            (_, _, _, _) => Task.FromResult(new AgentTurnResult("ok", false, null)),
-            providers: new StubTitleProviders(generatedTitle));
-        await connection.SendAsync(1, "ping");
-        await connection.ReadAsync();
+        var providers = new StubTitleProviders(new LlmCompletion { Text = AttachmentReply }, titleProviderFails);
+        var connection = await StartServerAsync(null, providers: providers);
         var session = _runtime!.Sessions.Create(_runtime.Workspace);
-        _runtime.Sessions.Append(session, ChatMessage.User("检查标题加载状态"));
+        await SendTitleChatAsync(connection, session, message, withImage);
+        await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // The first user message has already persisted. Neither filenames nor the placeholder should title it.
+        var pending = _runtime.Sessions.Load(_runtime.Workspace, session.Header.Id)!;
+        Assert.Null(pending.Header.Title);
+        Assert.Equal("pending", pending.Header.TitleSource);
+        Assert.Equal(message, Assert.Single(pending.Messages).Text);
+        Assert.False(providers.TitleRequest.Task.IsCompleted);
 
-        // Keep the real title lifecycle and transport, with a deterministic provider.
-        // Both successful generation and provider failure must end the loading state.
-        var generate = typeof(DaemonServer).GetMethod("GenerateSessionTitleAsync",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        var task = Assert.IsAssignableFrom<Task>(generate.Invoke(_server,
-            [session, _runtime.Workspace, "检查标题加载状态", CancellationToken.None, null]));
+        providers.ReleaseTurn.TrySetResult();
+        var done = await ReadTitleChatAsync(connection);
+        Assert.Equal("done", done["event"]!.GetValue<string>());
+        Assert.Equal(AttachmentReply, done["data"]!.GetValue<string>());
+        AssertTitleNotice(await ReadTitleChatAsync(connection), session, true);
+        var titleRequest = await providers.TitleRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(AttachmentReply, Assert.Single(titleRequest.Messages).Text);
+        Assert.Contains("assistant's reply", titleRequest.System);
+        Assert.Empty(titleRequest.Tools);
 
-        var started = await connection.ReadUntilAsync(item =>
-            item["event"]!.GetValue<string>() == "session.title");
-        Assert.Equal(session.Header.Id, started["details"]!["sessionId"]!.GetValue<string>());
-        Assert.True(started["details"]!["generating"]!.GetValue<bool>());
-
-        var finishedRead = connection.ReadUntilAsync(item =>
-            item["event"]!.GetValue<string>() == "session.title");
-        // Drain the pipe while generation finishes; writes can wait for a reader.
-        await Task.WhenAll(task, finishedRead).WaitAsync(TimeSpan.FromSeconds(10));
-        var finished = await finishedRead;
-        Assert.Equal(session.Header.Id, finished["details"]!["sessionId"]!.GetValue<string>());
-        Assert.False(finished["details"]!["generating"]!.GetValue<bool>());
-        Assert.Equal(generatedTitle, finished["details"]!["title"]?.GetValue<string>());
+        if (manualRename)
+        {
+            await connection.SendAsync(2, "session.update", new JsonObject { ["id"] = session.Header.Id, ["title"] = "手动标题", ["workspace"] = _runtime.Workspace.Root });
+            var rename = await connection.ReadUntilAsync(item => item["id"]?.GetValue<long>() == 2);
+            Assert.Equal("result", rename["event"]!.GetValue<string>());
+        }
+        providers.ReleaseTitle.TrySetResult();
+        AssertTitleNotice(await ReadTitleChatAsync(connection), session, false, manualRename || titleProviderFails ? null : GeneratedTitle);
         var saved = _runtime.Sessions.Load(_runtime.Workspace, session.Header.Id)!;
-        Assert.Equal(generatedTitle is null ? "input" : "generated", saved.Header.TitleSource);
-        Assert.Equal(generatedTitle ?? "检查标题加载状态", saved.Header.Title);
+        Assert.Equal(manualRename ? "manual" : titleProviderFails ? "pending" : "generated", saved.Header.TitleSource);
+        Assert.Equal(manualRename ? "手动标题" : titleProviderFails ? null : GeneratedTitle, saved.Header.Title);
+        Assert.Collection(saved.Messages,
+            item => { Assert.Equal(ChatRole.User, item.Role); Assert.Equal(message, item.Text); },
+            item => { Assert.Equal(ChatRole.Assistant, item.Role); Assert.Equal(AttachmentReply, item.Text); });
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(DesktopFileEnvelope + "\n\n用户指示：\n")]
+    public async Task SessionTitle_TextStartsOnAcceptanceAndUsesOnlyUserBody(string envelope)
+    {
+        // Even the literal Desktop fallback counts as user text when it was actually typed.
+        var providers = new StubTitleProviders(new LlmCompletion { Text = AttachmentReply });
+        var connection = await StartServerAsync(null, providers: providers);
+        var session = _runtime!.Sessions.Create(_runtime.Workspace);
+        var message = envelope + DesktopFilePlaceholder;
+        await SendTitleChatAsync(connection, session, message, withImage: envelope.Length == 0);
+
+        AssertTitleNotice(await ReadTitleChatAsync(connection), session, true);
+        var titleRequest = await providers.TitleRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(DesktopFilePlaceholder, Assert.Single(titleRequest.Messages).Text);
+        Assert.Contains("user's task", titleRequest.System);
+        var turnRequest = await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(message, Assert.Single(turnRequest.Messages).Text);
+        var input = _runtime.Sessions.Load(_runtime.Workspace, session.Header.Id)!.Header;
+        Assert.Equal("input", input.TitleSource);
+        Assert.Equal(DesktopFilePlaceholder, input.Title);
+
+        providers.ReleaseTitle.TrySetResult();
+        AssertTitleNotice(await ReadTitleChatAsync(connection), session, false, GeneratedTitle);
+        providers.ReleaseTurn.TrySetResult();
+        Assert.Equal("done", (await ReadTitleChatAsync(connection))["event"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(" ", "stop", null, false, false, "done")]
+    [InlineData("有部分回复", "stop", "模型错误", false, false, "error")]
+    [InlineData("有部分回复", "incomplete", null, false, false, "done")]
+    [InlineData(AttachmentReply, "stop", null, true, false, "cancelled")]
+    [InlineData(AttachmentReply, "stop", null, false, true, "done")]
+    public async Task SessionTitle_AttachmentOnlySkipsUnusableOrLaterReplies(
+        string text, string finishReason, string? error, bool cancel, bool laterTurn, string terminal)
+    {
+        var providers = new StubTitleProviders(new LlmCompletion { Text = text, FinishReason = finishReason, ErrorMessage = error });
+        var connection = await StartServerAsync(null, providers: providers);
+        var session = _runtime!.Sessions.Create(_runtime.Workspace);
+        if (laterTurn) _runtime.Sessions.Append(session, ChatMessage.User("", [new("old", "old.png", "image/png", "AQID", 3)]));
+        await SendTitleChatAsync(connection, session, DesktopFileEnvelope + "\n\n" + DesktopFilePlaceholder);
+        await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (cancel) await connection.SendAsync(2, "agent.cancel", new JsonObject { ["requestId"] = 1 });
+        else providers.ReleaseTurn.TrySetResult();
+        Assert.Equal(terminal, (await ReadTitleChatAsync(connection))["event"]!.GetValue<string>());
+        AssertTitleNotice(await ReadTitleChatAsync(connection), session, false);
+        Assert.False(providers.TitleRequest.Task.IsCompleted);
+        var saved = _runtime.Sessions.Load(_runtime.Workspace, session.Header.Id)!;
+        Assert.Null(saved.Header.Title);
+        Assert.Equal("pending", saved.Header.TitleSource);
+    }
+
+    private Task SendTitleChatAsync(TestConnection connection, AgentSession session, string message, bool withImage = false)
+    {
+        var parameters = new JsonObject { ["sessionId"] = session.Header.Id, ["workspace"] = _runtime!.Workspace.Root, ["message"] = message };
+        if (withImage)
+            parameters["images"] = new JsonArray(new JsonObject { ["name"] = "chart.png", ["mediaType"] = "image/png", ["data"] = "AQID" });
+        return connection.SendAsync(1, "chat", parameters);
+    }
+
+    private static Task<JsonObject> ReadTitleChatAsync(TestConnection connection) => connection.ReadUntilAsync(item =>
+        item["event"]!.GetValue<string>() is "session.title" or "done" or "error" or "cancelled");
+
+    private static void AssertTitleNotice(JsonObject notice, AgentSession session, bool generating, string? title = null)
+    {
+        Assert.Equal("session.title", notice["event"]!.GetValue<string>());
+        Assert.Equal(session.Header.Id, notice["details"]!["sessionId"]!.GetValue<string>());
+        Assert.Equal(generating, notice["details"]!["generating"]!.GetValue<bool>());
+        Assert.Equal(title, notice["details"]!["title"]?.GetValue<string>());
     }
 
     [Fact]
@@ -1109,6 +1394,7 @@ public sealed class DaemonServerTests : IAsyncDisposable
         Assert.Equal(DaemonServer.ProtocolVersion, protocol["version"]!.GetValue<string>());
         Assert.Contains("agent.cancel", protocol["methods"]!.AsArray().Select(node => node!.GetValue<string>()));
         Assert.Contains("agent.steer", protocol["methods"]!.AsArray().Select(node => node!.GetValue<string>()));
+        Assert.Contains("session.compact", protocol["methods"]!.AsArray().Select(node => node!.GetValue<string>()));
 
         await connection.SendAsync(2, "workspace.open", new JsonObject { ["path"] = workspaceB });
         var opened = ParseData(await connection.ReadAsync());
@@ -1372,6 +1658,127 @@ public sealed class DaemonServerTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ProjectContextUsage_UsesProjectRouteAndOnlyProjectedContributions()
+    {
+        var initialWorkspace = CreateWorkspace("initial");
+        var projectRoot = CreateWorkspace("usage-project", """
+            {
+              "provider": "project-test", "model": "project-model", "disabledSkills": ["disabled-test-skill"],
+              "mcp": { "servers": { "local-mcp": { "command": "unused-project-command" } } }
+            }
+            """);
+        var connection = await StartServerAsync(null, initialWorkspace);
+        var runtime = _runtime!;
+        var cfg = runtime.ConfigStore.Config;
+        cfg.Provider = "project-test";
+        cfg.Model = "global-model";
+        var projectModel = new ModelConfig { Id = "project-model", ContextWindow = 10_000, MaxOutput = 2_000 };
+        var textModel = new ModelConfig
+        {
+            Id = "global-model", ContextWindow = 30_000, MaxOutput = 4_000,
+            Capabilities = new ModelCapabilities { ToolCalling = false },
+        };
+        var provider = new ProviderConfig { Id = "project-test", Models = [projectModel, textModel] };
+        cfg.Providers.Add(provider);
+        cfg.Agent.NetworkEnabled = false;
+        cfg.Mcp.Servers["remote-mcp"] = new()
+        {
+            Transport = "http", Url = "http://127.0.0.1:1/hidden-mcp-url",
+            Headers = new() { ["Authorization"] = "hidden-mcp-credential" },
+        };
+        cfg.Mcp.Servers["disabled-mcp"] = new() { Enabled = false };
+        var workspace = runtime.Workspaces.Detect(projectRoot);
+        var ruleFile = Path.Combine(projectRoot, "AGENTS.md");
+        File.WriteAllText(ruleFile, string.Concat(Enumerable.Repeat("private-rule-text ", 4_000)));
+        var templateFolder = Directory.CreateDirectory(Path.Combine(workspace.PromptsDir, "builtin")).FullName;
+        File.WriteAllText(Path.Combine(templateFolder, "agents_md.txt"), "Project policy {{model}}: {{agents_md}}");
+
+        foreach (var name in new[] { "enabled-test-skill", "disabled-test-skill", "missing-test-skill" })
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(workspace.SkillsDir, name)).FullName;
+            File.WriteAllText(Path.Combine(dir, "skill.yaml"), $"name: {name}\ndescription: hidden-skill-metadata\n");
+            if (name != "missing-test-skill")
+                File.WriteAllText(Path.Combine(dir, "prompt.txt"), "hidden-skill-body");
+        }
+        runtime.Projects.Upsert("context-usage-id", projectRoot, "Usage project");
+        var parameters = new JsonObject { ["id"] = "context-usage-id" };
+        await connection.SendAsync(1, "project.contextUsage", (JsonObject)parameters.DeepClone());
+        var response = await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 1);
+        Assert.Equal("result", response["event"]!.GetValue<string>());
+        var data = ParseData(response);
+        var budget = ContextRequestBudget.Estimate(new LlmRequest
+        {
+            Provider = provider, Model = projectModel, Messages = [], MaxTokens = projectModel.EffectiveMaxOutput,
+        });
+        Assert.Equal(budget.ContextWindow, data["contextWindow"]!.GetValue<int>());
+        Assert.Equal(budget.SafeInputBudget, data["safeInputBudget"]!.GetValue<long>());
+        var instructions = ContextPlanner.FitInjectedText(runtime.Workspaces.LoadAgentInstructions(workspace)!);
+        var rules = Assert.Single(data["rules"]!.AsArray());
+        Assert.Equal("AGENTS.md", rules!["label"]!.GetValue<string>());
+        Assert.Equal(ContextRequestBudget.TextTokens("Project policy project-model: " + instructions),
+            rules["tokens"]!.GetValue<long>());
+        var skillLabels = data["skills"]!.AsArray().Select(item => item!["label"]!.GetValue<string>()).ToArray();
+        Assert.Contains("enabled-test-skill", skillLabels);
+        Assert.DoesNotContain("disabled-test-skill", skillLabels);
+        Assert.DoesNotContain("missing-test-skill", skillLabels);
+        Assert.Equal(new[] { "tool_search", "local-mcp" },
+            data["mcp"]!.AsArray().Select(item => item!["label"]!.GetValue<string>()).ToArray());
+        Assert.All(data["mcp"]!.AsArray(), item => Assert.True(item!["tokens"]!.GetValue<long>() > 0));
+        Assert.DoesNotContain("hidden-", data.ToJsonString());
+        Assert.DoesNotContain("private-rule-text", data.ToJsonString());
+        Assert.False(runtime.Mcp.GetStatus(workspace).Single(server => server.Name == "local-mcp").Connected);
+
+        parameters["model"] = "project-test/global-model";
+        await connection.SendAsync(2, "project.contextUsage", (JsonObject)parameters.DeepClone());
+        data = ParseData(await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 2));
+        Assert.Equal(30_000, data["contextWindow"]!.GetValue<int>());
+        Assert.Equal(24_500, data["safeInputBudget"]!.GetValue<long>());
+        Assert.Empty(data["mcp"]!.AsArray());
+        Assert.Contains(data["skills"]!.AsArray(), item => item!["label"]!.GetValue<string>() == "enabled-test-skill");
+
+        await connection.SendAsync(3, "protocol.info");
+        data = ParseData(await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 3));
+        Assert.Contains(data["methods"]!.AsArray(), item => item!.GetValue<string>() == "project.contextUsage");
+    }
+
+    [Fact]
+    public async Task ProjectContextUsage_DistinguishesUnavailableMcpFromNoContributionAndRejectsUnknownInputs()
+    {
+        var projectRoot = CreateWorkspace("unavailable-context");
+        var connection = await StartServerAsync(null, projectRoot);
+        var runtime = _runtime!;
+        var cfg = runtime.ConfigStore.Config;
+        cfg.Provider = "context-status";
+        cfg.Model = "model";
+        cfg.Providers.Add(new ProviderConfig { Id = "context-status", Models = [new ModelConfig { Id = "model" }] });
+        cfg.Mcp.Servers["configured"] = new() { Command = "unused-project-command" };
+        runtime.Projects.Upsert("context-status-id", projectRoot, "Context status");
+        var workspace = runtime.Workspaces.Detect(projectRoot);
+        Directory.CreateDirectory(workspace.SeekClawDir);
+        File.WriteAllText(workspace.ConfigFile, "{invalid");
+        var parameters = new JsonObject { ["id"] = "context-status-id" };
+        await connection.SendAsync(1, "project.contextUsage", (JsonObject)parameters.DeepClone());
+        var data = ParseData(await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 1));
+        Assert.True(data.ContainsKey("mcp"));
+        Assert.Null(data["mcp"]);
+        Assert.Empty(data["rules"]!.AsArray());
+        Assert.IsType<JsonArray>(data["skills"]);
+
+        File.WriteAllText(workspace.ConfigFile, """{"disabledTools":["tool_search"]}""");
+        await connection.SendAsync(2, "project.contextUsage", (JsonObject)parameters.DeepClone());
+        data = ParseData(await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 2));
+        Assert.Empty(data["mcp"]!.AsArray());
+
+        parameters["model"] = "context-status/missing";
+        await connection.SendAsync(3, "project.contextUsage", (JsonObject)parameters.DeepClone());
+        Assert.Equal("error", (await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 3))["event"]!.GetValue<string>());
+        parameters.Remove("model");
+        parameters["id"] = "missing-project";
+        await connection.SendAsync(4, "project.contextUsage", (JsonObject)parameters.DeepClone());
+        Assert.Equal("error", (await connection.ReadUntilAsync(item => item["id"]!.GetValue<int>() == 4))["event"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task RemoveProject_WithKeepSessions_PreservesSessionsInDatabase()
     {
         var workspace = CreateWorkspace("keep-sessions");
@@ -1525,7 +1932,7 @@ public sealed class DaemonServerTests : IAsyncDisposable
     }
 
     private async Task<TestConnection> StartServerAsync(
-        Func<AgentSession, WorkspaceInfo, string, CancellationToken, Task<AgentTurnResult>> runTurn,
+        Func<AgentSession, WorkspaceInfo, string, CancellationToken, Task<AgentTurnResult>>? runTurn,
         string? workspace = null,
         IProviderManager? providers = null)
     {
@@ -1547,7 +1954,7 @@ public sealed class DaemonServerTests : IAsyncDisposable
                 services.AddSingleton(providers);
             });
         var globalWorkspace = new WorkspaceManager().CreateGlobal(Path.Combine(_tempDir, "global-state"));
-        _server = new DaemonServer(_runtime, runTurn, globalWorkspace);
+        _server = new DaemonServer(_runtime, runTurn, globalWorkspace, isolateTurns: providers is null);
         _asyncDisposables.Add(_server);
         return await ConnectServerAsync(_server);
     }
@@ -1693,10 +2100,14 @@ public sealed class DaemonServerTests : IAsyncDisposable
             => inner.RunChecks(workspace);
     }
 
-    private sealed class StubTitleProviders(string? title) : IProviderManager
+    private sealed class StubTitleProviders(LlmCompletion reply, bool titleFails = false) : IProviderManager
     {
         private ModelInfo Model { get; } = new(
             new ProviderConfig { Id = "test-provider" }, new ModelConfig { Id = "test-title" });
+        public TaskCompletionSource<LlmRequest> TurnRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<LlmRequest> TitleRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseTurn { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseTitle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ModelInfo ResolveActive(WorkspaceConfig? workspace = null) => Model;
         public IReadOnlyList<ModelInfo> BuildCandidates(WorkspaceConfig? workspace = null) => [Model];
@@ -1706,11 +2117,20 @@ public sealed class DaemonServerTests : IAsyncDisposable
             [EnumeratorCancellation] CancellationToken ct, Func<ModelInfo, bool>? candidateFilter = null,
             ModelInfo? pinnedModel = null)
         {
-            await Task.Yield();
-            ct.ThrowIfCancellationRequested();
-            _ = requestFactory(Model);
-            if (title is null) throw new HttpRequestException("Simulated title provider failure");
-            yield return new LlmCompleted(new LlmCompletion { Text = title });
+            var request = requestFactory(Model);
+            if (request.System?.Contains("chat title", StringComparison.Ordinal) == true)
+            {
+                TitleRequest.TrySetResult(request);
+                await ReleaseTitle.Task.WaitAsync(ct);
+                if (titleFails) throw new HttpRequestException("Simulated title provider failure");
+                yield return new LlmCompleted(new LlmCompletion { Text = GeneratedTitle });
+            }
+            else
+            {
+                TurnRequest.TrySetResult(request);
+                await ReleaseTurn.Task.WaitAsync(ct);
+                yield return new LlmCompleted(reply);
+            }
         }
 
         public Task<(bool Success, string Detail, double LatencyMs)> TestModelAsync(ModelInfo model, CancellationToken ct = default)

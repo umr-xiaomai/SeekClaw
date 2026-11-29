@@ -37,7 +37,7 @@ public sealed partial class CliPalette
     internal string CodeVariable => Bullet;
     internal string EditorBackground { get; } = "";
     internal string HistoryBackground { get; } = "";
-    private string Surface { get; } = "";
+    internal string Surface { get; } = "";
 
     private CliPalette() { }
 

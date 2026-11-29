@@ -271,8 +271,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 
 .mcp-editor-header h2 {
   margin: 0;
-  font-size: 16px;
-  font-weight: 650;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-medium);
   color: var(--text);
   letter-spacing: -0.01em;
 }
@@ -280,8 +280,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 .mcp-editor-header p {
   margin: 4px 0 0;
   color: var(--text-muted);
-  font-size: 12px;
-  font-family: var(--font-mono, monospace);
+  font-size: var(--text-sm);
 }
 
 .mcp-editor-body {

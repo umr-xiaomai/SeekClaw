@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ArrowUpRight, Globe2, X } from '@lucide/vue'
+import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
+import { ArrowUpRight, Globe2 } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { browserResultFromTool } from '../browser-result'
 import type { ToolActivity } from '../types'
@@ -14,7 +15,8 @@ const props = withDefaults(defineProps<{ tool: ToolActivity; width?: number; liv
 const emit = defineEmits<{ close: []; openLive: []; resize: [width: number] }>()
 const result = computed(() => browserResultFromTool(props.tool))
 const title = computed(() => result.value.title || '浏览器结果')
-const panel = ref<HTMLElement>()
+const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
+const panel = computed(() => panelShell.value?.element)
 
 function startResize(event: PointerEvent): void {
   if (event.button !== 0 || !panel.value) return
@@ -37,20 +39,18 @@ function startResize(event: PointerEvent): void {
 </script>
 
 <template>
-  <aside ref="panel" class="browser-result-panel" :style="{ '--browser-result-width': `${width}px` }"
-    aria-label="浏览器结果" @keydown.esc.stop="emit('close')">
-    <div class="browser-result-resizer" role="separator" aria-label="调整浏览器结果宽度" aria-orientation="vertical"
-      @pointerdown="startResize" @dblclick="emit('resize', DEFAULT_WIDTH)" />
-    <header class="browser-result-header">
-      <Globe2 :size="16" aria-hidden="true" />
+  <WorkspaceSidePanel ref="panelShell" class="browser-result-panel" :style="{ '--workspace-panel-width': `${width}px` }"
+    aria-label="浏览器结果" close-label="关闭浏览器结果" resize-label="调整浏览器结果宽度"
+    @close="emit('close')" @keydown.esc.stop="emit('close')" @resize-start="startResize" @resize-reset="emit('resize', DEFAULT_WIDTH)">
+    <template #header>
+      <Globe2 :size="16" class="browser-result-icon" aria-hidden="true" />
       <h2 :title="title">{{ title }}</h2>
-      <button v-if="liveAvailable" type="button" class="browser-result-live" @click="emit('openLive')">
+    </template>
+    <template v-if="liveAvailable" #actions>
+      <button type="button" class="browser-result-live" @click="emit('openLive')">
         <ArrowUpRight :size="14" aria-hidden="true" />会话浏览器
       </button>
-      <button type="button" class="icon-button" title="关闭浏览器结果" aria-label="关闭浏览器结果" @click="emit('close')">
-        <X :size="16" aria-hidden="true" />
-      </button>
-    </header>
+    </template>
     <div class="browser-result-content">
       <p v-if="result.url" class="browser-result-url">{{ result.url }}</p>
       <section v-if="result.text" aria-label="页面文字">
@@ -66,31 +66,11 @@ function startResize(event: PointerEvent): void {
       <pre v-if="result.fallback" class="browser-result-text">{{ result.fallback }}</pre>
       <p v-else-if="!result.text && !result.elements.length" class="browser-result-empty">此调用没有记录页面文字。</p>
     </div>
-  </aside>
+  </WorkspaceSidePanel>
 </template>
 
 <style scoped>
-.browser-result-panel {
-  position: relative;
-  z-index: 6;
-  display: flex;
-  flex: 0 0 auto;
-  flex-direction: column;
-  width: min(var(--browser-result-width), 100%);
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-  overflow: hidden;
-  background: var(--surface);
-  border-left: 1px solid var(--border);
-}
-.browser-result-resizer { position: absolute; z-index: 1; inset: 0 auto 0 0; width: 8px; cursor: col-resize; touch-action: none; }
-.browser-result-resizer::after { position: absolute; inset: 50% auto auto 2px; width: 2px; height: 34px; border-radius: 2px; background: var(--accent); content: ''; opacity: 0; transform: translateY(-50%); }
-.browser-result-resizer:hover::after, .browser-result-resizer:active::after { opacity: 1; }
-.browser-result-header { display: flex; align-items: center; flex: none; gap: 8px; min-height: 48px; padding: 6px 12px 6px 16px; border-bottom: 1px solid var(--border); }
-.browser-result-header > svg { flex: none; color: var(--text-muted); }
-.browser-result-header h2 { flex: 1; min-width: 0; margin: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.browser-result-header > button { flex: none; }
+.browser-result-icon { flex: none; color: var(--text-muted); }
 .browser-result-live { display: inline-flex; align-items: center; gap: 4px; padding: 5px 7px; border-radius: 6px; background: transparent; color: var(--text-secondary); font-size: 12px; cursor: pointer; }
 .browser-result-live:hover { background: var(--surface-hover); color: var(--text); }
 .browser-result-content { display: grid; align-content: start; gap: 13px; min-height: 0; overflow: auto; padding: 16px; overscroll-behavior: contain; }

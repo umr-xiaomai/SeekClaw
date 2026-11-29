@@ -36,7 +36,11 @@ public sealed class UsageTracker(IEventBus eventBus, string? filePath = null) : 
         eventBus.Publish(new UsageRecordedEvent(
             entry.Provider, entry.Model, entry.InputTokens, entry.OutputTokens,
             entry.Cost, TimeSpan.FromMilliseconds(entry.ElapsedMs),
-            entry.TotalInputTokens, entry.CachedInputTokens));
+            entry.TotalInputTokens, entry.CachedInputTokens)
+        {
+            ContextUsage = entry.ContextUsage,
+            RequestUsage = entry.RequestUsage,
+        });
     }
 
     public IReadOnlyList<UsageEntry> ReadAll(DateTimeOffset? since = null)

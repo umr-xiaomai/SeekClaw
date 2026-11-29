@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { Save, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { reasoningLevels, supportedReasoningLevels, type ModelReasoningCapabilities } from '../model-reasoning'
-import type { ReasoningLevel } from '../types'
+import { ordinaryReasoningOptions, type ModelReasoningCapabilities, type ResolvedModelReasoning } from '../model-reasoning'
+import { ReasoningLevel } from '../types'
 import ComboboxInput, { ComboboxOption } from './ComboboxInput.vue'
 import FieldLabel from './FieldLabel.vue'
 import SelectMenu from './SelectMenu.vue'
@@ -17,17 +17,27 @@ const tokenPresets: ComboboxOption[] = [
   { value: 2000000, label: '2M', description: '2,000,000 Tokens' }
 ]
 
+export type ModelCapacitySource = 'manual' | 'detected' | 'builtin' | 'estimate'
+
 export interface ModelDetailConfig {
   id: string
   alias?: string
-  contextWindow: number
-  maxOutput: number
+  contextWindow?: number
+  maxOutput?: number
+  effectiveContextWindow?: number
+  effectiveMaxOutput?: number
+  contextWindowSource?: ModelCapacitySource
+  maxOutputSource?: ModelCapacitySource
   vision?: boolean
   contextWindowAuto?: boolean
   maxOutputAuto?: boolean
   detectedContextWindow?: number | null
   detectedMaxOutput?: number | null
   capabilities?: ModelReasoningCapabilities
+  reasoning?: ResolvedModelReasoning
+  catalogCapabilities?: Pick<ModelReasoningCapabilities, 'supportedReasoningLevels' | 'defaultReasoningLevel'>
+    & { protocol?: string; supportsReasoning?: boolean } | null
+  subAgentEnabled?: boolean | null
 }
 
 const props = defineProps<{
@@ -40,46 +50,76 @@ const emit = defineEmits<{
   save: [value: ModelDetailConfig]
 }>()
 
-const form = reactive<ModelDetailConfig>({
+const form = reactive({
   id: '',
   alias: '',
-  contextWindow: 1000000,
-  maxOutput: 128000,
+  contextWindow: 0,
+  maxOutput: 0,
   contextWindowAuto: true, maxOutputAuto: true
 })
 
+const capacityError = ref('')
+const capacityLabels: Record<ModelCapacitySource, string> = {
+  manual: '手动设置', detected: '供应商检测', builtin: '内置目录', estimate: '估算值'
+}
+function capacityHint(value?: number, source?: ModelCapacitySource): string {
+  return value && source ? `${value.toLocaleString()} · ${capacityLabels[source]}` : '保存后由 Runtime 解析'
+}
+
 const firstInput = ref<HTMLInputElement | null>(null)
 const defaultReasoning = ref('auto')
+const manualLevels = ref(false)
 const selectedLevels = ref<ReasoningLevel[]>([])
-const initialLevels = ref<ReasoningLevel[]>([])
+const subAgentEligibility = ref('unset')
+const subAgentOptions = [
+  { value: 'unset', label: '待确认' },
+  { value: 'enabled', label: '允许委派' },
+  { value: 'disabled', label: '禁止委派' }
+]
 const defaultOptions = computed(() => [
-  { value: 'auto', label: '自动（使用请求层默认值）' },
-  ...reasoningLevels.filter(({ value }) => selectedLevels.value.includes(value))
+  { value: 'auto', label: '跟随 Runtime 默认值' },
+  ...ordinaryReasoningOptions.filter(({ value }) => defaultReasoning.value === value
+    || (manualLevels.value ? selectedLevels.value : props.model?.reasoning?.ordinaryLevels)?.includes(value)),
+  ...(defaultReasoning.value === ReasoningLevel.Ultra ? [{ value: ReasoningLevel.Ultra, label: 'Ultra（现有默认值）' }] : [])
 ])
-
-watch(selectedLevels, (levels) => {
-  if (!levels.some((level) => level === defaultReasoning.value)) defaultReasoning.value = 'auto'
-})
+const resolvedLevelLabels = computed(() => props.model?.reasoning?.ordinaryLevels.map(value =>
+  ordinaryReasoningOptions.find(option => option.value === value)?.label ?? value).join('、') || '自动')
+const sourceLabels: Record<string, string> = { catalog: '供应商目录', builtin: '内置规则', manual: '手动配置', rejected: '接口未接受强度参数' }
+const resolvedSource = computed(() => sourceLabels[props.model?.reasoning?.source ?? ''] ?? '暂无已确认的普通档')
 
 function close(): void {
   emit('close')
 }
 
 function handleSave(): void {
+  const isValid = (value: number): boolean => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647
+  if (!form.contextWindowAuto && !isValid(form.contextWindow) || !form.maxOutputAuto && !isValid(form.maxOutput)) {
+    capacityError.value = '请为手动容量字段输入有效的正整数。'
+    return
+  }
+  capacityError.value = ''
+  const previousDefault = props.model?.capabilities?.defaultReasoningLevel
+  const selectedDefault = defaultReasoning.value === 'auto' ? null : defaultReasoning.value
+  const defaultValue = manualLevels.value && selectedDefault !== previousDefault
+    && selectedDefault !== null && !selectedLevels.value.some(level => level === selectedDefault) ? null : selectedDefault
   emit('save', {
+    ...props.model,
     id: form.id,
     alias: form.alias?.trim() || undefined,
-    contextWindow: Number(form.contextWindow) || 1000000,
-    maxOutput: Number(form.maxOutput) || 128000,
+    contextWindow: form.contextWindowAuto ? undefined : form.contextWindow,
+    maxOutput: form.maxOutputAuto ? undefined : form.maxOutput,
     contextWindowAuto: form.contextWindowAuto, maxOutputAuto: form.maxOutputAuto,
-    detectedContextWindow: form.detectedContextWindow, detectedMaxOutput: form.detectedMaxOutput,
+    effectiveContextWindow: form.contextWindowAuto ? props.model?.effectiveContextWindow : form.contextWindow,
+    effectiveMaxOutput: form.maxOutputAuto ? props.model?.effectiveMaxOutput : form.maxOutput,
+    contextWindowSource: form.contextWindowAuto ? props.model?.contextWindowSource : 'manual',
+    maxOutputSource: form.maxOutputAuto ? props.model?.maxOutputSource : 'manual',
+    subAgentEnabled: subAgentEligibility.value === 'unset' ? props.model?.subAgentEnabled : subAgentEligibility.value === 'enabled',
+    catalogCapabilities: props.model?.catalogCapabilities,
+    reasoning: props.model?.reasoning,
     capabilities: {
       ...props.model?.capabilities,
-      defaultReasoningLevel: defaultReasoning.value === 'auto' ? null : defaultReasoning.value,
-      supportedReasoningLevels: selectedLevels.value.length === initialLevels.value.length
-        && initialLevels.value.every((level) => selectedLevels.value.includes(level))
-        ? props.model?.capabilities?.supportedReasoningLevels ?? null
-        : [...selectedLevels.value]
+      defaultReasoningLevel: defaultValue,
+      supportedReasoningLevels: manualLevels.value ? [...selectedLevels.value] : null
     }
   })
 }
@@ -100,17 +140,18 @@ watch(() => props.open, (open) => {
   if (props.model) {
     form.id = props.model.id
     form.alias = props.model.alias ?? ''
-    form.contextWindow = props.model.contextWindow || 1000000
-    form.maxOutput = props.model.maxOutput || 128000
-    form.contextWindowAuto = props.model.contextWindowAuto ?? false
-    form.maxOutputAuto = props.model.maxOutputAuto ?? false
-    form.detectedContextWindow = props.model.detectedContextWindow
-    form.detectedMaxOutput = props.model.detectedMaxOutput
+    form.contextWindowAuto = props.model.contextWindowAuto ?? true
+    form.maxOutputAuto = props.model.maxOutputAuto ?? true
+    form.contextWindow = form.contextWindowAuto ? 0 : props.model.contextWindow ?? 0
+    form.maxOutput = form.maxOutputAuto ? 0 : props.model.maxOutput ?? 0
+    capacityError.value = ''
 
     const capabilities = props.model.capabilities
-    initialLevels.value = capabilities ? supportedReasoningLevels(capabilities) : []
-    selectedLevels.value = [...initialLevels.value]
-    defaultReasoning.value = selectedLevels.value.find((level) => level === capabilities?.defaultReasoningLevel) ?? 'auto'
+    manualLevels.value = capabilities?.supportedReasoningLevels != null
+    selectedLevels.value = ordinaryReasoningOptions.map(({ value }) => value)
+      .filter(value => capabilities?.supportedReasoningLevels?.includes(value))
+    defaultReasoning.value = capabilities?.defaultReasoningLevel ?? 'auto'
+    subAgentEligibility.value = props.model.subAgentEnabled == null ? 'unset' : props.model.subAgentEnabled ? 'enabled' : 'disabled'
   }
   document.addEventListener('keydown', handleKeydown)
   void nextTick(() => firstInput.value?.focus())
@@ -180,7 +221,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
                     required
                   />
                   <span class="limit-mode"><input v-model="form.contextWindowAuto" type="checkbox"> 自动
-                    <small>{{ form.detectedContextWindow ? '供应商：' + form.detectedContextWindow.toLocaleString() : '未提供参数，使用 1M' }}</small></span>
+                    <small>{{ capacityHint(model.effectiveContextWindow, model.contextWindowSource) }}</small></span>
                   <ComboboxInput
                     v-if="!form.contextWindowAuto"
                     v-model="form.contextWindow"
@@ -196,7 +237,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
                     required
                   />
                   <span class="limit-mode"><input v-model="form.maxOutputAuto" type="checkbox"> 自动
-                    <small>{{ form.detectedMaxOutput ? '供应商：' + form.detectedMaxOutput.toLocaleString() : '未提供参数，使用 128K' }}</small></span>
+                    <small>{{ capacityHint(model.effectiveMaxOutput, model.maxOutputSource) }}</small></span>
                   <ComboboxInput
                     v-if="!form.maxOutputAuto"
                     v-model="form.maxOutput"
@@ -205,6 +246,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
                   />
                 </label>
               </div>
+              <p v-if="capacityError" class="model-context-hint" role="alert">{{ capacityError }}</p>
               <small class="model-context-hint">当会话估算 Tokens 接近该上下文长度时，运行时会自动压缩较早的历史消息。</small>
             </section>
 
@@ -218,14 +260,23 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
                   <SelectMenu v-model="defaultReasoning" :options="defaultOptions" label="默认思考强度" />
                 </div>
                 <fieldset class="reasoning-fieldset">
-                  <legend class="reasoning-field-label">支持的思考强度</legend>
-                  <div class="reasoning-checks">
-                    <label v-for="level in reasoningLevels" :key="level.value" class="reasoning-check">
+                  <legend class="reasoning-field-label">支持的普通档</legend>
+                  <small class="model-context-hint">{{ resolvedSource }}：{{ resolvedLevelLabels }}</small>
+                  <label class="reasoning-check">
+                    <input v-model="manualLevels" type="checkbox" /> 手动声明普通档
+                  </label>
+                  <div v-if="manualLevels" class="reasoning-checks">
+                    <label v-for="level in ordinaryReasoningOptions" :key="level.value" class="reasoning-check">
                       <input v-model="selectedLevels" type="checkbox" :value="level.value" />
                       {{ level.label }}
                     </label>
                   </div>
                 </fieldset>
+                <div class="form-field">
+                  <span class="reasoning-field-label">Ultra 子代理候选</span>
+                  <SelectMenu v-model="subAgentEligibility" :options="subAgentEligibility === 'unset' ? subAgentOptions : subAgentOptions.slice(1)"
+                    label="Ultra 子代理候选" />
+                </div>
               </div>
             </section>
 
@@ -282,8 +333,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 
 .model-config-header h2 {
   margin: 0;
-  font-size: 16px;
-  font-weight: 650;
+  font-size: var(--text-base-plus);
+  font-weight: var(--font-weight-bold);
   color: var(--text);
   letter-spacing: -0.01em;
 }

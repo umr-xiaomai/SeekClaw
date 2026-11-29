@@ -1,0 +1,460 @@
+/* Desktop destinations and utility surfaces. Keep these tokens independent of
+   the shell palette, with controls inheriting the user's SeekClaw accent. */
+:root {
+  --workspace-canvas: var(--ui-canvas, light-dark(#fff, #181818));
+  --workspace-rail: light-dark(#f2f2f2, #101010);
+  --workspace-card: light-dark(#f4f4f4, #202020);
+  --workspace-field: light-dark(#ebebeb, #292929);
+  --workspace-selected: light-dark(#e1e1e1, #272727);
+  --workspace-dock: light-dark(#f8f8f8, #1c1c1c);
+  --workspace-overlay: light-dark(#fff, #222);
+  --workspace-divider: light-dark(#e6e6e6, #303030);
+  --workspace-inset: clamp(16px, 3.35vw, 48px);
+  --workspace-card-radius: 12px;
+  --workspace-dock-header: 40px;
+}
+
+/* Full-width destinations share the same rail treatment and heading baseline. */
+.workspace-destination.embedded-page {
+  background: var(--workspace-canvas);
+}
+
+.workspace-destination.embedded-page .two-pane-sidebar {
+  background: var(--workspace-rail);
+  border: 0;
+  border-radius: 0;
+}
+
+.workspace-destination.embedded-page .two-pane-content,
+.workspace-destination.embedded-page :is(.settings-main, .archived-main, .scheduled-main, .customization-content) {
+  background: var(--workspace-canvas);
+  border: 0;
+  border-radius: 0;
+}
+
+.workspace-destination.embedded-page :is(.settings-nav, .customization-nav, .archived-nav, .scheduled-nav) {
+  padding: 4px 12px 14px;
+  overscroll-behavior: contain;
+}
+
+/* Keep Back and the page heading outside their scrollports. Caption hit
+   targets adapt to the space available beside the window controls. */
+.workspace-destination.embedded-page .two-pane-layout--with-chrome {
+  --workspace-chrome-height: var(--app-titlebar-height, 46px);
+}
+
+.app-shell--standalone .workspace-destination .two-pane-layout--with-chrome :is(.two-pane-sidebar, .two-pane-content) {
+  padding-block-start: 0;
+}
+
+.workspace-destination .workspace-page-back,
+.workspace-destination .workspace-page-heading {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  block-size: var(--workspace-chrome-height);
+}
+
+.workspace-destination .workspace-page-back {
+  margin-block-start: var(--workspace-chrome-height);
+  padding-inline: 12px;
+}
+
+.workspace-destination .workspace-page-heading {
+  margin-block-start: 10px;
+  padding-inline: var(--workspace-inset);
+}
+
+.workspace-destination .workspace-page-title {
+  min-inline-size: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-2xl);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-destination .workspace-page-heading :is(.archived-count-tag, .scheduled-count-tag) {
+  flex: none;
+}
+
+.workspace-destination .workspace-chrome-drag {
+  display: none;
+}
+
+:root[data-runtime-mode='desktop'] .workspace-destination .workspace-chrome-drag {
+  position: absolute;
+  display: block;
+  inset-block-start: 0;
+  inset-inline: 0 var(--app-chrome-end, 44px);
+  block-size: var(--workspace-chrome-height);
+  -webkit-app-region: drag;
+}
+
+.workspace-destination .two-pane-layout--with-chrome .sidebar-resize-handle {
+  inset-block-start: var(--workspace-chrome-height);
+}
+
+.workspace-destination .workspace-page-back .workspace-page-back-control {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  min-inline-size: 0;
+  margin: 0;
+}
+
+@container workbench-layout (min-width: 560px) {
+  .workspace-destination .workspace-page-back {
+    margin-block-start: 0;
+    /* Keep the macOS traffic-light area clear even when it can auto-reveal. */
+    padding-inline-start: calc(12px + var(--window-caption-start, 0px));
+  }
+}
+
+@container workbench-layout (min-width: 1000px) {
+  /* Apply the existing resize limit to saved widths as well, so the title,
+     drag space and system controls fit when reopening a wide saved rail. */
+  .workspace-destination .two-pane-layout--with-chrome .two-pane-sidebar {
+    max-inline-size: 55%;
+  }
+
+  .workspace-destination .workspace-page-heading {
+    padding-inline-end: var(--app-chrome-end, 44px);
+  }
+
+  :root[data-runtime-mode='desktop'] .workspace-destination .workspace-chrome-drag {
+    position: static;
+    flex: 1 0 72px;
+  }
+}
+
+.workspace-destination.embedded-page :is(.settings-nav-group-title, .customization-title, .archived-nav-group-title, .scheduled-nav-group-title) {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.workspace-destination.embedded-page .page-back-button {
+  width: auto;
+  max-width: 100%;
+  min-height: 30px;
+  height: 30px;
+  padding-inline: 8px;
+  font-size: 12px;
+  -webkit-app-region: no-drag;
+}
+
+.workspace-destination .page-back-button > svg { flex: none; }
+.workspace-destination .page-back-button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-destination.embedded-page :is(.settings-nav-item, .customization-nav-item, .archived-nav-item, .scheduled-nav-item) {
+  min-height: 31px;
+  height: auto;
+  gap: 8px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.workspace-destination.embedded-page :is(.settings-nav-item, .customization-nav-item, .archived-nav-item, .scheduled-nav-item) > svg {
+  flex: none;
+}
+
+.workspace-destination.embedded-page :is(.settings-nav-item, .customization-nav-item, .archived-nav-item, .scheduled-nav-item).active {
+  color: var(--text);
+  background: var(--workspace-selected);
+  box-shadow: none;
+}
+
+.workspace-destination.embedded-page :is(.settings-nav-item, .customization-nav-item, .archived-nav-item, .scheduled-nav-item):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.workspace-destination.settings-workbench {
+  --settings-top-offset: 6px;
+}
+
+/* Offset the centered title inside its fixed caption row. The neighboring
+   drag target and Back button retain their own geometry at both widths. */
+.settings-workbench .workspace-page-title {
+  margin-block-start: calc(2 * var(--settings-top-offset));
+}
+
+.workspace-destination.embedded-page .settings-content {
+  padding: calc(8px + var(--settings-top-offset, 0px)) var(--workspace-inset) 48px;
+  overscroll-behavior: contain;
+}
+
+.workspace-destination.embedded-page .settings-section-heading {
+  min-height: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-bottom: 14px;
+}
+
+.workspace-destination.embedded-page .settings-section-heading p { margin: 0; }
+.workspace-destination.embedded-page .settings-section-heading > :is(button, .remote-status-badge):only-child {
+  margin-inline-start: auto;
+}
+
+.workspace-destination.embedded-page .settings-group {
+  margin-bottom: 14px;
+  padding: 0;
+  border: 0;
+}
+
+.workspace-destination.embedded-page .settings-group > :is(.settings-row, .provider-enabled-row) {
+  display: flex;
+  min-width: 0;
+  min-height: 62px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+  margin: 0 0 6px;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: var(--workspace-card-radius);
+  background: var(--workspace-card);
+}
+
+.workspace-destination.embedded-page .settings-group > :is(.settings-row, .provider-enabled-row) > :first-child {
+  min-width: 0;
+}
+
+.workspace-destination.embedded-page .settings-group > :is(.settings-row, .provider-enabled-row) strong {
+  font-size: var(--text-md-plus);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.4;
+}
+
+.workspace-destination.embedded-page .settings-group .settings-row small { max-width: 56ch; }
+.workspace-destination.embedded-page .settings-row > :is(.row-actions, .model-actions, .font-setting-control, .theme-accent-control, .zoom-controls-wrapper) {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.workspace-destination.embedded-page :is(.font-preview-card, .provider-switch-card, .mcp-server-row, .remote-access-card) {
+  background: var(--workspace-card);
+  border-color: var(--workspace-divider);
+  border-radius: var(--workspace-card-radius);
+}
+
+.workspace-destination.embedded-page .settings-row .custom-select-trigger {
+  border-color: transparent;
+  border-radius: 999px;
+  background: var(--workspace-overlay);
+}
+
+.workspace-destination.embedded-page .settings-row .custom-select-trigger:hover:not(:disabled) {
+  background: var(--workspace-selected);
+}
+
+.workspace-destination.embedded-page :is(.settings-row .segmented-control, .theme-mode-segmented, .zoom-preset-chips) {
+  flex-wrap: wrap;
+  border-radius: 999px;
+  background: var(--workspace-field);
+}
+
+.workspace-destination.embedded-page :is(.settings-row .segmented-control button, .theme-mode-pill, .zoom-chip) {
+  border-radius: 999px;
+}
+
+.workspace-destination.embedded-page .custom-color-picker-chip:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Archive, scheduled tasks and customization display existing actions next to
+   compact lists; existing forms and card actions keep their own semantics. */
+.workspace-destination.embedded-page :is(.scheduled-content-header, .view-header) {
+  min-height: 0;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 4px var(--workspace-inset) 12px;
+  border: 0;
+  background: transparent;
+}
+
+.workspace-destination.embedded-page .scheduled-content-header { justify-content: flex-end; }
+.workspace-destination.embedded-page .view-header .header-main-row { flex-wrap: wrap; gap: 8px; }
+.workspace-destination.embedded-page .view-header .custom-search-box { min-width: min(100%, 150px); }
+
+.workspace-destination.embedded-page :is(.archived-list-scroll, .scheduled-main-scroll, .view-scroll-body) {
+  padding: 4px var(--workspace-inset) 44px;
+  overscroll-behavior: contain;
+}
+
+.workspace-destination.embedded-page :is(.archived-count-tag, .scheduled-count-tag, .archived-sidebar-search, .custom-search-box, .segmented-control-bar) {
+  background: var(--workspace-field);
+  border-color: transparent;
+  border-radius: 999px;
+}
+
+.workspace-destination.embedded-page :is(.archive-task-card, .scheduled-task-row, .scheduled-task-editor, .personal-row-card, .view-scroll-body .card, .view-scroll-body .empty-box, .archived-empty, .scheduled-tasks-empty) {
+  border: 1px solid transparent;
+  border-radius: var(--workspace-card-radius);
+  background: var(--workspace-card);
+  box-shadow: none;
+}
+
+.workspace-destination.embedded-page :is(.scheduled-task-row, .personal-row-card, .view-scroll-body .card):hover {
+  border-color: var(--workspace-divider);
+}
+
+.workspace-destination.embedded-page :is(.archive-task-row, .scheduled-enabled-row) { border-color: var(--workspace-divider); }
+.workspace-destination.embedded-page :is(.archived-empty, .scheduled-tasks-empty) {
+  min-height: clamp(146px, 24vh, 210px);
+  padding: 22px 16px;
+  text-align: center;
+}
+
+.workspace-destination.embedded-page .scheduled-task-editor {
+  padding: 16px;
+}
+
+.workspace-destination.embedded-page .scheduled-form-grid :is(input:not([type='checkbox']), textarea, .custom-select-trigger) {
+  background: var(--workspace-field);
+  border-color: transparent;
+}
+
+.workspace-destination.embedded-page .scheduled-form-grid :is(input:not([type='checkbox']), textarea):focus {
+  border-color: var(--accent);
+}
+
+.workspace-destination.embedded-page .cards-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 238px), 1fr));
+  gap: 10px;
+}
+
+@container workbench-content (max-width: 560px) {
+  .workspace-destination.embedded-page .settings-group > .settings-row {
+    flex-wrap: wrap;
+  }
+
+  .workspace-destination.embedded-page .settings-row > :first-child { flex-basis: 100%; }
+  .workspace-destination.embedded-page .settings-content .form-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container workbench-content (max-width: 420px) {
+  .workspace-destination.embedded-page .settings-group > :is(.settings-row, .provider-enabled-row) { padding-inline: 12px; }
+  .workspace-destination .workspace-page-title { font-size: var(--text-xl); }
+  .workspace-destination.embedded-page .settings-group :is(.settings-select, .font-select) { max-width: 100%; }
+}
+
+.workspace-dock :is(.git-panel-tabs, .file-viewer-toolbar, .browser-tab-strip, .browser-navigation, .git-workbench-toolbar, .git-file-filter-bar) {
+  gap: 4px;
+  padding: 4px 8px;
+  border-color: var(--workspace-divider);
+  background: var(--workspace-dock);
+}
+
+aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab, .browser-tab) {
+  min-height: 28px;
+  height: auto;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab, .browser-tab).active {
+  color: var(--text);
+  border-color: var(--workspace-divider);
+  background: var(--workspace-selected);
+  box-shadow: none;
+}
+
+aside.workspace-dock .file-viewer-tab { padding: 3px 6px 3px 8px; }
+aside.workspace-dock .browser-tab button { padding-block: 5px; }
+aside.workspace-dock .browser-navigation input { height: 28px; background: var(--workspace-card); }
+aside.workspace-dock .browser-viewport:has(.browser-empty, .browser-error-page) { background: var(--workspace-dock); }
+/* The shell's caption clearance follows the live width during a Git resize. */
+.workspace-dock.git-panel.is-resizing { --active-dock-width: var(--git-panel-width); }
+
+/* Keep the branch selector readable when diff controls need their own row. */
+.workspace-dock .git-toolbar-row-top {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.workspace-dock .git-branch-slot {
+  flex: 1 1 120px;
+  min-inline-size: 0;
+}
+
+.workspace-dock .git-upstream-tracking-pill { min-inline-size: 0; }
+.workspace-dock .git-upstream-tracking-pill > svg { flex: none; }
+.workspace-dock .git-upstream-tracking-pill .tracking-current {
+  flex: 0 1 auto;
+  max-inline-size: none;
+}
+
+.workspace-dock .git-upstream-tracking-pill .tracking-remote { flex: 0 2 auto; }
+.workspace-dock .git-diff-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.workspace-dock .git-stats-summary { white-space: nowrap; }
+aside.workspace-dock .git-files-tree-panel { background: var(--workspace-dock); border-color: var(--workspace-divider); }
+aside.workspace-dock :is(.git-tree-file-row, .git-tree-folder-row) { min-height: 25px; }
+aside.workspace-dock .browser-result-content { gap: 10px; padding: 12px; }
+aside.workspace-dock .file-viewer-state { background: var(--workspace-dock); }
+aside.workspace-dock .file-viewer-tab-strip { scrollbar-width: thin; }
+aside.workspace-dock .file-viewer-tab-strip::-webkit-scrollbar { display: block; height: 4px; }
+
+/* Teleported dialogs use the same neutral palette and retain their z-order. */
+:root body :is(.provider-editor-backdrop, .model-config-backdrop, .project-properties-backdrop, .ssh-modal-backdrop, .server-fs-backdrop, .mcp-editor-backdrop, .customization-workbench .detail-modal-overlay) {
+  padding: clamp(12px, 3vw, 28px);
+  background: light-dark(rgb(12 12 12 / 22%), rgb(0 0 0 / 55%));
+}
+
+:root body :is(.provider-editor-dialog, .model-config-dialog, .project-properties-dialog, .ssh-dialog-card, .create-project-dialog-card, .server-fs-dialog, .mcp-editor-dialog, .customization-workbench .detail-modal-box) {
+  max-width: 100%;
+  max-height: calc(100dvh - 2 * clamp(12px, 3vw, 28px));
+  border: 1px solid var(--workspace-divider);
+  border-radius: 16px;
+  background: var(--workspace-overlay);
+  box-shadow: var(--dialog-shadow);
+}
+
+:root body :is(.provider-editor-header, .model-config-header, .project-properties-dialog .properties-header, .ssh-dialog-header, .server-fs-header, .mcp-editor-header,
+          .provider-editor-footer, .model-config-footer, .project-properties-dialog .properties-footer, .ssh-dialog-footer, .create-project-footer, .server-fs-footer, .mcp-editor-footer) {
+  flex-shrink: 0;
+  border-color: var(--workspace-divider);
+  background: var(--workspace-overlay);
+}
+
+:root :is(.provider-editor-body, .model-config-body, .project-properties-dialog .properties-body, .ssh-dialog-body, .create-project-body, .mcp-editor-body) {
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+:root :is(.ssh-dialog-card, .create-project-dialog-card) { overflow: hidden; }
+:root :is(.ssh-dialog-body, .create-project-body) { overflow: auto; }
+
+/* Anchor help to its field column so an off-screen tooltip cannot widen the form. */
+.provider-editor-dialog .provider-form-grid .bilingual-field-label { position: relative; }
+.provider-editor-dialog .provider-form-grid .field-tooltip { position: static; }
+.provider-editor-dialog .provider-form-grid .field-tooltip-bubble {
+  inset-inline: 0 auto;
+  max-width: min(100%, 280px);
+  overflow-wrap: anywhere;
+}

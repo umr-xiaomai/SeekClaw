@@ -11,6 +11,14 @@ public sealed record SlashCommand (string Name, string ArgsHint, string Descript
 public sealed record LineEditorFrame (IReadOnlyList<string> Lines, int CursorRowsBelow, int CursorColumn)
 {
     internal int FooterRow { get; init; } = -1;
+    internal int LayoutWidth { get; init; }
+    internal CliPalette? LayoutPalette { get; init; }
+    internal Func<int, CliPalette, LineEditorFrame>? Layout { get; init; }
+
+    internal LineEditorFrame AtSize(int width, CliPalette palette) =>
+        Layout is { } layout && (LayoutWidth != width || LayoutPalette != palette)
+            ? layout(width, palette) with { Layout = layout, LayoutWidth = width, LayoutPalette = palette }
+            : this;
 
     internal LineEditorFrame WithFooter (string footer)
     {
@@ -31,7 +39,8 @@ public sealed class LineEditor (
     Func<string>? getModeText = null,
     Action<LineEditorFrame?>? setFrame = null,
     Action<string>? submitLine = null,
-    Func<CliPalette>? getPalette = null)
+    Func<CliPalette>? getPalette = null,
+    Func<ConsoleKeyInfo, bool>? handleViewportKey = null)
 {
     private const int MaxMenuRows = 8;
     private const string Placeholder = "Ask SeekClaw to do anything";
@@ -66,8 +75,8 @@ public sealed class LineEditor (
             Render(width, palette);
             while (true)
             {
-                var currentWidth = TerminalSize.Read().Width;
-                var currentPalette = getPalette?.Invoke() ?? palette;
+                var currentWidth = setFrame is null ? TerminalSize.Read().Width : width;
+                var currentPalette = setFrame is null ? getPalette?.Invoke() ?? palette : palette;
                 if (width != currentWidth || palette != currentPalette)
                 {
                     width = currentWidth;
@@ -81,6 +90,7 @@ public sealed class LineEditor (
                 }
 
                 var key = Console.ReadKey(intercept: true);
+                if (handleViewportKey?.Invoke(key) == true) continue;
                 var submitted = HandleKey(key, out var result);
                 if (submitted)
                 {
@@ -343,36 +353,43 @@ public sealed class LineEditor (
 
     private void Render (int width, CliPalette palette)
     {
-        var view = BuildFrame(width, palette);
+        var raw = _buffer.ToString();
+        var cursor = _cursor;
+        var menu = CurrentMenu();
+        if (menu.Count > 0) _selected = Math.Clamp(_selected, 0, menu.Count - 1);
+        var selection = _selected;
+        var mode = AgentModeExtensions.Parse(getModeText?.Invoke() ?? "edit");
+        LineEditorFrame Layout(int columns, CliPalette colors) => BuildFrame(raw, cursor, menu, selection, mode, columns, colors);
+
+        var view = Layout(width, palette);
         if (setFrame is not null)
         {
-            setFrame(view);
+            setFrame(view with { Layout = Layout, LayoutWidth = width, LayoutPalette = palette });
             return;
         }
 
-        var region = _standaloneRegion ??= new LiveRegion(Console.Out);
+        var region = _standaloneRegion ??= LiveRegion.ForConsole();
         region.Update(null, view.Lines, TerminalSize.Read(), view.CursorRowsBelow, view.CursorColumn, palette: palette);
     }
 
-    private LineEditorFrame BuildFrame (int width, CliPalette palette)
+    private static LineEditorFrame BuildFrame (string raw, int cursor, IReadOnlyList<SlashCommand> menu,
+        int selection, AgentMode mode, int width, CliPalette palette)
     {
         var padding = PromptSurface.EditorPadding(width, palette);
         var lines = new List<string> { padding };
-        var (inputLines, cursorLine, cursorColumn) = RenderInputLines(width, palette);
+        var (inputLines, cursorLine, cursorColumn) = RenderInputLines(raw, cursor, width, palette);
         lines.AddRange(inputLines);
         lines.Add(padding);
 
-        var menu = CurrentMenu();
         if (menu.Count > 0)
         {
-            _selected = Math.Clamp(_selected, 0, menu.Count - 1);
-            var first = Math.Max(0, Math.Min(_selected - MaxMenuRows + 1, menu.Count - MaxMenuRows));
+            var first = Math.Max(0, Math.Min(selection - MaxMenuRows + 1, menu.Count - MaxMenuRows));
             var nameWidth = menu.Max(c => c.Name.Length + (c.ArgsHint.Length > 0 ? c.ArgsHint.Length + 1 : 0));
 
             foreach (var (command, index) in menu.Skip(first).Take(MaxMenuRows).Select((c, i) => (c, first + i)))
             {
                 var left = command.Name + (command.ArgsHint.Length > 0 ? " " + command.ArgsHint : "");
-                var line = index == _selected
+                var line = index == selection
                     ? "  " + "› ".Style(Ansi.Cyan) + left.PadRight(nameWidth).Style(Ansi.Bold) + "  " + command.Description
                     : "    " + left.PadRight(nameWidth) + "  " + command.Description.Style(Ansi.Dim);
                 lines.Add(Ansi.TruncateVisible(line, width - 1));
@@ -382,7 +399,6 @@ public sealed class LineEditor (
             return new LineEditorFrame(lines, lines.Count - cursorLine - 2, cursorColumn);
         }
 
-        var mode = AgentModeExtensions.Parse(getModeText?.Invoke() ?? "edit");
         lines.Add(FormatFooter(width, $"{mode} · / for commands"));
         return new LineEditorFrame(lines, lines.Count - cursorLine - 2, cursorColumn) { FooterRow = lines.Count - 1 };
     }
@@ -406,9 +422,8 @@ public sealed class LineEditor (
     private static string InlineFooterText (string text) =>
         Ansi.StripControls(text).Replace('\n', ' ').Replace('\t', ' ');
 
-    private (List<string> Lines, int CursorLine, int CursorColumn) RenderInputLines (int width, CliPalette palette)
+    private static (List<string> Lines, int CursorLine, int CursorColumn) RenderInputLines (string raw, int cursor, int width, CliPalette palette)
     {
-        var raw = _buffer.ToString();
         if (raw.Length == 0)
         {
             var empty = new List<string> { PromptSurface.EditorRow(Placeholder, width, first: true, palette, placeholder: true) };
@@ -426,7 +441,7 @@ public sealed class LineEditor (
             var logical = logicalLines[index];
             var prefixWidth = PromptSurface.Marker.Length;
             var available = Math.Max(0, width - prefixWidth - 2);
-            var localCursor = _cursor - lineStart;
+            var localCursor = cursor - lineStart;
             var viewport = Viewport(logical, Math.Clamp(localCursor, 0, logical.Length), available);
             lines.Add(PromptSurface.EditorRow(viewport.Visible, width, first: index == 0, palette));
 
@@ -462,7 +477,7 @@ public sealed class LineEditor (
     }
 
     /// <summary>Slice of one logical input line that fits one row, plus the cursor's display column.</summary>
-    private (string Visible, int CursorColumn) Viewport (string text, int cursor, int available)
+    private static (string Visible, int CursorColumn) Viewport (string text, int cursor, int available)
     {
         if (available <= 0) return ("", 0);
         if (TextWidth.Of(text) <= available)

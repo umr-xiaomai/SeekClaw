@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   applyMentionReplacement,
   detectComposerTrigger,
-  filterSlashCommands
+  filterSlashCommands,
+  isTypedCompactCommand,
+  removeCompactCommandToken
 } from './composer-triggers'
 
 describe('composer triggers (@ and /)', () => {
@@ -47,6 +49,20 @@ describe('composer triggers (@ and /)', () => {
 
     const withContext = filterSlashCommands('历史', { hasProject: true, hasActiveSession: true })
     expect(withContext.map((c) => c.id)).toEqual(['history'])
+  })
+
+  it('offers /compact for existing sessions and recognizes exact typed commands', () => {
+    expect(filterSlashCommands('comp', { hasProject: false, hasActiveSession: true }).map(command => command.id)).toEqual(['compact'])
+    expect(filterSlashCommands('comp', { hasProject: true, hasActiveSession: false })).toEqual([])
+    expect(isTypedCompactCommand('  /Compact  ')).toBe(true)
+    expect(isTypedCompactCommand('/compact this text')).toBe(false)
+    expect(isTypedCompactCommand('Explain /compact')).toBe(false)
+  })
+
+  it('removes just the selected compact command and keeps the rest of the draft', () => {
+    expect(removeCompactCommandToken('/compact')).toBe('')
+    expect(removeCompactCommandToken('  /comp\nPlease keep this draft.')).toBe('  \nPlease keep this draft.')
+    expect(removeCompactCommandToken('/compactness stays')).toBe('/compactness stays')
   })
 
   it('replaces the @query token with @relativePath preserving trailing cursor position', () => {

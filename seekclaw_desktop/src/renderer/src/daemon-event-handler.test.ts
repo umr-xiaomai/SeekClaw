@@ -86,6 +86,105 @@ describe('createDaemonEventHandler', () => {
     expect(scheduleQueuedDrain).not.toHaveBeenCalled()
   })
 
+  it('retracts only the failed model output and shows recovery until the retried request produces output', () => {
+    const thread: ThreadItem = {
+      id: 'thread', title: 'Recovery', sessionId: 'session', requestId: 10, assistantId: 'current',
+      running: true, updatedAt: 0,
+      messages: [
+        { id: 'user', role: 'user', content: 'Read then summarize', createdAt: 0 },
+        { id: 'finished-step', role: 'assistant', content: 'I will read it.', createdAt: 0, state: 'done',
+          tools: [{ id: 'read', name: 'read_file', state: 'done' }] },
+        { id: 'current', role: 'assistant', content: 'kept stale 💥', thinking: 'kept stale thoughts',
+          createdAt: 0, state: 'streaming', thinkingActive: true, preparingTool: 'write_file' }
+      ]
+    }
+    const handler = createDaemonEventHandler({
+      threads: ref([thread]), activeThreadId: ref(thread.id), projects: ref([]),
+      handleScheduleUpdated: vi.fn(), scrollToBottom: vi.fn().mockResolvedValue(undefined),
+      reloadThreadSession: vi.fn().mockResolvedValue(undefined), rememberFinishedRequest: vi.fn(),
+      isFinishedRequest: () => false, scheduleQueuedDrain: vi.fn(), reloadBackgroundThreadIfIdle: vi.fn()
+    })
+    const emit = (event: DaemonMessage['event'], data = '', details?: DaemonMessage['details']): void => {
+      handler({ id: 10, event, data, details, requestMethod: 'chat', sessionId: 'session' })
+    }
+
+    emit('stream_reset', 'test/model', {
+      textLength: ' stale 💥'.length, thinkingLength: ' stale thoughts'.length, contextCompactionRetry: true
+    })
+    expect(thread.phase).toBe('正在压缩并重试')
+    expect(thread.messages[2]).toMatchObject({ content: 'kept', thinking: 'kept', thinkingActive: false })
+    expect(thread.messages[2]?.preparingTool).toBeUndefined()
+    emit('status', 'Compacting context')
+    const detail = '受保护的近期内容超过压缩目标，继续发送。'
+    emit('status', 'Context budget', { detail })
+    emit('status', 'Thinking')
+    emit('model_start', 'test/model', { step: 2 })
+    expect(thread.phase).toBe('正在压缩并重试')
+    expect(thread.contextBudgetNotice).toBe(detail)
+    expect(thread.assistantId).toBe('current')
+    expect(thread.messages).toHaveLength(3)
+
+    emit('delta', ' and resumed')
+    expect(thread.phase).toBeUndefined()
+    emit('done', 'ignored duplicate answer')
+    expect(thread.contextBudgetNotice).toBe(detail)
+    expect(thread.messages).toHaveLength(3)
+    expect(thread.messages[1]).toMatchObject({ content: 'I will read it.', tools: [{ id: 'read', state: 'done' }] })
+    expect(thread.messages[2]).toMatchObject({ content: 'kept and resumed', state: 'done' })
+  })
+
+  it.each(['delta', 'thinking', 'done', 'cancelled', 'error'] as const)(
+    'shows recovery before an assistant bubble exists and clears it on %s', (nextEvent) => {
+      const thread: ThreadItem = {
+        id: 'thread', title: 'Recovery', sessionId: 'session', requestId: 10, running: true, updatedAt: 0,
+        messages: [{ id: 'user', role: 'user', content: 'Read then summarize', createdAt: 0 }]
+      }
+      const handler = createDaemonEventHandler({
+        threads: ref([thread]), activeThreadId: ref(thread.id), projects: ref([]),
+        handleScheduleUpdated: vi.fn(), scrollToBottom: vi.fn().mockResolvedValue(undefined),
+        reloadThreadSession: vi.fn().mockResolvedValue(undefined), rememberFinishedRequest: vi.fn(),
+        isFinishedRequest: () => false, scheduleQueuedDrain: vi.fn(), reloadBackgroundThreadIfIdle: vi.fn()
+      })
+      handler({ id: 10, event: 'stream_reset', data: 'test/model', requestMethod: 'chat', sessionId: 'session',
+        details: { textLength: 100, thinkingLength: 100, contextCompactionRetry: true } })
+      expect(thread.phase).toBe('正在压缩并重试')
+      expect(thread.messages).toHaveLength(1)
+      handler({ id: 10, event: nextEvent, data: 'next', requestMethod: 'chat', sessionId: 'session' })
+      expect(thread.phase).toBeUndefined()
+      if (nextEvent === 'thinking' || nextEvent === 'delta') {
+        expect(thread.messages).toHaveLength(2)
+        expect(thread.messages[1]).toMatchObject(nextEvent === 'thinking' ? { thinking: 'next' } : { content: 'next' })
+      } else {
+        expect(thread.messages).toHaveLength(1)
+      }
+    }
+  )
+
+  it('discards the empty retry bubble if cancellation echoes an earlier response', () => {
+    const thread: ThreadItem = {
+      id: 'thread', title: 'Recovery', sessionId: 'session', requestId: 10, assistantId: 'current',
+      running: true, updatedAt: 0,
+      messages: [
+        { id: 'user', role: 'user', content: 'Read and summarize', createdAt: 0 },
+        { id: 'finished', role: 'assistant', content: 'I will read it.', createdAt: 0, state: 'done',
+          tools: [{ id: 'read', name: 'read_file', state: 'done' }] },
+        { id: 'current', role: 'assistant', content: 'uncommitted', createdAt: 0, state: 'streaming' }
+      ]
+    }
+    const handler = createDaemonEventHandler({
+      threads: ref([thread]), activeThreadId: ref(thread.id), projects: ref([]),
+      handleScheduleUpdated: vi.fn(), scrollToBottom: vi.fn().mockResolvedValue(undefined),
+      reloadThreadSession: vi.fn().mockResolvedValue(undefined), rememberFinishedRequest: vi.fn(),
+      isFinishedRequest: () => false, scheduleQueuedDrain: vi.fn(), reloadBackgroundThreadIfIdle: vi.fn()
+    })
+    handler({ id: 10, event: 'stream_reset', data: 'test/model', requestMethod: 'chat', sessionId: 'session',
+      details: { textLength: 'uncommitted'.length, contextCompactionRetry: true } })
+    handler({ id: 10, event: 'cancelled', data: 'I will read it.', requestMethod: 'chat', sessionId: 'session' })
+    expect(thread.phase).toBeUndefined()
+    expect(thread.messages.map(message => message.id)).toEqual(['user', 'finished'])
+    expect(thread.messages[1]?.tools).toEqual([{ id: 'read', name: 'read_file', state: 'done' }])
+  })
+
   it.each([null, false, 0])('maps live tool output and structured value %j to the correct call', (structuredContent) => {
     const thread: ThreadItem = {
       id: 'thread', title: 'Tools', sessionId: 'session', requestId: 10, assistantId: 'a1',

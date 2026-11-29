@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Braces, Check, FolderOpen, Globe2, History, MoreHorizontal, PanelLeft, RefreshCw, Search, Settings2, TerminalSquare, X } from '@lucide/vue'
+import { Braces, Check, FolderOpen, Globe2, History, MessageSquarePlus, MoreHorizontal, PanelLeft, RefreshCw, Search, Settings2, TerminalSquare, X } from '@lucide/vue'
 import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
 const props = defineProps<{
@@ -20,6 +20,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
+  newTask: []
   showProject: []
   openTerminal: []
   openChanges: []
@@ -37,7 +38,7 @@ const searchTrigger = ref<HTMLButtonElement | null>(null)
 const moreTrigger = ref<HTMLButtonElement | null>(null)
 const popup = ref<HTMLElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
-const popupStyle = ref<Record<string, string>>({})
+const moreMenuStyle = ref<Record<string, string>>({})
 const id = useId()
 let resizeObserver: ResizeObserver | undefined
 
@@ -45,20 +46,18 @@ function triggerFor(kind: Popup): HTMLButtonElement | null {
   return kind === 'search' ? searchTrigger.value : moreTrigger.value
 }
 
-function positionPopup(): void {
-  if (!openPopup.value || !popup.value) return
-  const trigger = triggerFor(openPopup.value)
-  if (!trigger) return
-  const rect = trigger.getBoundingClientRect()
+function positionMoreMenu(): void {
+  if (openPopup.value !== 'more' || !popup.value || !moreTrigger.value) return
+  const rect = moreTrigger.value.getBoundingClientRect()
   const edge = 8
   const gap = 6
-  const width = Math.min(openPopup.value === 'search' ? 300 : 232, window.innerWidth - edge * 2)
+  const width = Math.min(232, window.innerWidth - edge * 2)
   const height = Math.min(popup.value.scrollHeight, window.innerHeight - edge * 2)
   const below = window.innerHeight - rect.bottom - gap - edge
   const above = rect.top - gap - edge
   const placeAbove = below < height && above > below
   const top = placeAbove ? rect.top - gap - height : rect.bottom + gap
-  popupStyle.value = {
+  moreMenuStyle.value = {
     width: `${width}px`,
     left: `${Math.max(edge, Math.min(rect.right - width, window.innerWidth - width - edge))}px`,
     top: `${Math.max(edge, Math.min(top, window.innerHeight - height - edge))}px`,
@@ -80,9 +79,9 @@ async function showPopup(kind: Popup, focusLast = false): Promise<void> {
   openPopup.value = kind
   await nextTick()
   if (openPopup.value !== kind) return
-  positionPopup()
   if (kind === 'search') searchInput.value?.focus({ preventScroll: true })
   else {
+    positionMoreMenu()
     const items = menuItems()
     items[focusLast ? items.length - 1 : 0]?.focus({ preventScroll: true })
   }
@@ -148,9 +147,11 @@ function clearSearch(): void {
   searchInput.value?.focus()
 }
 
-function activate(action: 'openHistory' | 'openBrowser' | 'openTaskSettings' | 'toggleSidebar'): void {
+function activate(action: 'showProject' | 'openTerminal' | 'openHistory' | 'openBrowser' | 'openTaskSettings' | 'toggleSidebar'): void {
   hidePopup(true)
   switch (action) {
+    case 'showProject': emit('showProject'); break
+    case 'openTerminal': emit('openTerminal'); break
     case 'openHistory': emit('openHistory'); break
     case 'openBrowser': emit('openBrowser'); break
     case 'openTaskSettings': emit('openTaskSettings'); break
@@ -161,8 +162,8 @@ function activate(action: 'openHistory' | 'openBrowser' | 'openTaskSettings' | '
 function removeListeners(): void {
   document.removeEventListener('pointerdown', handleOutsidePointer, true)
   document.removeEventListener('keydown', handleEscape, true)
-  window.removeEventListener('resize', positionPopup)
-  window.removeEventListener('scroll', positionPopup, true)
+  window.removeEventListener('resize', positionMoreMenu)
+  window.removeEventListener('scroll', positionMoreMenu, true)
 }
 
 watch(openPopup, (open) => {
@@ -170,12 +171,14 @@ watch(openPopup, (open) => {
   if (!open) return
   document.addEventListener('pointerdown', handleOutsidePointer, true)
   document.addEventListener('keydown', handleEscape, true)
-  window.addEventListener('resize', positionPopup)
-  window.addEventListener('scroll', positionPopup, true)
+  if (open === 'more') {
+    window.addEventListener('resize', positionMoreMenu)
+    window.addEventListener('scroll', positionMoreMenu, true)
+  }
 })
 watch(() => props.contextKey, () => hidePopup())
 onMounted(() => {
-  resizeObserver = new ResizeObserver(positionPopup)
+  resizeObserver = new ResizeObserver(positionMoreMenu)
   if (toolbar.value) {
     resizeObserver.observe(toolbar.value)
     if (toolbar.value.parentElement) resizeObserver.observe(toolbar.value.parentElement)
@@ -194,42 +197,44 @@ onBeforeUnmount(() => {
       <RefreshCw :size="16" :class="{ spin: reconnecting }" />
       <span class="toolbar-button-label">{{ connectionLabel }}</span>
     </button>
+    <button type="button" class="toolbar-button" title="新建任务 (Ctrl+N)" aria-label="新建任务" @click="emit('newTask')">
+      <MessageSquarePlus :size="16" :stroke-width="1.7" aria-hidden="true" />
+    </button>
     <button ref="searchTrigger" type="button" class="toolbar-button" :class="{ active: openPopup === 'search' || modelValue.trim() }"
       :title="modelValue.trim() ? `搜索对话：${modelValue}` : '搜索对话'" aria-label="搜索对话" aria-haspopup="dialog"
       :aria-expanded="openPopup === 'search'" :aria-controls="openPopup === 'search' ? `${id}-search` : undefined"
       @click="togglePopup('search')" @keydown="handleTriggerKey($event, 'search')">
-      <Search :size="18" />
+      <Search :size="16" :stroke-width="1.7" aria-hidden="true" />
       <span v-if="modelValue.trim()" class="toolbar-filter-dot" aria-label="已应用搜索" />
     </button>
-    <div v-if="hasProject || hasWorkspace" class="toolbar-group">
-      <button v-if="hasProject" type="button" class="toolbar-button toolbar-open" title="打开项目所在文件夹"
-        aria-label="打开项目所在文件夹" @click="emit('showProject')">
-        <FolderOpen :size="17" /><span class="toolbar-button-label">打开位置</span>
-      </button>
-      <button v-if="hasWorkspace" type="button" class="toolbar-button" title="在工作区目录打开终端"
-        aria-label="在工作区目录打开终端" @click="emit('openTerminal')"><TerminalSquare :size="18" /></button>
-    </div>
-    <span v-if="hasProject" class="toolbar-separator" aria-hidden="true" />
     <button v-if="hasProject" type="button" class="toolbar-button" :class="{ active: changesOpen }" title="查看代码更改"
-      aria-label="查看代码更改" :aria-pressed="changesOpen" @click="emit('openChanges')"><Braces :size="18" /></button>
+      aria-label="查看代码更改" :aria-pressed="changesOpen" @click="emit('openChanges')"><Braces :size="16" :stroke-width="1.7" aria-hidden="true" /></button>
     <button ref="moreTrigger" type="button" class="toolbar-button" :class="{ active: openPopup === 'more' }"
       title="更多操作" aria-label="更多操作" aria-haspopup="menu" :aria-expanded="openPopup === 'more'"
       :aria-controls="openPopup === 'more' ? `${id}-more` : undefined"
-      @click="togglePopup('more')" @keydown="handleTriggerKey($event, 'more')"><MoreHorizontal :size="18" /></button>
+      @click="togglePopup('more')" @keydown="handleTriggerKey($event, 'more')"><MoreHorizontal :size="16" :stroke-width="1.7" aria-hidden="true" /></button>
   </nav>
 
   <Teleport to="body">
-    <section v-if="openPopup === 'search'" :id="`${id}-search`" ref="popup" class="toolbar-popover toolbar-search-popover"
-      role="dialog" aria-label="搜索对话" :style="popupStyle" @focusout="handleFocusOut" @keydown="handleSearchKey">
-      <form class="toolbar-search-field" role="search" @submit.prevent="hidePopup(true)">
-        <Search :size="16" aria-hidden="true" />
-        <input ref="searchInput" :value="modelValue" type="search" placeholder="搜索对话…" aria-label="搜索内容" autocomplete="off"
-          @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)">
-        <button v-if="modelValue" type="button" class="toolbar-search-clear" title="清除搜索" aria-label="清除搜索" @click="clearSearch"><X :size="14" /></button>
-      </form>
-    </section>
+    <div v-if="openPopup === 'search'" class="toolbar-search-overlay">
+      <section :id="`${id}-search`" ref="popup" class="toolbar-search-popover"
+        role="dialog" aria-label="搜索对话" @focusout="handleFocusOut" @keydown="handleSearchKey">
+        <form class="toolbar-search-field" role="search" @submit.prevent="hidePopup(true)">
+          <Search :size="16" :stroke-width="1.7" aria-hidden="true" />
+          <input ref="searchInput" :value="modelValue" type="search" placeholder="搜索对话…" aria-label="搜索内容" autocomplete="off"
+            @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)">
+          <button v-if="modelValue" type="button" class="toolbar-search-clear" title="清除搜索" aria-label="清除搜索" @click="clearSearch"><X :size="14" /></button>
+        </form>
+      </section>
+    </div>
     <div v-if="openPopup === 'more'" :id="`${id}-more`" ref="popup" class="toolbar-popover toolbar-more-menu"
-      role="menu" aria-label="更多会话操作" :style="popupStyle" @keydown="handleMenuKey" @focusout="handleFocusOut">
+      role="menu" aria-label="更多会话操作" :style="moreMenuStyle" @keydown="handleMenuKey" @focusout="handleFocusOut">
+      <button v-if="hasProject" type="button" role="menuitem" @click="activate('showProject')">
+        <FolderOpen :size="16" /><span>项目详情</span>
+      </button>
+      <button v-if="hasWorkspace" type="button" role="menuitem" @click="activate('openTerminal')">
+        <TerminalSquare :size="16" /><span>在工作区目录打开终端</span>
+      </button>
       <button type="button" role="menuitem" :disabled="!hasThread || !connected" @click="activate('openBrowser')">
         <Globe2 :size="16" /><span>会话浏览器</span><Check v-if="browserOpen" :size="14" aria-label="已打开" />
       </button>
@@ -248,7 +253,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.conversation-toolbar, .toolbar-group {
+.conversation-toolbar {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -263,10 +268,10 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 7px;
   flex: 0 0 auto;
-  height: 32px;
-  min-width: 32px;
+  height: 28px;
+  min-width: 28px;
   padding: 0;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--text-secondary);
@@ -285,25 +290,9 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
-.toolbar-button.toolbar-open {
-  padding: 0 10px;
-  margin: 0 2px;
-  border-color: var(--border);
-  border-radius: 9px;
-  color: var(--text);
-  font-weight: 500;
-}
-
 .toolbar-reconnect {
   padding: 0 8px;
-  color: var(--danger);
-}
-
-.toolbar-separator {
-  width: 1px;
-  height: 16px;
-  margin: 0 5px;
-  background: var(--border);
+  color: var(--danger-text);
 }
 
 .toolbar-filter-dot {
@@ -329,38 +318,67 @@ onBeforeUnmount(() => {
   -webkit-app-region: no-drag;
 }
 
+.toolbar-search-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: clamp(48px, 16vh, 140px) 24px 48px;
+  /* Keep the live transcript readable and outside presses on their original targets. */
+  pointer-events: none;
+}
+
 .toolbar-search-popover {
-  padding: 7px;
+  --search-focus-color: color-mix(in srgb, var(--text-muted) 80%, var(--surface-raised));
+  width: min(100%, 620px);
+  max-height: min(460px, 100%);
+  overflow: auto;
+  padding-block-end: 6px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: var(--dialog-shadow);
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}
+
+/* Focus belongs to the search surface. The icon and input share a borderless row. */
+.toolbar-search-popover:has(.toolbar-search-field > input:focus-visible) {
+  border-color: var(--search-focus-color);
+}
+
+@media (forced-colors: active) {
+  .toolbar-search-popover {
+    --search-focus-color: Highlight;
+  }
 }
 
 .toolbar-search-field {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 7px;
+  gap: 10px;
+  padding: 14px 16px 8px;
   color: var(--text-muted);
 }
 
-.toolbar-search-field input {
+.toolbar-search-field > svg {
+  flex: none;
+}
+
+.toolbar-search-field > input {
   min-width: 0;
+  min-height: 24px;
   flex: 1;
-  padding: 4px 0;
+  padding: 0;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--text);
-  font: 13px var(--font-sans);
-}
-
-.toolbar-search-field:focus-within {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  border-radius: 6px;
-}
-
-.toolbar-search-field input:focus-visible {
-  outline: none;
+  font-size: 15px;
+  line-height: 1.35;
 }
 
 .toolbar-search-field input::placeholder {
@@ -379,7 +397,13 @@ onBeforeUnmount(() => {
   height: 24px;
   padding: 0;
   border-radius: 5px;
+  background: transparent;
   color: var(--text-muted);
+}
+
+.toolbar-search-clear:focus-visible {
+  outline: 1px solid var(--search-focus-color);
+  outline-offset: -1px;
 }
 
 .toolbar-search-clear:hover {
@@ -425,7 +449,7 @@ onBeforeUnmount(() => {
   background: var(--border);
 }
 
-.toolbar-button:focus-visible, .toolbar-more-menu button:focus-visible, .toolbar-search-clear:focus-visible {
+.toolbar-button:focus-visible, .toolbar-more-menu button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -434,16 +458,13 @@ onBeforeUnmount(() => {
   .toolbar-button-label {
     display: none;
   }
-  .toolbar-button.toolbar-open, .toolbar-reconnect {
-    width: 32px;
+  .toolbar-reconnect {
+    width: 28px;
     padding: 0;
     margin: 0;
   }
   .conversation-toolbar, .toolbar-group {
     gap: 2px;
-  }
-  .toolbar-separator {
-    margin: 0 3px;
   }
 }
 

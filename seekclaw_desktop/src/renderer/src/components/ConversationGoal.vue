@@ -48,12 +48,12 @@ const status = computed(() => {
 
 <style scoped>
 .goal-card {
-  width: min(100%, 800px);
+  width: min(100%, var(--conversation-composer-width, 760px));
   margin: 0 auto 8px;
   padding: 3px 5px;
   border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
+  border-radius: 13px;
+  background: var(--chat-card-bg);
   font-size: 12px;
 }
 .goal-row { display: flex; align-items: center; gap: 3px; }

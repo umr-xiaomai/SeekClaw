@@ -87,8 +87,6 @@ function syncModelsFromProps(): void {
     modelList.value = ids.map((id) => ({
       id,
       alias: undefined,
-      contextWindow: 1000000,
-      maxOutput: 128000,
       contextWindowAuto: true, maxOutputAuto: true
     }))
   } else {
@@ -123,6 +121,16 @@ async function fetchModels(): Promise<void> {
       if (existing) {
         existing.detectedContextWindow = model.detectedContextWindow
         existing.detectedMaxOutput = model.detectedMaxOutput
+        if (existing.contextWindowAuto !== false) {
+          existing.effectiveContextWindow = model.effectiveContextWindow
+          existing.contextWindowSource = model.contextWindowSource
+        }
+        if (existing.maxOutputAuto !== false) {
+          existing.effectiveMaxOutput = model.effectiveMaxOutput
+          existing.maxOutputSource = model.maxOutputSource
+        }
+        existing.catalogCapabilities = model.catalogCapabilities
+        if (existing.capabilities?.supportedReasoningLevels == null) existing.reasoning = model.reasoning
       } else { modelList.value.push(model); added++ }
     }
     fetchNotice.value = `已获取 ${fetched.length} 个模型，新增 ${added} 个。保存后生效。`
@@ -139,9 +147,8 @@ function addModel(): void {
     if (!modelList.value.some((m) => m.id.toLowerCase() === id.toLowerCase())) {
       modelList.value.push({
         id,
+        subAgentEnabled: true,
         alias: undefined,
-        contextWindow: 1000000,
-        maxOutput: 128000,
         contextWindowAuto: true, maxOutputAuto: true
       })
     }
@@ -319,8 +326,8 @@ onBeforeUnmount(() => { fetchSequence++ })
                         {{ model.alias }}
                       </span>
                       <span class="model-badge context-badge"
-                        :title="`上下文窗口: ${(model.contextWindowAuto ? model.detectedContextWindow || 1000000 : model.contextWindow || 1000000).toLocaleString()} Tokens`">
-                        {{ model.contextWindowAuto ? '自动 · ' : '' }}{{ formatTokenCount(model.contextWindowAuto ? model.detectedContextWindow || 1000000 : model.contextWindow) }}
+                        :title="model.effectiveContextWindow ? `上下文窗口 ${model.effectiveContextWindow.toLocaleString()} Tokens` : '保存后解析上下文容量'">
+                        {{ model.effectiveContextWindow ? formatTokenCount(model.effectiveContextWindow) : '待解析' }}{{ model.contextWindowSource === 'estimate' ? ' · 估算值' : '' }}
                       </span>
                     </div>
                     <div class="model-row-actions">

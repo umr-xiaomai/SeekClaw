@@ -26,6 +26,7 @@ internal static class CliIo
             var progress = evt switch
             {
                 ToolCallStartedEvent tool when !ToolDisplay.IsTerminalInteraction(tool) => $"> {ToolDisplay.Invocation(tool)}",
+                StatusEvent { Status: "Context budget", Detail: { } detail } when !string.IsNullOrWhiteSpace(detail) => detail,
                 StatusEvent status => status.Status,
                 WarningEvent warning => warning.Message,
                 _ => null,

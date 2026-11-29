@@ -8,9 +8,11 @@ import {
   FileText,
   GitFork,
   Globe,
+  Info,
   Pencil,
   LoaderCircle,
   MoreHorizontal,
+  PanelLeft,
   Pin,
   PinOff,
   Plus,
@@ -18,7 +20,6 @@ import {
   Settings,
   SlidersHorizontal,
   SquarePen,
-  Trash2,
   X
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
@@ -28,16 +29,16 @@ import logoUrl from '../../../../resources/logo.png?url'
 import type { ProjectItem, ThreadItem } from '../types'
 import { isSshWorkspacePath } from '../../../shared/ssh'
 import { useSidebarExpansion } from '../sidebar-expansion'
+import { DESKTOP_SIDEBAR_WIDTH } from '../three-pane-layout'
 
 const props = withDefaults(defineProps<{
   projects: ProjectItem[]
   projectsReady: boolean
   threads: ThreadItem[]
   activeThreadId: string
-  activeProjectId?: string
   width?: number
 }>(), {
-  width: 240
+  width: DESKTOP_SIDEBAR_WIDTH
 })
 
 const emit = defineEmits<{
@@ -49,17 +50,14 @@ const emit = defineEmits<{
   forkTask: [thread: ThreadItem]
   copyTask: [thread: ThreadItem, format: 'text' | 'id']
   archiveTask: [thread: ThreadItem]
-  restoreTask: [thread: ThreadItem]
-  deleteTask: [thread: ThreadItem]
-  openProjectProperties: [project: ProjectItem]
+  openProjectProperties: [project: ProjectItem, view?: 'edit' | 'details']
   deleteProject: [project: ProjectItem]
   archiveProjectTasks: [project: ProjectItem]
-  deleteProjectTasks: [project: ProjectItem]
   archiveGlobalTasks: []
-  deleteGlobalTasks: []
   resize: [width: number]
   collapse: []
   resetWidth: []
+  toggleSidebar: []
 }>()
 
 const MIN_SIDEBAR_WIDTH = 180
@@ -78,6 +76,22 @@ function stopResize(): void {
   document.body.classList.remove('is-resizing-sidebar')
 }
 
+function maxSidebarWidth(): number {
+  const viewport = typeof window === 'undefined' ? 1200 : window.innerWidth
+  return Math.min(600, Math.max(MIN_SIDEBAR_WIDTH, Math.floor(viewport * 0.55)))
+}
+
+function handleResizeKey(event: KeyboardEvent): void {
+  if (event.key === 'Home') {
+    event.preventDefault()
+    emit('resetWidth')
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    event.preventDefault()
+    const delta = event.key === 'ArrowLeft' ? -10 : 10
+    emit('resize', Math.min(maxSidebarWidth(), Math.max(MIN_SIDEBAR_WIDTH, props.width + delta)))
+  }
+}
+
 function handleResize(event: PointerEvent): void {
   if (!resizing.value) return
   const delta = event.clientX - resizeStartX
@@ -87,8 +101,7 @@ function handleResize(event: PointerEvent): void {
     emit('collapse')
     return
   }
-  const maxWidth = Math.min(600, Math.max(MIN_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.55)))
-  emit('resize', Math.min(maxWidth, Math.max(MIN_SIDEBAR_WIDTH, Math.round(nextWidth))))
+  emit('resize', Math.min(maxSidebarWidth(), Math.max(MIN_SIDEBAR_WIDTH, Math.round(nextWidth))))
 }
 
 function startResize(event: PointerEvent): void {
@@ -254,8 +267,7 @@ const menuItems = computed<ContextMenuEntry[]>(() => {
       { id: 'copy-id', label: '复制会话 ID', icon: Copy, disabled: !thread.sessionId }
     ] },
     { type: 'separator' },
-    { id: 'archive', label: '归档任务', icon: Archive, disabled: thread.running },
-    { id: 'delete', label: '永久删除任务…', icon: Trash2, danger: true, disabled: thread.running }
+    { id: 'archive', label: '归档任务', icon: Archive, disabled: thread.running }
   ]
   const project = menuProject.value
   if (project) {
@@ -265,19 +277,18 @@ const menuItems = computed<ContextMenuEntry[]>(() => {
     return [
       { id: 'pin-project', label: pinned ? '取消置顶' : '置顶', icon: pinned ? PinOff : Pin, shortcut: 'P' },
       { id: 'edit', label: '编辑', icon: Settings, shortcut: 'E' },
+      { id: 'details', label: '项目详情', icon: Info },
       { type: 'separator' },
       { id: 'archive-all', label: '归档聊天', icon: Archive, shortcut: 'A', disabled: running || (project.loaded && items.every((thread) => thread.archived)) },
       { type: 'separator' },
-      { id: 'delete-project', label: '移除项目', icon: X, disabled: running },
-      { id: 'delete-all', label: '删除所有会话', icon: Trash2, danger: true, disabled: running || (project.loaded && !items.length) }
+      { id: 'delete-project', label: '移除项目', icon: X, disabled: running }
     ]
   }
   const items = props.threads.filter((thread) => !thread.projectId)
   return [
     { id: 'new', label: '新建任务', icon: SquarePen },
     { type: 'separator' },
-    { id: 'archive-all', label: '归档全部任务…', icon: Archive, disabled: !items.length || items.some((thread) => thread.running) },
-    { id: 'delete-all', label: '永久删除全部任务…', icon: Trash2, danger: true, disabled: !items.length || items.some((thread) => thread.running) }
+    { id: 'archive-all', label: '归档全部任务…', icon: Archive, disabled: !items.length || items.some((thread) => thread.running) }
   ]
 })
 
@@ -292,17 +303,14 @@ function selectMenuAction(id: string): void {
     else if (id === 'fork') emit('forkTask', thread)
     else if (id === 'copy-text' || id === 'copy-id') emit('copyTask', thread, id === 'copy-id' ? 'id' : 'text')
     else if (id === 'archive') emit('archiveTask', thread)
-    else if (id === 'delete') emit('deleteTask', thread)
   } else if (project) {
     if (id === 'pin-project') toggleProjectPin(project.id)
-    else if (id === 'edit') emit('openProjectProperties', project)
+    else if (id === 'edit' || id === 'details') emit('openProjectProperties', project, id)
     else if (id === 'archive-all') emit('archiveProjectTasks', project)
-    else if (id === 'delete-all') emit('deleteProjectTasks', project)
     else if (id === 'delete-project') emit('deleteProject', project)
   } else {
     if (id === 'new') createTask()
     else if (id === 'archive-all') emit('archiveGlobalTasks')
-    else if (id === 'delete-all') emit('deleteGlobalTasks')
   }
 }
 
@@ -317,9 +325,15 @@ onBeforeUnmount(stopResize)
         <img :src="logoUrl" alt="" />
         <span>SeekClaw</span>
       </div>
-      <button class="icon-button" title="搜索任务" aria-label="搜索任务" :aria-expanded="searching" @click="searching = !searching">
-        <Search :size="18" />
-      </button>
+      <div class="sidebar-header-actions">
+        <button class="icon-button" type="button" title="搜索任务" aria-label="搜索任务" :aria-expanded="searching" @click="searching = !searching">
+          <Search :size="16" :stroke-width="1.7" aria-hidden="true" />
+        </button>
+        <button class="icon-button sidebar-toggle" type="button" title="隐藏侧栏 (Ctrl+B)" aria-label="隐藏侧栏"
+          aria-expanded="true" @click="emit('toggleSidebar')">
+          <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
+        </button>
+      </div>
     </div>
 
     <Transition name="collapse">
@@ -328,13 +342,6 @@ onBeforeUnmount(stopResize)
         <input v-model="query" autofocus aria-label="搜索任务" placeholder="搜索任务" />
       </div>
     </Transition>
-
-    <nav class="primary-nav">
-      <button class="nav-item is-primary" @click="createTask(activeProjectId)">
-        <SquarePen :size="18" />
-        <span>新建任务</span>
-      </button>
-    </nav>
 
     <div class="sidebar-scroll">
       <section class="sidebar-section tasks-section">
@@ -362,10 +369,16 @@ onBeforeUnmount(stopResize)
               :aria-busy="thread.titleGenerating || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
               @click="emit('selectThread', thread.id)">
               <span v-if="thread.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
-              <span v-else>{{ thread.title }}</span>
+              <span v-else class="thread-row-title">{{ thread.title }}</span>
               <LoaderCircle v-if="thread.running" class="thread-running-spinner" :size="15" aria-label="运行中" />
             </button>
             <div class="thread-row-actions">
+              <button class="icon-button compact thread-row-action"
+                title="归档任务"
+                aria-label="归档任务"
+                @click.stop="emit('archiveTask', thread)">
+                <Archive :size="14" />
+              </button>
               <button class="icon-button compact thread-row-action"
                 :class="{ 'pinned-active': isPinned(thread) }"
                 :title="isPinned(thread) ? '取消置顶' : '置顶'"
@@ -373,12 +386,6 @@ onBeforeUnmount(stopResize)
                 :aria-pressed="isPinned(thread)"
                 @click.stop="togglePin(thread)">
                 <Pin :size="14" />
-              </button>
-              <button class="icon-button compact thread-row-action"
-                title="归档任务"
-                aria-label="归档任务"
-                @click.stop="emit('archiveTask', thread)">
-                <Archive :size="14" />
               </button>
             </div>
           </div>
@@ -436,10 +443,16 @@ onBeforeUnmount(stopResize)
                     :aria-busy="thread.titleGenerating || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
                     @click="emit('selectThread', thread.id)">
                     <span v-if="thread.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
-                    <span v-else>{{ thread.title }}</span>
+                    <span v-else class="thread-row-title">{{ thread.title }}</span>
                     <LoaderCircle v-if="thread.running" class="thread-running-spinner" :size="15" aria-label="运行中" />
                   </button>
                   <div class="thread-row-actions">
+                    <button class="icon-button compact thread-row-action"
+                      title="归档任务"
+                      aria-label="归档任务"
+                      @click.stop="emit('archiveTask', thread)">
+                      <Archive :size="14" />
+                    </button>
                     <button class="icon-button compact thread-row-action"
                       :class="{ 'pinned-active': isPinned(thread) }"
                       :title="isPinned(thread) ? '取消置顶' : '置顶'"
@@ -447,12 +460,6 @@ onBeforeUnmount(stopResize)
                       :aria-pressed="isPinned(thread)"
                       @click.stop="togglePin(thread)">
                       <Pin :size="14" />
-                    </button>
-                    <button class="icon-button compact thread-row-action"
-                      title="归档任务"
-                      aria-label="归档任务"
-                      @click.stop="emit('archiveTask', thread)">
-                      <Archive :size="14" />
                     </button>
                   </div>
                 </div>
@@ -468,14 +475,20 @@ onBeforeUnmount(stopResize)
       </section>
     </div>
 
+    <slot name="footer" />
+
     <div
       class="sidebar-resize-handle"
       role="separator"
       aria-label="调整侧边栏宽度"
       aria-orientation="vertical"
+      :aria-valuenow="width"
+      :aria-valuemin="MIN_SIDEBAR_WIDTH"
+      tabindex="0"
       title="拖拽调节侧边栏宽度，拖至最小时隐藏，双击重置"
       @pointerdown="startResize"
       @dblclick="emit('resetWidth')"
+      @keydown="handleResizeKey"
     />
     <ContextMenu v-if="menuKey" :key="menuKey" :items="menuItems" :anchor="menuAnchor"
       :return-focus="menuReturnFocus" :label="menuThread ? '任务菜单' : menuProject ? '项目菜单' : '任务分组菜单'"

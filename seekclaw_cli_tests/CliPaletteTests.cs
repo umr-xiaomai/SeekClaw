@@ -1,4 +1,5 @@
 using SeekClaw.Cli.Ui;
+using SeekClaw.Runtime.Events;
 
 namespace SeekClaw.Cli.Tests;
 
@@ -68,18 +69,19 @@ public sealed class CliPaletteTests
     }
 
     [Fact]
-    public void ThemeChange_DoesNotReplayThePrefixAlreadyEmittedDuringAStream()
+    public void ThemeChange_DuringAStreamKeepsPreviouslyCommittedTextAndTheLiveAnswer()
     {
-        const string source = "## Status\n\nDetails";
-        var history = new TerminalHistory();
-        var light = AssistantCell.Render(source, 40, palette: CliPalette.Light);
-        history.ShowDraft(light, availableRows: 2, spillableRows: light.Count, palette: CliPalette.Light);
-        Assert.NotEmpty(history.TakeDraw(40).Rows);
+        var bus = new EventBus();
+        using var screen = new TerminalTestScreen(new TerminalSize(40, 8));
+        using var renderer = new TerminalRenderer(bus, new LiveRegion(screen), () => screen.Size, palette: CliPalette.Light);
+        renderer.WriteLine("previous answer");
+        bus.Publish(new TurnStartedEvent("session", "prompt"));
+        bus.Publish(new AssistantTextDeltaEvent("## Status\n\nDetails"));
+        renderer.Flush();
 
-        var dark = AssistantCell.Render(source, 40, palette: CliPalette.Dark);
-        history.ShowDraft(dark, availableRows: 2, spillableRows: dark.Count, palette: CliPalette.Dark);
-        var change = history.TakeDraw(40);
-        Assert.False(change.Replay);
-        Assert.Empty(change.Rows);
+        renderer.SetPalette(CliPalette.Dark);
+        renderer.Flush();
+        Assert.Contains(screen.Viewport, row => row.Contains("Details", StringComparison.Ordinal));
+        Assert.Single(screen.Scrollback.Concat(screen.Viewport), row => row == "previous answer");
     }
 }

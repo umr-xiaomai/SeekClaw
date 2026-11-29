@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorkspaceImageViewer from './WorkspaceImageViewer.vue'
+import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import {
   Check,
   ChevronRight,
@@ -70,7 +72,8 @@ const emit = defineEmits<{
   close: []
 }>()
 
-const panelRef = ref<HTMLElement | null>(null)
+const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
+const panelRef = computed(() => panelShell.value?.element)
 const contentRef = ref<HTMLElement | null>(null)
 const panelWidth = ref(loadStoredWidth())
 const isMaximized = ref(false)
@@ -419,7 +422,7 @@ function resetWidth(): void {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.tabs.length > 0) {
+  if (event.key === 'Escape' && !event.defaultPrevented && panelRef.value?.getClientRects().length && props.tabs.length > 0) {
     emit('close')
   }
 }
@@ -478,23 +481,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <aside
-    ref="panelRef"
+  <WorkspaceSidePanel
+    ref="panelShell"
     class="file-viewer-panel"
     :class="{ 'is-resizing': resizing }"
     :style="{ '--file-viewer-width': `${effectiveWidth}px` }"
     aria-label="文件侧边预览"
+    close-label="关闭文件预览 (Esc)"
+    resize-label="调整文件预览宽度"
+    @close="emit('close')"
+    @resize-start="startResize"
+    @resize-reset="resetWidth"
   >
-    <div
-      class="file-viewer-resize-handle"
-      role="separator"
-      aria-label="调整文件预览宽度"
-      aria-orientation="vertical"
-      @pointerdown="startResize"
-      @dblclick="resetWidth"
-    />
-
-    <header class="file-viewer-tabs">
+    <template #header>
       <div class="file-viewer-tab-strip" role="tablist" aria-label="已打开的文件">
         <div
           v-for="tab in tabs"
@@ -519,8 +518,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
-
-      <div class="file-viewer-window-actions">
+    </template>
+    <template #actions>
         <button
           type="button"
           class="icon-button-mini"
@@ -531,17 +530,7 @@ onBeforeUnmount(() => {
           <Minimize2 v-if="isMaximized" :size="14" />
           <Maximize2 v-else :size="14" />
         </button>
-        <button
-          type="button"
-          class="icon-button-mini"
-          title="关闭侧边栏 (Esc)"
-          aria-label="关闭侧边栏"
-          @click="emit('close')"
-        >
-          <X :size="15" />
-        </button>
-      </div>
-    </header>
+    </template>
 
     <div v-if="activeTab" class="file-viewer-toolbar">
       <div class="file-viewer-breadcrumbs" :title="activePayload?.path || activeTab.href">
@@ -661,13 +650,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-else-if="activePayload.kind === 'image'" class="file-viewer-image-wrap">
-          <img
-            :src="`data:${activePayload.mediaType};base64,${activePayload.dataBase64}`"
-            :alt="activePayload.name"
-          />
-          <p class="file-viewer-caption">{{ activePayload.name }} · {{ formatBytes(activePayload.sizeBytes) }}</p>
-        </div>
+        <WorkspaceImageViewer
+          v-else-if="activePayload.kind === 'image'"
+          :key="activeTab?.id"
+          :src="`data:${activePayload.mediaType};base64,${activePayload.dataBase64}`"
+          :name="activePayload.name"
+          :detail="formatBytes(activePayload.sizeBytes)"
+        />
 
         <iframe
           v-else-if="activePayload.kind === 'pdf' && activePdfUrl"
@@ -710,25 +699,11 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </div>
-  </aside>
+  </WorkspaceSidePanel>
 </template>
 
 <style scoped>
-.file-viewer-panel {
-  position: relative;
-  z-index: 6;
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  width: min(var(--file-viewer-width, 560px), 100%);
-  height: 100%;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  color: var(--text);
-  background: var(--surface);
-  border-left: 1px solid var(--border);
-}
+.file-viewer-panel { --workspace-panel-width: var(--file-viewer-width, 560px); }
 
 .file-viewer-panel.is-resizing,
 .file-viewer-panel.is-resizing * {
@@ -738,43 +713,6 @@ onBeforeUnmount(() => {
 
 .file-viewer-panel.is-resizing iframe {
   pointer-events: none;
-}
-
-.file-viewer-resize-handle {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: -3px;
-  z-index: 3;
-  width: 6px;
-  cursor: col-resize;
-}
-
-.file-viewer-resize-handle::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 2px;
-  width: 2px;
-  background: transparent;
-  transition: background-color 150ms ease;
-}
-
-.file-viewer-resize-handle:hover::after,
-.file-viewer-panel.is-resizing .file-viewer-resize-handle::after {
-  background: var(--accent);
-}
-
-.file-viewer-tabs {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 40px;
-  padding: 6px 10px 0 12px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
 }
 
 .file-viewer-tab-strip {
@@ -872,14 +810,6 @@ onBeforeUnmount(() => {
   opacity: 1;
   color: var(--text);
   background: var(--surface-hover);
-}
-
-.file-viewer-window-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding-bottom: 5px;
-  flex: none;
 }
 
 .file-viewer-toolbar {
@@ -1097,31 +1027,6 @@ onBeforeUnmount(() => {
   min-height: 300px;
   border: none;
   background: #ffffff;
-}
-
-.file-viewer-image-wrap {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 24px;
-}
-
-.file-viewer-image-wrap img {
-  max-width: 100%;
-  max-height: calc(100% - 36px);
-  object-fit: contain;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  box-shadow: 0 4px 16px rgb(0 0 0 / 8%);
-}
-
-.file-viewer-caption {
-  margin: 0;
-  font-size: 12px;
-  color: var(--text-muted);
 }
 
 .file-viewer-directory {

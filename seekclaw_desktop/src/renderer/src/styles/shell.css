@@ -1,0 +1,288 @@
+/* The rail and conversation toolbar start on the same window edge. */
+.app-shell {
+  display: block;
+  position: relative;
+  --app-menu-size: 28px;
+  --app-chrome-gutter: 12px;
+  --app-chrome-end: calc(var(--window-caption-end) + var(--app-menu-size) + var(--app-chrome-gutter) + 4px);
+  --sidebar-paint: linear-gradient(180deg, light-dark(#fafafa, #282828), transparent 220px),
+    linear-gradient(0deg, light-dark(#f9f9f9, #181818), transparent 160px);
+  background: var(--surface);
+}
+
+.app-main-layout,
+.app-workspace-container,
+.app-body,
+.workspace-content,
+.app-body.sidebar-collapsed .workspace-content {
+  background: var(--surface);
+}
+
+.app-chrome-menu,
+:root[data-platform="win32"][data-runtime-mode="desktop"] .app-shell::after {
+  position: absolute;
+  inset: calc((var(--app-titlebar-height) - var(--app-menu-size)) / 2)
+    calc(var(--window-caption-end) + var(--app-chrome-gutter)) auto auto;
+  width: var(--app-menu-size);
+  height: var(--app-menu-size);
+}
+
+.app-chrome-menu { z-index: 30; }
+
+/* Electron combines drag regions in layout-tree order. Clear the menu's
+   bounds after all shell drag regions, without covering the actual button. */
+:root[data-platform="win32"][data-runtime-mode="desktop"] .app-shell::after {
+  content: "";
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+
+.shell-icon-button,
+.sidebar-brand-row .icon-button,
+.shell-sidebar-show {
+  width: 28px;
+  height: 28px;
+}
+
+.app-chrome-menu > .shell-icon-button {
+  width: 100%;
+  height: 100%;
+}
+
+.sidebar {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--sidebar-paint), var(--sidebar);
+}
+
+.sidebar-brand-row {
+  flex: 0 0 var(--app-titlebar-height);
+  gap: 4px;
+  min-height: var(--app-titlebar-height);
+  padding: 0 10px 0 calc(12px + var(--window-caption-start));
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.brand-lockup {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.brand-lockup img { flex: none; }
+
+.brand-lockup span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  -webkit-app-region: no-drag;
+}
+
+.sidebar-search { margin-inline: 10px; }
+.sidebar-scroll { padding: 5px 8px 12px; }
+
+.sidebar .tasks-section { padding-bottom: 5px; }
+.sidebar .section-heading { min-height: 23px; margin-bottom: 1px; padding-inline: 1px 2px; }
+.sidebar .task-section-toggle { gap: 4px; padding: 3px 2px; font-size: var(--text-sm); }
+.sidebar .icon-button.compact { width: 24px; height: 24px; }
+
+.sidebar :is(.thread-heading-row, .project-heading-row) {
+  border-radius: var(--radius-control);
+}
+
+.sidebar :is(.thread-heading-row, .project-heading-row):hover { background: var(--surface-hover); }
+.sidebar :is(.thread-heading-row, .project-heading-row).active { background: var(--surface-active); }
+
+.sidebar .thread-heading-row {
+  --thread-action-size: 24px;
+}
+
+.sidebar .thread-heading-row .thread-row {
+  min-height: 28px;
+  padding: 3px var(--thread-title-end) 3px 22px;
+  font-size: var(--text-md);
+  font-weight: var(--font-weight-normal);
+  line-height: var(--leading-sidebar-row);
+}
+
+.sidebar .project-row {
+  min-height: 28px;
+  gap: 6px;
+  padding: 3px 6px;
+  font-size: var(--text-md);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--leading-compact);
+}
+
+.sidebar .project-tasks { padding: 0 0 4px 10px; }
+.sidebar .project-empty { padding-block: 4px; }
+
+.sidebar .sidebar-resize-handle {
+  width: 8px;
+  touch-action: none;
+}
+
+.sidebar .sidebar-resize-handle::after {
+  top: 50%;
+  bottom: auto;
+  right: 2px;
+  height: 32px;
+  border-radius: 999px;
+  transform: translateY(-50%);
+  background: color-mix(in oklab, var(--text) 20%, transparent);
+}
+
+.sidebar .sidebar-resize-handle:focus-visible { outline: none; }
+.sidebar .sidebar-resize-handle:focus-visible::after { opacity: 1; background: var(--accent); }
+
+.sidebar .activity-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 6px 10px 10px;
+  user-select: none;
+}
+
+.workspace-main,
+.app-body.sidebar-collapsed .workspace-main {
+  grid-template-rows: var(--app-titlebar-height) minmax(0, 1fr) auto;
+  border: 0;
+  border-radius: 0;
+}
+
+.conversation-header,
+.app-body.sidebar-collapsed .conversation-header {
+  gap: 6px;
+  padding-inline: 12px var(--app-chrome-end);
+  border: 0;
+  border-radius: 0;
+  -webkit-app-region: drag;
+}
+
+.app-body.sidebar-collapsed .conversation-header {
+  padding-inline-start: calc(var(--app-chrome-gutter) + var(--window-caption-start));
+}
+
+.conversation-title strong { font-size: var(--text-base); font-weight: var(--font-weight-medium); }
+.shell-sidebar-show { -webkit-app-region: no-drag; }
+
+/* Align panel headers with the conversation toolbar. Split into two rows
+   only when the space beside the native buttons is too small for the panel. */
+.app-shell--dock-open .conversation-header {
+  padding-inline-end: max(8px, calc(var(--app-chrome-end) - var(--active-dock-width, 0px)));
+}
+
+.workspace-content > .workspace-dock {
+  --dock-inline-caption: max(0, sign(var(--workspace-panel-width, 520px) - var(--app-chrome-end) - 220px));
+  --dock-caption-padding: calc(var(--dock-inline-caption) * var(--app-chrome-end));
+  --dock-caption-row: calc((1 - var(--dock-inline-caption)) * var(--app-titlebar-height));
+  margin-block-start: var(--dock-caption-row);
+  max-height: calc(100% - var(--dock-caption-row));
+}
+
+.workspace-content > .workspace-dock > .workspace-side-panel-header {
+  min-height: var(--app-titlebar-height);
+  padding-inline-end: calc(8px + var(--dock-caption-padding));
+}
+
+/* Keep the previous dock mounted so its tabs, scroll position and inputs can
+   resume as soon as the temporary image preview closes. */
+.workspace-content--image-preview > .workspace-dock:not(.image-preview-panel) {
+  display: none;
+}
+
+.workspace-content:has(> .workspace-dock:not(.side-panel-leave-active)) > .workspace-dock.side-panel-leave-active {
+  visibility: hidden;
+}
+
+/* Keep dock headers in their reserved caption space throughout the fade. */
+.workspace-content > :is(.side-panel-enter-active, .side-panel-leave-active) {
+  transition: opacity 180ms ease;
+  will-change: opacity;
+}
+
+.workspace-content > :is(.side-panel-enter-from, .side-panel-leave-to) {
+  transform: none;
+}
+
+/* Settings and the other destinations fill the shell. The rail starts at y=0
+   and only the right column reserves the native drag band. */
+.app-shell--standalone .two-pane-layout { background: var(--surface); }
+.app-shell--standalone .two-pane-sidebar {
+  border: 0;
+  border-radius: 0;
+}
+
+.app-shell--standalone .two-pane-content {
+  padding-block-start: var(--app-titlebar-height);
+  border: 0;
+  border-radius: 0;
+}
+
+.app-shell--standalone::before,
+.app-shell--dock-open::before {
+  position: absolute;
+  z-index: 5;
+  inset: 0 0 auto auto;
+  width: var(--app-chrome-end);
+  height: var(--app-titlebar-height);
+  content: "";
+  -webkit-app-region: drag;
+}
+
+/* The system traffic lights are on the left on a hidden-titlebar Mac window. */
+:root[data-platform="darwin"]:not([data-runtime-mode="web"]) .app-shell {
+  --window-caption-start: 76px;
+}
+
+:root[data-platform="darwin"]:not([data-runtime-mode="web"]) .app-shell--standalone .two-pane-sidebar {
+  padding-top: var(--app-titlebar-height);
+}
+
+@media (max-width: 700px) {
+  .app-body,
+  .app-body.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+  .app-body .workspace-content,
+  .app-body.sidebar-collapsed .workspace-content { grid-column: 1; }
+  .app-body .sidebar {
+    position: absolute;
+    z-index: 26;
+    inset: 0 auto 0 0;
+    width: min(var(--sidebar-width), 85vw);
+    box-shadow: var(--shadow);
+  }
+
+  .app-body:not(.sidebar-collapsed) .sidebar-scrim {
+    position: absolute;
+    z-index: 25;
+    inset: 0;
+    display: block;
+    width: 100%;
+    padding: 0;
+    border-radius: 0;
+    background: rgb(0 0 0 / 22%);
+  }
+
+  .app-shell { --app-chrome-gutter: 6px; }
+  .conversation-header,
+  .app-body.sidebar-collapsed .conversation-header { padding-inline-start: calc(6px + var(--window-caption-start)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-body,
+  .sidebar-slide-enter-active,
+  .sidebar-slide-leave-active,
+  .scrim-fade-enter-active,
+  .scrim-fade-leave-active,
+  .workspace-content > :is(.side-panel-enter-active, .side-panel-leave-active) { transition: none; }
+}

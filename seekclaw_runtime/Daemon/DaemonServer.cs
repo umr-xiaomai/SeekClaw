@@ -53,6 +53,7 @@ public sealed class DaemonServer : IAsyncDisposable
     // instead of being rebuilt (and reset) for every single agent task.
     private readonly LlmHttpFactory _sharedHttp = new();
     private readonly CircuitBreaker _sharedBreaker;
+    private readonly IProviderManager _projectContextRoutes;
     private readonly ScheduleService _scheduler;
     private readonly IEventSubscription _runtimeEvents;
     private readonly Task _scheduleEventsTask;
@@ -115,13 +116,19 @@ public sealed class DaemonServer : IAsyncDisposable
     internal DaemonServer(
         SeekClawRuntime runtime,
         Func<AgentSession, WorkspaceInfo, string, CancellationToken, Task<AgentTurnResult>>? runTurn,
-        WorkspaceInfo globalWorkspace)
+        WorkspaceInfo globalWorkspace,
+        bool isolateTurns = true)
     {
         _runtime = runtime;
         _globalWorkspace = globalWorkspace;
         _runTurn = runTurn;
-        _useIsolatedTurnRuntime = runTurn is null;
+        _useIsolatedTurnRuntime = isolateTurns && runTurn is null;
         _sharedBreaker = new CircuitBreaker(runtime.ConfigStore.Config.Routing.Retry);
+        // Isolated turns use this daemon's shared circuit state when ordering routes.
+        _projectContextRoutes = _useIsolatedTurnRuntime
+            ? new ProviderManager(runtime.ConfigStore, runtime.Models, new LlmClientFactory([]),
+                _sharedHttp, runtime.Usage, runtime.Events, _sharedBreaker)
+            : runtime.Providers;
         // Tests inject a stub turn runner; route scheduled runs through it too so the
         // daemon harness stays deterministic. Production keeps the isolated runtime path.
         _scheduler = new ScheduleService(
@@ -290,6 +297,7 @@ public sealed class DaemonServer : IAsyncDisposable
         public SemaphoreSlim WriterGate { get; } = writerGate;
         public CancellationToken ConnectionCt { get; } = connectionCt;
         public ConcurrentDictionary<long, ActiveTurn> ActiveTurns { get; } = new();
+        public ConcurrentDictionary<(string Scope, string Id), CancellationTokenSource> ActiveCompactions { get; } = new();
         public ConcurrentDictionary<long, Task> ActiveDispatches { get; } = new();
         public ConcurrentDictionary<string, PendingApproval> PendingApprovals { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, TaskCompletionSource<string>> PendingQuestions { get; } = new(StringComparer.Ordinal);
@@ -491,6 +499,8 @@ public sealed class DaemonServer : IAsyncDisposable
                         }
                         WorkspaceInfo workspace;
                         AgentSession turnSession;
+                        ReasoningLevel reasoningLevel;
+                        await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
                         try
                         {
                             workspace = ResolveWorkspace(parameters);
@@ -498,22 +508,25 @@ public sealed class DaemonServer : IAsyncDisposable
                             {
                                 turnSession = LoadTurnSession(workspace, requestedSessionId, ref context.LegacySession);
                             }
-                        }
-                        catch (DaemonRequestException ex)
-                        {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
-                            break;
-                        }
-                        ReasoningLevel reasoningLevel;
-                        try
-                        {
-                            reasoningLevel = ParseReasoningLevel(
-                                parameters["reasoningLevel"], turnSession.Header.ReasoningLevel);
-                            if (turnSession.Header.ReasoningLevel != reasoningLevel)
+                            reasoningLevel = ParseReasoningLevel(parameters["reasoningLevel"], turnSession.Header.ReasoningLevel);
+                            if (!resumeGoal)
                             {
-                                turnSession.Header.ReasoningLevel = reasoningLevel;
-                                _runtime.Sessions.UpdateMetadata(
-                                    workspace, turnSession.Header.Id, reasoningLevel: reasoningLevel);
+                                var binding = turnSession.Header.ModelRef;
+                                if (!turnSession.Header.HasStarted && binding is null)
+                                {
+                                    var target = _admin.ResolveSelection(workspace, null);
+                                    if (parameters["reasoningLevel"] is null && target is not null)
+                                        reasoningLevel = _admin.ResolveMainDefault(target);
+                                }
+                                if (!turnSession.Header.HasStarted || turnSession.Header.ReasoningLevel != reasoningLevel)
+                                {
+                                    var header = _runtime.Sessions.UpdateMetadata(workspace, turnSession.Header.Id,
+                                        reasoningLevel: reasoningLevel, modelRef: binding, setModelRefIfMissing: true, markStarted: true);
+                                    turnSession.Header.HasStarted = header.HasStarted;
+                                    turnSession.Header.ModelRef = header.ModelRef;
+                                    turnSession.Header.ReasoningLevel = header.ReasoningLevel;
+                                }
+                                _admin.ObserveBoundModels(turnSession.Header.ModelRef);
                             }
                         }
                         catch (DaemonRequestException ex)
@@ -521,6 +534,7 @@ public sealed class DaemonServer : IAsyncDisposable
                             await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
                             break;
                         }
+                        finally { _adminGate.Release(); }
                         var turnCancellation = CancellationTokenSource.CreateLinkedTokenSource(context.ConnectionCt);
                         var turn = new ActiveTurn(turnSession, workspace, turnCancellation);
                         if (context.ActiveTurns.TryGetValue(id, out var existingTurn))
@@ -834,7 +848,7 @@ public sealed class DaemonServer : IAsyncDisposable
                         break;
 
                     case "provider.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
                             _ => Task.FromResult(_admin.ListProviders()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
@@ -948,6 +962,12 @@ public sealed class DaemonServer : IAsyncDisposable
                             _ => Task.FromResult(_admin.ListProjects()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
+                    case "project.contextUsage":
+                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                            token => _admin.GetProjectContextUsageAsync(Params(request), _projectContextRoutes, token),
+                            context.ConnectionCt).ConfigureAwait(false);
+                        break;
+
                     case "project.upsert":
                         await RunAdminAsync(context.Writer, context.WriterGate, id, true,
                             _ => Task.FromResult(_admin.UpsertProject(Params(request))), context.ConnectionCt).ConfigureAwait(false);
@@ -1001,6 +1021,11 @@ public sealed class DaemonServer : IAsyncDisposable
                     case "session.get":
                         await RunAdminAsync(context.Writer, context.WriterGate, id, false,
                             _ => Task.FromResult(_admin.GetSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
+                        break;
+
+                    case "session.compact":
+                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                            ct => CompactSessionAsync(Params(request), context, ct), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.truncate":
@@ -1077,28 +1102,30 @@ public sealed class DaemonServer : IAsyncDisposable
                             await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
-                        ReasoningLevel reasoningLevel;
-                        string? modelRef;
+                        var parameters = Params(request);
+                        AgentSession created;
+                        await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
                         try
                         {
-                            var parameters = Params(request);
-                            modelRef = _admin.ParseSessionModelRef(parameters["modelRef"]);
-                            reasoningLevel = parameters.ContainsKey("reasoningLevel")
-                                ? ParseReasoningLevel(parameters["reasoningLevel"], _runtime.ConfigStore.Config.Agent.ReasoningLevel)
-                                : ResolveSessionReasoningDefault(workspace, modelRef);
+                            var modelRef = _admin.ParseSessionModelRef(parameters["modelRef"]);
+                            var target = _admin.ResolveSelection(workspace, modelRef);
+                            var fallback = target is null ? ReasoningLevel.Auto : _admin.ResolveMainDefault(target);
+                            var reasoningLevel = ParseReasoningLevel(parameters["reasoningLevel"], fallback);
+                            var networkEnabled = parameters["networkEnabled"]?.GetValue<bool?>()
+                                ?? _runtime.ConfigStore.Config.Agent.NetworkEnabled;
+                            created = _runtime.Sessions.Create(workspace, reasoningLevel, networkEnabled, modelRef: modelRef);
+                            context.LegacySession = created;
                         }
                         catch (DaemonRequestException ex)
                         {
                             await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
-                        var networkEnabled = Params(request)["networkEnabled"]?.GetValue<bool?>()
-                            ?? _runtime.ConfigStore.Config.Agent.NetworkEnabled;
-                        context.LegacySession = _runtime.Sessions.Create(workspace, reasoningLevel, networkEnabled, modelRef: modelRef);
-                        if (Params(request)["worktree"]?.GetValue<bool>() == true)
-                            await _runtime.Worktrees.CreateAsync(workspace.Root, context.LegacySession.Header.Id,
-                                Params(request)["baseRef"]?.GetValue<string>() ?? "HEAD", context.ConnectionCt).ConfigureAwait(false);
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", context.LegacySession.Header.Id, context.ConnectionCt).ConfigureAwait(false);
+                        finally { _adminGate.Release(); }
+                        if (parameters["worktree"]?.GetValue<bool>() == true)
+                            await _runtime.Worktrees.CreateAsync(workspace.Root, created.Header.Id,
+                                parameters["baseRef"]?.GetValue<string>() ?? "HEAD", context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, context.WriterGate, id, "result", created.Header.Id, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
@@ -1111,35 +1138,14 @@ public sealed class DaemonServer : IAsyncDisposable
                     }
 
                     case "model.switch":
-                    {
-                        var modelRef = request["params"]?["model"]?.GetValue<string>();
-                        if (string.IsNullOrEmpty(modelRef))
-                        {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.model is required", context.ConnectionCt).ConfigureAwait(false);
-                            break;
-                        }
-                        await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
-
-                        try
-                        {
-                            var model = _runtime.Models.Resolve(modelRef);
-                            if (model is null)
-                                await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Unknown model {modelRef}", context.ConnectionCt).ConfigureAwait(false);
-                            else
-                            {
-                                var config = _runtime.ConfigStore.Config;
-                                config.Provider = model.Provider.Id;
-                                config.Model = model.Model.Id;
-                                _runtime.ConfigStore.Save();
-                                await WriteAsync(context.Writer, context.WriterGate, id, "result", $"switched to {model.Ref}", context.ConnectionCt).ConfigureAwait(false);
-                            }
-                        }
-                        finally
-                        {
-                            _adminGate.Release();
-                        }
+                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                            _ => Task.FromResult(_admin.SwitchDefaultModel(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
-                    }
+
+                    case "model.defaults.import":
+                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                            _ => Task.FromResult(_admin.ImportReasoningPreferences(Params(request))), context.ConnectionCt).ConfigureAwait(false);
+                        break;
 
                     case "doctor":
                     {
@@ -1318,7 +1324,11 @@ public sealed class DaemonServer : IAsyncDisposable
         IEventSubscription? subscription = null;
         var sessionUsage = new SessionUsageAccumulator();
         var forwarder = Task.CompletedTask;
-        var titleTask = Task.CompletedTask;
+        Task? titleTask = null;
+        var mayNameSession = !resumeGoal && session.Header.ParentSessionId is null;
+        var titleInput = SessionTitleGenerator.GetUserText(message);
+        var hasTitleInput = !string.IsNullOrWhiteSpace(titleInput);
+        TaskCompletionSource<string?>? replyTitleInput = null;
         AgentTurnResult? result = null;
         Exception? failure = null;
 
@@ -1358,8 +1368,16 @@ public sealed class DaemonServer : IAsyncDisposable
                         turnRequestId: id.ToString(), pinSessionModel: true,
                         onModelRouteReady: pinnedModel =>
                         {
-                            if (!resumeGoal && session.Header.ParentSessionId is null && session.Header.TitleSource is "pending" or "input")
-                                titleTask = GenerateSessionTitleAsync(session, workspace, message, connectionCt, pinnedModel);
+                            if (!mayNameSession || session.Header.TitleSource is not ("pending" or "input")) return;
+                            if (hasTitleInput)
+                                titleTask = GenerateSessionTitleAsync(session, workspace, Task.FromResult<string?>(titleInput), connectionCt, pinnedModel);
+                            else if (session.Messages.Count == 1) // Agent has just appended the first accepted input.
+                            {
+                                // Reserve the title before a queued turn can claim it, but supply the reply after done.
+                                replyTitleInput = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                                titleTask = GenerateSessionTitleAsync(session, workspace, replyTitleInput.Task, turnCt, pinnedModel,
+                                    fromAssistantReply: true);
+                            }
                         }, askUser: askUser, resumeGoal: resumeGoal).ConfigureAwait(false)
                     : await _runTurn(session, workspace, message, turnCt).ConfigureAwait(false);
             }
@@ -1415,8 +1433,17 @@ public sealed class DaemonServer : IAsyncDisposable
                 // The client disconnected while the turn was ending.
             }
 
-            // Naming runs beside the turn, and never delays its terminal response.
-            await titleTask.ConfigureAwait(false);
+            finally
+            {
+                replyTitleInput?.TrySetResult(failure is null && !turnCt.IsCancellationRequested ? result?.TitleReply : null);
+            }
+
+            if (titleTask is not null)
+                await titleTask.ConfigureAwait(false);
+            else if (!hasTitleInput && mayNameSession && session.Header.TitleSource is "pending" or "input"
+                && !_titlesInFlight.ContainsKey(session.Scope + ":" + session.Header.Id))
+                await BroadcastAsync(0, "session.title", "", connectionCt,
+                    new JsonObject { ["sessionId"] = session.Header.Id, ["generating"] = false }).ConfigureAwait(false);
 
             // Post-turn maintenance (cross-session memory extraction) is an extra model round
             // trip. The terminal response above already released the client, so draining it here
@@ -1435,26 +1462,30 @@ public sealed class DaemonServer : IAsyncDisposable
         }
         finally
         {
+            replyTitleInput?.TrySetResult(null);
             if (turnRuntime is not null)
                 await turnRuntime.DisposeAsync().ConfigureAwait(false);
         }
     }
 
     private async Task GenerateSessionTitleAsync(
-        AgentSession session, WorkspaceInfo workspace, string prompt, CancellationToken ct, ModelInfo? pinnedModel)
+        AgentSession session, WorkspaceInfo workspace, Task<string?> titleInput, CancellationToken ct, ModelInfo? pinnedModel,
+        bool fromAssistantReply = false)
     {
-        var firstPrompt = prompt;
-        if (string.IsNullOrWhiteSpace(firstPrompt)) return;
         var key = session.Scope + ":" + session.Header.Id;
         if (!_titlesInFlight.TryAdd(key, 0)) return;
-        var details = new JsonObject { ["sessionId"] = session.Header.Id, ["generating"] = true };
+        var details = new JsonObject { ["sessionId"] = session.Header.Id };
         try
         {
+            var prompt = await titleInput.ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(prompt) || ct.IsCancellationRequested) return;
+            details["generating"] = true;
             await BroadcastAsync(0, "session.title", "", ct, details).ConfigureAwait(false);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var title = await SessionTitleGenerator.GenerateAsync(
-                _runtime.Providers, workspace, firstPrompt, timeout.Token, pinnedModel).ConfigureAwait(false);
+                _runtime.Providers, workspace, prompt, timeout.Token, pinnedModel, fromAssistantReply).ConfigureAwait(false);
+            timeout.Token.ThrowIfCancellationRequested();
             if (title is not null && _runtime.Sessions.TrySetGeneratedTitle(workspace, session.Header.Id, title) is { } saved)
             {
                 session.Header.Title = saved.Title;
@@ -1469,10 +1500,10 @@ public sealed class DaemonServer : IAsyncDisposable
         }
         finally
         {
-            _titlesInFlight.TryRemove(key, out _);
             details["generating"] = false;
             try { await BroadcastAsync(0, "session.title", "", _shutdown.Token, details).ConfigureAwait(false); }
             catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+            finally { _titlesInFlight.TryRemove(key, out _); }
         }
     }
 
@@ -1599,6 +1630,7 @@ public sealed class DaemonServer : IAsyncDisposable
                     {
                         ["textLength"] = reset.TextLength,
                         ["thinkingLength"] = reset.ThinkingLength,
+                        ["contextCompactionRetry"] = reset.ContextCompactionRetry,
                     }),
                 ProviderRetryEvent retry => (
                     Name: (string?)"provider_retry", Data: retry.Reason,
@@ -1669,16 +1701,7 @@ public sealed class DaemonServer : IAsyncDisposable
                 UsageRecordedEvent tokenEvent => (
                     Name: (string?)"usage",
                     Data: $"{tokenEvent.ProviderId}/{tokenEvent.ModelId}",
-                    Details: new JsonObject
-                    {
-                        ["provider"] = tokenEvent.ProviderId,
-                        ["model"] = tokenEvent.ModelId,
-                        ["inputTokens"] = tokenEvent.InputTokens,
-                        ["outputTokens"] = tokenEvent.OutputTokens,
-                        ["totalInputTokens"] = tokenEvent.TotalInputTokens,
-                        ["cachedInputTokens"] = tokenEvent.CachedInputTokens,
-                        ["elapsedMs"] = tokenEvent.Elapsed.TotalMilliseconds,
-                    }),
+                    Details: UsageDetailsJson(tokenEvent)),
                 WorkflowEvent workflow => (
                     Name: (string?)"workflow",
                     Data: workflow.Label,
@@ -1744,6 +1767,28 @@ public sealed class DaemonServer : IAsyncDisposable
                 await WriteAsync(writer, writerGate, id, payload.Name, payload.Data, ct, sessionId, payload.Details).ConfigureAwait(false);
         }
     }
+
+    private static JsonObject UsageDetailsJson(UsageRecordedEvent usage)
+    {
+        var details = new JsonObject
+        {
+            ["provider"] = usage.ProviderId,
+            ["model"] = usage.ModelId,
+            ["inputTokens"] = usage.InputTokens,
+            ["outputTokens"] = usage.OutputTokens,
+            ["totalInputTokens"] = usage.TotalInputTokens,
+            ["cachedInputTokens"] = usage.CachedInputTokens,
+            ["elapsedMs"] = usage.Elapsed.TotalMilliseconds,
+        };
+        if (usage.ContextUsage is { } contextUsage)
+            details["contextUsage"] = ContextUsageJson(contextUsage);
+        if (usage.RequestUsage is { } requestUsage)
+            details["requestUsage"] = JsonSerializer.SerializeToNode(requestUsage, SeekClawJsonContext.Compact.MainRequestUsage);
+        return details;
+    }
+
+    internal static JsonNode? ContextUsageJson(ContextUsage? usage) => usage is null ? null
+        : JsonSerializer.SerializeToNode(usage, SeekClawJsonContext.Compact.ContextUsage);
 
     private static void AccumulateSessionUsage(SessionUsageAccumulator usage, RuntimeEvent evt)
     {
@@ -1955,14 +2000,6 @@ public sealed class DaemonServer : IAsyncDisposable
         return false;
     }
 
-    private ReasoningLevel ResolveSessionReasoningDefault(WorkspaceInfo workspace, string? modelRef)
-    {
-        var model = modelRef is not null
-            ? _runtime.Models.Resolve(modelRef)
-            : _runtime.Providers.BuildCandidates(workspace.Config).FirstOrDefault();
-        return model?.Capabilities.DefaultReasoningLevel ?? _runtime.ConfigStore.Config.Agent.ReasoningLevel;
-    }
-
     private static ReasoningLevel ParseReasoningLevel(JsonNode? node, ReasoningLevel fallback)
     {
         if (node is null) return fallback;
@@ -1971,7 +2008,7 @@ public sealed class DaemonServer : IAsyncDisposable
             : null;
         if (ReasoningLevelExtensions.TryParse(value, out var level)) return level;
         throw new DaemonRequestException(
-            "params.reasoningLevel must be one of: none, low, medium, high, max, xhigh, ultra");
+            "params.reasoningLevel must be one of: auto, none, low, medium, high, xhigh, max, ultra");
     }
 
     private string WorkspaceJson(WorkspaceInfo workspace)
@@ -2005,18 +2042,66 @@ public sealed class DaemonServer : IAsyncDisposable
             "prompt.optimize",
             "schedule.list", "schedule.get", "schedule.create", "schedule.update", "schedule.toggle", "schedule.delete", "schedule.run", "artifact.read",
             "provider.list", "provider.upsert", "provider.use", "provider.remove", "provider.test", "provider.models.fetch", "provider.models.preview", "browser.scope",
-            "model.list", "model.catalog", "model.switch", "model.test", "model.update",
+            "model.list", "model.catalog", "model.switch", "model.test", "model.update", "model.defaults.import",
             "mcp.list", "mcp.upsert", "mcp.remove", "mcp.reload",
             "mcp.auth.login", "mcp.auth.status", "mcp.auth.logout",
             "worktree.list", "worktree.create", "worktree.archive", "worktree.restore",
             "command.list", "command.read", "command.write", "command.terminate", "command.close",
             "subagent.list", "subagent.status", "subagent.wait", "subagent.cancel",
             "skill.list", "skill.import", "skill.toggle", "usage.get", "usage.timeline", "doctor", "doctor.run",
-            "project.list", "project.upsert", "project.remove",
+            "project.list", "project.contextUsage", "project.upsert", "project.remove",
             "ssh.list", "ssh.upsert", "ssh.remove", "ssh.test", "ssh.config.hosts", "ssh.fs.list", "ssh.fs.mkdir",
-            "session.list", "session.get", "session.update", "session.archive", "session.delete",
+            "session.list", "session.get", "session.compact", "session.update", "session.archive", "session.delete",
             "session.resume", "session.new", "goal.get", "goal.pause",
             "lock.list", "factory.reset", "shutdown"),
+    }.ToJsonString();
+
+    private async Task<string> CompactSessionAsync(JsonObject parameters, ConnectionContext context, CancellationToken ct)
+    {
+        var (workspace, session) = _admin.LoadSession(parameters);
+        var key = (Scope: session.Scope, Id: session.Header.Id);
+        if (parameters["cancel"]?.GetValue<bool?>() == true)
+        {
+            if (!context.ActiveCompactions.TryGetValue(key, out var active))
+                return CompactionJson(new("noop", "当前没有进行中的压缩。"));
+            try { active.Cancel(); }
+            catch (ObjectDisposedException) { return CompactionJson(new("noop", "压缩已结束。")); }
+            return CompactionJson(new("cancelling", null));
+        }
+        if (session.Header.Archived)
+            return CompactionJson(new("failed", "恢复已归档的会话后才能压缩。"));
+        if (context.ActiveTurns.Values.Any(turn => turn.Session.Scope == key.Scope && turn.Session.Header.Id == key.Id))
+            return CompactionJson(new("busy", "会话正在运行，请在本轮结束后压缩。"));
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (!context.ActiveCompactions.TryAdd(key, cancellation))
+            return CompactionJson(new("busy", "此会话正在压缩。"));
+        try
+        {
+            await using var isolated = _useIsolatedTurnRuntime
+                ? SeekClawRuntime.CreateIsolated(workspace, _fileLocks, $"{session.Header.Id}/compact/{Guid.NewGuid():N}", services =>
+                {
+                    services.AddSingleton<ILlmHttpFactory>(_sharedHttp);
+                    services.AddSingleton(_sharedBreaker);
+                    _runtime.ShareTaskServices(services);
+                }) : null;
+            var result = await (isolated ?? _runtime).Agent.CompactSessionAsync(session, workspace, cancellation.Token).ConfigureAwait(false);
+            return CompactionJson(result);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            return CompactionJson(new("cancelled", "已取消上下文压缩。"));
+        }
+        finally { context.ActiveCompactions.TryRemove(key, out _); }
+    }
+
+    private static string CompactionJson(ContextCompactionResult result) => new JsonObject
+    {
+        ["status"] = result.Status,
+        ["detail"] = result.Detail,
+        ["inputTokens"] = result.InputTokens,
+        ["safeInputBudget"] = result.SafeInputBudget,
+        ["contextUsage"] = ContextUsageJson(result.ContextUsage),
     }.ToJsonString();
 
     private async Task RunAdminAsync(

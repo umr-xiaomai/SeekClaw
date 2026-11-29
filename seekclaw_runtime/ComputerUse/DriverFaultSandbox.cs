@@ -7,16 +7,26 @@ using System.Threading.Tasks;
 using SeekClaw.Runtime.ComputerUse.Abstractions;
 
 /// <summary>
-/// Dual-layer fault-isolation sandbox wrapping any IComputerDriver.
-/// Guarantees that no driver crash, unhandled P/Invoke exception, or OS failure
-/// will ever propagate up or crash the SeekClaw runtime, daemon, or desktop.
-/// Automatically trips a circuit breaker upon repetitive severe failures.
+/// Isolates managed driver failures and requests cooperative cancellation on deadline.
+/// Repeated failures trip a circuit breaker.
 /// </summary>
-public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutiveFailures = 5) 
-    : IComputerDriver, IScreenCapture, IInputController, IWindowManager, IAccessibilityProvider
+public sealed class DriverFaultSandbox : IComputerDriver, IScreenCapture, IInputController, IWindowManager, IAccessibilityProvider
 {
-    private readonly IComputerDriver _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-    private readonly int _maxConsecutiveFailures = Math.Max(1, maxConsecutiveFailures);
+    private readonly IComputerDriver _inner;
+    private readonly int _maxConsecutiveFailures;
+    private readonly TimeSpan? _inputTimeoutOverride;
+    private readonly SemaphoreSlim _inputGate = new(1);
+
+    public DriverFaultSandbox(IComputerDriver inner, int maxConsecutiveFailures = 5)
+        : this(inner, maxConsecutiveFailures, null) { }
+
+    internal DriverFaultSandbox(IComputerDriver inner, int maxConsecutiveFailures, TimeSpan? inputTimeoutOverride)
+    {
+        _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+        _maxConsecutiveFailures = Math.Max(1, maxConsecutiveFailures);
+        _inputTimeoutOverride = inputTimeoutOverride;
+    }
+
     private int _consecutiveFailures;
     private int _totalFailures;
     private bool _isCircuitTripped;
@@ -49,6 +59,18 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
                 IsNonIntrusive: true,
                 PlatformName: _inner.PlatformName,
                 DriverDescription: $"Sandboxed driver (error reading capabilities: {ex.Message})");
+        }
+    }
+
+    public bool SupportsLiveCaptureGeometry => _inner.ScreenCapture.SupportsLiveCaptureGeometry;
+    public ScreenMetrics? GetLiveCaptureGeometry()
+    {
+        if (_isCircuitTripped) return null;
+        try { return _inner.ScreenCapture.GetLiveCaptureGeometry(); }
+        catch (Exception)
+        {
+            RecordFailure();
+            return null;
         }
     }
 
@@ -88,6 +110,7 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
             var result = await _inner.ScreenCapture.CaptureScreenAsync(monitorIndex, timeoutCts.Token).ConfigureAwait(false);
+            timeoutCts.Token.ThrowIfCancellationRequested();
             RecordSuccess();
             return result;
         }
@@ -114,6 +137,7 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
             var result = await _inner.AccessibilityProvider.GetVisualElementsAsync(timeoutCts.Token).ConfigureAwait(false);
+            timeoutCts.Token.ThrowIfCancellationRequested();
             if (result.Success)
             {
                 RecordSuccess();
@@ -135,18 +159,35 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
         }
     }
 
-    public async Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct)
-    {
-        if (_isCircuitTripped)
-        {
-            return ActionResult.Failed("Driver circuit breaker is open.", "click");
-        }
+    public Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct) =>
+        RunInputAsync("click", TimeSpan.FromSeconds(10), token => _inner.InputController.ClickAsync(x, y, button, clickCount, token), ct);
 
+    public Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct) =>
+        RunInputAsync("move", TimeSpan.FromSeconds(5), token => _inner.InputController.MoveMouseAsync(x, y, token), ct);
+
+    public Task<ActionResult> TypeTextAsync(string text, CancellationToken ct) =>
+        RunInputAsync("type", TimeSpan.FromSeconds(15), token => _inner.InputController.TypeTextAsync(text, token), ct);
+
+    public Task<ActionResult> SendKeyAsync(string keyCombo, CancellationToken ct) =>
+        RunInputAsync("key", TimeSpan.FromSeconds(10), token => _inner.InputController.SendKeyAsync(keyCombo, token), ct);
+
+    public Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct) =>
+        RunInputAsync("scroll", TimeSpan.FromSeconds(10), token => _inner.InputController.ScrollAsync(x, y, deltaX, deltaY, token), ct);
+
+    private async Task<ActionResult> RunInputAsync(string action, TimeSpan timeout,
+        Func<CancellationToken, Task<ActionResult>> execute, CancellationToken ct)
+    {
+        await _inputGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-            var result = await _inner.InputController.ClickAsync(x, y, button, clickCount, timeoutCts.Token).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (_isCircuitTripped) return ActionResult.Failed("Driver circuit breaker is open.", action);
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(_inputTimeoutOverride ?? timeout);
+            // Keep holding the gate until the driver really returns, including cancellation cleanup.
+            var result = await execute(deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
             if (result.Success) RecordSuccess(); else RecordFailure();
             return result;
         }
@@ -154,114 +195,38 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
         {
             throw;
         }
+        catch (OperationCanceledException)
+        {
+            RecordFailure();
+            return ActionResult.Failed($"Desktop driver canceled '{action}' before completing it.", action);
+        }
         catch (Exception ex)
         {
             RecordFailure();
-            return ActionResult.Failed($"Click failed due to driver exception: {ex.Message}", "click");
+            return ActionResult.Failed($"'{action}' failed due to driver exception: {ex.Message}", action);
         }
+        finally { _inputGate.Release(); }
     }
 
-    public async Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct)
-    {
-        if (_isCircuitTripped)
-        {
-            return ActionResult.Failed("Driver circuit breaker is open.", "move");
-        }
+    public bool SupportsForegroundIdentity => _inner.WindowManager.SupportsForegroundIdentity;
 
+    public async Task<string?> GetActiveWindowIdentityAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_isCircuitTripped) return null;
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
-            var result = await _inner.InputController.MoveMouseAsync(x, y, timeoutCts.Token).ConfigureAwait(false);
-            if (result.Success) RecordSuccess(); else RecordFailure();
-            return result;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            var identity = await _inner.WindowManager.GetActiveWindowIdentityAsync(deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            return identity;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
         {
             RecordFailure();
-            return ActionResult.Failed($"Mouse move failed due to driver exception: {ex.Message}", "move");
-        }
-    }
-
-    public async Task<ActionResult> TypeTextAsync(string text, CancellationToken ct)
-    {
-        if (_isCircuitTripped)
-        {
-            return ActionResult.Failed("Driver circuit breaker is open.", "type");
-        }
-
-        try
-        {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
-            var result = await _inner.InputController.TypeTextAsync(text, timeoutCts.Token).ConfigureAwait(false);
-            if (result.Success) RecordSuccess(); else RecordFailure();
-            return result;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            RecordFailure();
-            return ActionResult.Failed($"Text typing failed due to driver exception: {ex.Message}", "type");
-        }
-    }
-
-    public async Task<ActionResult> SendKeyAsync(string keyCombo, CancellationToken ct)
-    {
-        if (_isCircuitTripped)
-        {
-            return ActionResult.Failed("Driver circuit breaker is open.", "key");
-        }
-
-        try
-        {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-            var result = await _inner.InputController.SendKeyAsync(keyCombo, timeoutCts.Token).ConfigureAwait(false);
-            if (result.Success) RecordSuccess(); else RecordFailure();
-            return result;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            RecordFailure();
-            return ActionResult.Failed($"Key send failed due to driver exception: {ex.Message}", "key");
-        }
-    }
-
-    public async Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct)
-    {
-        if (_isCircuitTripped)
-        {
-            return ActionResult.Failed("Driver circuit breaker is open.", "scroll");
-        }
-
-        try
-        {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-            var result = await _inner.InputController.ScrollAsync(x, y, deltaX, deltaY, timeoutCts.Token).ConfigureAwait(false);
-            if (result.Success) RecordSuccess(); else RecordFailure();
-            return result;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            RecordFailure();
-            return ActionResult.Failed($"Scroll failed due to driver exception: {ex.Message}", "scroll");
+            return null;
         }
     }
 
@@ -274,6 +239,7 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
             var result = await _inner.WindowManager.GetActiveWindowTitleAsync(timeoutCts.Token).ConfigureAwait(false);
+            timeoutCts.Token.ThrowIfCancellationRequested();
             RecordSuccess();
             return result;
         }
@@ -297,6 +263,7 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
             var result = await _inner.WindowManager.ListWindowsAsync(timeoutCts.Token).ConfigureAwait(false);
+            timeoutCts.Token.ThrowIfCancellationRequested();
             RecordSuccess();
             return result;
         }
@@ -313,25 +280,11 @@ public sealed class DriverFaultSandbox(IComputerDriver inner, int maxConsecutive
 
     public async Task<bool> FocusWindowAsync(string titleOrId, CancellationToken ct)
     {
-        if (_isCircuitTripped) return false;
-
-        try
-        {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
-            var result = await _inner.WindowManager.FocusWindowAsync(titleOrId, timeoutCts.Token).ConfigureAwait(false);
-            if (result) RecordSuccess(); else RecordFailure();
-            return result;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            RecordFailure();
-            return false;
-        }
+        var result = await RunInputAsync("focus_window", TimeSpan.FromSeconds(5), async token =>
+            await _inner.WindowManager.FocusWindowAsync(titleOrId, token).ConfigureAwait(false)
+                ? ActionResult.Ok("Window focused.")
+                : ActionResult.Failed("Window could not be focused."), ct).ConfigureAwait(false);
+        return result.Success;
     }
 
     public void ResetCircuit()

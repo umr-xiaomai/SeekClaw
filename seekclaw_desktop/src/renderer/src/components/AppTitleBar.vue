@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, PanelLeft } from '@lucide/vue'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { Archive, CalendarClock, Menu, MessageSquare, Settings, SlidersHorizontal } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import ContextMenu from './ContextMenu.vue'
+import type { ContextMenuAnchor, ContextMenuEntry } from './context-menu'
 
 type MenuName = 'file' | 'edit' | 'view' | 'help'
 type MenuAction =
@@ -30,7 +32,8 @@ interface MenuItem {
 }
 
 const props = defineProps<{
-  sidebarOpen: boolean
+  compactNavigation: boolean
+  currentPage: string
   projectPath?: string
   zoomFactor: number
 }>()
@@ -48,10 +51,14 @@ const emit = defineEmits<{
   openDiagnostics: []
   openDevTools: []
   openAbout: []
+  openChat: []
+  openArchived: []
+  openScheduledTasks: []
+  openCustomization: []
 }>()
 
-const menuRoot = ref<HTMLElement | null>(null)
-const activeMenu = ref<MenuName | null>(null)
+const trigger = ref<HTMLButtonElement | null>(null)
+const menuAnchor = ref<ContextMenuAnchor | null>(null)
 const menus: Array<{ id: MenuName; label: string; items: MenuItem[] }> = [
   {
     id: 'file',
@@ -100,12 +107,50 @@ const menus: Array<{ id: MenuName; label: string; items: MenuItem[] }> = [
   }
 ]
 
-function toggleMenu(menu: MenuName): void {
-  activeMenu.value = activeMenu.value === menu ? null : menu
+const pageItems = [
+  { id: 'chat', label: '返回对话', icon: MessageSquare, page: 'main', run: () => emit('openChat') },
+  { id: 'settings', label: '设置', icon: Settings, page: 'settings', run: () => emit('openSettings') },
+  { id: 'customization', label: '自定义', icon: SlidersHorizontal, page: 'customization', run: () => emit('openCustomization') },
+  { id: 'scheduled', label: '计划任务', icon: CalendarClock, page: 'scheduled', run: () => emit('openScheduledTasks') },
+  { id: 'archived', label: '归档任务', icon: Archive, page: 'archived', run: () => emit('openArchived') }
+]
+
+const menuItems = computed<ContextMenuEntry[]>(() => [
+  ...(props.compactNavigation ? pageItems.filter(item => item.page !== props.currentPage) : []),
+  ...(props.compactNavigation ? [{ type: 'separator' } as const] : []),
+  ...menus.map(menu => ({
+    id: menu.id,
+    label: menu.label,
+    children: menu.items.map((item, index): ContextMenuEntry => item.separator
+      ? { type: 'separator', id: `${menu.id}-${index}` }
+      : { id: item.action ?? 'documentation', label: item.label ?? '', shortcut: item.shortcut,
+        disabled: Boolean((item.requiresProject && !props.projectPath) || isActionDisabled(item.action)) })
+  }))
+])
+
+function openMenu(): void {
+  if (trigger.value) menuAnchor.value = { rect: trigger.value.getBoundingClientRect(), align: 'end' }
 }
 
-function switchOpenMenu(menu: MenuName): void {
-  if (activeMenu.value) activeMenu.value = menu
+function toggleMenu(): void {
+  if (menuAnchor.value) menuAnchor.value = null
+  else openMenu()
+}
+
+function closeMenuFromTrigger(event: KeyboardEvent): void {
+  if (!menuAnchor.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  menuAnchor.value = null
+}
+
+function selectMenuItem(id: string): void {
+  const page = pageItems.find(item => item.id === id)
+  if (page) page.run()
+  else {
+    const item = menus.flatMap(menu => menu.items).find(item => item.action === id || (item.href && id === 'documentation'))
+    if (item) activateItem(item)
+  }
 }
 
 const zoomStep = 0.05
@@ -120,7 +165,7 @@ function isActionDisabled(action?: MenuAction): boolean {
 
 function runAction(action?: MenuAction): void {
   if (isActionDisabled(action)) return
-  activeMenu.value = null
+  menuAnchor.value = null
   switch (action) {
     case 'newTask': emit('newTask'); break
     case 'openWorkspace': emit('openWorkspace'); break
@@ -142,7 +187,7 @@ function runAction(action?: MenuAction): void {
 
 function activateItem(item: MenuItem): void {
   if (item.requiresProject && !props.projectPath) return
-  activeMenu.value = null
+  menuAnchor.value = null
   if (item.href) {
     window.open(item.href, '_blank', 'noopener,noreferrer')
     return
@@ -150,19 +195,8 @@ function activateItem(item: MenuItem): void {
   runAction(item.action)
 }
 
-function handlePointerDown(event: PointerEvent): void {
-  if (!activeMenu.value) return
-  const target = event.target as Node | null
-  if (target && menuRoot.value?.contains(target)) return
-  activeMenu.value = null
-}
-
 function handleKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') {
-    activeMenu.value = null
-    return
-  }
-  if (document.querySelector('[aria-modal="true"]')) return
+  if (event.defaultPrevented || event.isComposing || document.querySelector('[aria-modal="true"]')) return
   if (event.key === 'F12') {
     event.preventDefault()
     runAction('openDevTools')
@@ -189,66 +223,23 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
-  document.addEventListener('pointerdown', handlePointerDown)
   document.addEventListener('keydown', handleKeydown)
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', handlePointerDown)
   document.removeEventListener('keydown', handleKeydown)
 })
+watch(() => props.currentPage, () => { menuAnchor.value = null })
 </script>
 
 <template>
-  <header class="titlebar">
-    <div class="titlebar-actions no-drag">
-      <button class="icon-button is-muted" title="后退" disabled>
-        <ArrowLeft :size="18" />
-      </button>
-      <button class="icon-button is-muted" title="前进" disabled>
-        <ArrowRight :size="18" />
-      </button>
-      <button class="icon-button" title="切换侧栏" @click="emit('toggleSidebar')">
-        <PanelLeft :size="18" />
-      </button>
-    </div>
-    <nav ref="menuRoot" class="app-menu no-drag" aria-label="应用菜单">
-      <div
-        v-for="menu in menus"
-        :key="menu.id"
-        class="app-menu-group"
-        @mouseenter="switchOpenMenu(menu.id)"
-      >
-        <button
-          class="app-menu-trigger"
-          :class="{ active: activeMenu === menu.id }"
-          :aria-expanded="activeMenu === menu.id"
-          aria-haspopup="menu"
-          @click="toggleMenu(menu.id)"
-        >
-          {{ menu.label }}
-        </button>
-        <Transition name="app-menu-popover">
-          <div v-if="activeMenu === menu.id" class="app-menu-popup" role="menu">
-            <template v-for="(item, index) in menu.items" :key="`${menu.id}-${index}`">
-              <div v-if="item.separator" class="app-menu-separator" />
-              <button
-                v-else
-                class="app-menu-item"
-                role="menuitem"
-                :disabled="(item.requiresProject && !projectPath) || isActionDisabled(item.action)"
-                @pointerdown.stop
-                @click="activateItem(item)"
-              >
-                <span>{{ item.label }}</span>
-                <kbd v-if="item.shortcut">{{ item.shortcut }}</kbd>
-              </button>
-            </template>
-          </div>
-        </Transition>
-      </div>
-    </nav>
-    <div class="drag-fill" />
-    <div class="window-controls-space" />
-  </header>
+  <div class="app-chrome-menu">
+    <button ref="trigger" class="icon-button shell-icon-button no-drag" type="button" aria-label="应用菜单" title="应用菜单"
+      aria-haspopup="menu" :aria-expanded="Boolean(menuAnchor)" @click="toggleMenu" @keydown.down.prevent="openMenu"
+      @keydown.esc="closeMenuFromTrigger">
+      <Menu :size="16" :stroke-width="1.7" aria-hidden="true" />
+    </button>
+    <ContextMenu v-if="menuAnchor" :anchor="menuAnchor" :return-focus="trigger" :items="menuItems" label="应用菜单"
+      @select="selectMenuItem" @close="menuAnchor = null" />
+  </div>
 </template>

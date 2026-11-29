@@ -14,6 +14,7 @@ import TwoPaneLayout from './TwoPaneLayout.vue'
 
 const props = defineProps<{
   open: boolean
+  backLabel?: string
   projects: ProjectItem[]
   threads: ThreadItem[]
 }>()
@@ -112,24 +113,26 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
 </script>
 
 <template>
-  <div v-if="open" class="archived-tasks-workbench embedded-page" role="region" aria-labelledby="archived-title">
+  <div v-if="open" class="archived-tasks-workbench embedded-page workspace-destination" role="region" aria-labelledby="archived-title">
     <TwoPaneLayout
       storage-key="seekclaw-archived-sidebar-width"
-      :default-width="260"
+      :default-width="275"
       :min-width="200"
       :max-width="480"
       :can-collapse="false"
       aria-label="已归档导航"
     >
+      <template #back>
+        <div class="archived-nav-header workspace-page-back-control">
+          <button class="page-back-button" type="button" :title="backLabel ?? '返回应用'" :aria-label="backLabel ?? '返回应用'" @click="emit('close')">
+            <ArrowLeft :size="16" />
+            <span>{{ backLabel ?? '返回应用' }}</span>
+          </button>
+        </div>
+      </template>
+
       <template #sidebar>
         <div class="archived-nav">
-          <div class="archived-nav-header">
-            <button class="page-back-button" type="button" title="返回应用" aria-label="返回应用" @click="emit('close')">
-              <ArrowLeft :size="16" />
-              <span>返回应用</span>
-            </button>
-          </div>
-
           <div id="archived-title" class="archived-nav-group-title">
             已归档
           </div>
@@ -195,14 +198,12 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
         </div>
       </template>
 
-      <div class="archived-main">
-        <header class="archived-content-header">
-          <div class="archived-content-title">
-            <h3>{{ activeCategoryTitle }}</h3>
-            <span class="archived-count-tag">{{ archivedThreads.length }} 个任务</span>
-          </div>
-        </header>
+      <template #heading>
+        <h3 class="workspace-page-title" :title="activeCategoryTitle">{{ activeCategoryTitle }}</h3>
+        <span class="archived-count-tag">{{ archivedThreads.length }} 个任务</span>
+      </template>
 
+      <div class="archived-main">
         <div class="archived-list-scroll">
           <div v-if="archiveGroups.length === 0" class="archived-empty">
             <Archive :size="32" />

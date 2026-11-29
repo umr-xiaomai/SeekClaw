@@ -22,6 +22,7 @@ const levels = [
 ] as const
 
 const labels: Record<ReasoningLevel, string> = {
+  [ReasoningLevel.Auto]: '自动',
   [ReasoningLevel.None]: '关闭(none)',
   [ReasoningLevel.Low]: '低(low)',
   [ReasoningLevel.Medium]: '中(medium)',

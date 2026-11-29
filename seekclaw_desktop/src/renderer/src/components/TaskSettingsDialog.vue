@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Archive, FolderOpen, RotateCcw, Save, Trash2, X } from '@lucide/vue'
+import { Archive, FolderOpen, RotateCcw, Save, X } from '@lucide/vue'
 import { nextTick, onMounted, ref, watch } from 'vue'
 import type { ProjectItem, ThreadItem } from '../types'
 import TaskActivityPanel from './TaskActivityPanel.vue'
@@ -18,7 +18,6 @@ const emit = defineEmits<{
   saveTitle: [title: string]
   archive: []
   restore: []
-  delete: []
   worktree: [action: 'create' | 'archive' | 'restore', baseRef: string]
 }>()
 
@@ -119,7 +118,6 @@ function handleDialogKeydown(event: KeyboardEvent): void {
         <div v-if="!renameOnly" class="task-danger-actions">
           <button v-if="thread.archived" class="secondary-button" @click="emit('restore')"><RotateCcw :size="16" />恢复</button>
           <button v-else class="secondary-button" @click="emit('archive')"><Archive :size="16" />归档</button>
-          <button class="danger-button" @click="emit('delete')"><Trash2 :size="16" />删除</button>
         </div>
         <button v-else class="secondary-button" @click="emit('close')">取消</button>
         <button class="secondary-button primary-action" :disabled="!title.trim()" @click="save"><Save v-if="!renameOnly" :size="16" />{{ renameOnly ? '保存' : '保存标题' }}</button>

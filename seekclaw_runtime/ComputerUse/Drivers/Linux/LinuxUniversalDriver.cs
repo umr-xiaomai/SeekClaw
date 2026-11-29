@@ -70,6 +70,7 @@ public sealed class LinuxUniversalDriver : IComputerDriver, IScreenCapture, IInp
 
             return UiHierarchyResult.Ok("Linux Desktop", []);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             return UiHierarchyResult.Failed($"Failed to inspect Linux desktop: {ex.Message}");
@@ -88,14 +89,14 @@ public sealed class LinuxUniversalDriver : IComputerDriver, IScreenCapture, IInp
         };
         try
         {
-            using var proc = Process.Start(psi);
+            using var proc = ComputerUseProcess.Start(psi, ct);
             if (proc != null)
             {
-                var title = (await proc.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false)).Trim();
-                await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                var title = (await ComputerUseProcess.ReadOutputAsync(proc, ct).ConfigureAwait(false)).Trim();
                 return string.IsNullOrEmpty(title) ? null : title;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { }
 
         return null;
@@ -115,11 +116,10 @@ public sealed class LinuxUniversalDriver : IComputerDriver, IScreenCapture, IInp
                 CreateNoWindow = true
             };
 
-            using var process = Process.Start(psi);
+            using var process = ComputerUseProcess.Start(psi, ct);
             if (process is null) return Array.Empty<WindowInfo>();
 
-            var output = await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
-            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            var output = await ComputerUseProcess.ReadOutputAsync(process, ct).ConfigureAwait(false);
 
             if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(output))
                 return Array.Empty<WindowInfo>();
@@ -155,6 +155,7 @@ public sealed class LinuxUniversalDriver : IComputerDriver, IScreenCapture, IInp
 
             return result;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return Array.Empty<WindowInfo>();
@@ -175,10 +176,10 @@ public sealed class LinuxUniversalDriver : IComputerDriver, IScreenCapture, IInp
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            using var proc = Process.Start(psi);
+            using var proc = ComputerUseProcess.Start(psi, ct);
             if (proc != null)
             {
-                await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                await ComputerUseProcess.WaitForExitAsync(proc, ct).ConfigureAwait(false);
                 if (proc.ExitCode == 0) return true;
             }
 
@@ -189,13 +190,14 @@ public sealed class LinuxUniversalDriver : IComputerDriver, IScreenCapture, IInp
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            using var xdoProc = Process.Start(xdoPsi);
+            using var xdoProc = ComputerUseProcess.Start(xdoPsi, ct);
             if (xdoProc != null)
             {
-                await xdoProc.WaitForExitAsync(ct).ConfigureAwait(false);
+                await ComputerUseProcess.WaitForExitAsync(xdoProc, ct).ConfigureAwait(false);
                 return xdoProc.ExitCode == 0;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { }
 
         return false;

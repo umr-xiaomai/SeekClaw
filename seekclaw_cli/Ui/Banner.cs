@@ -5,7 +5,7 @@ namespace SeekClaw.Cli.Ui;
 /// <summary>Identifies the CLI and current workspace at the top of scrollback.</summary>
 public static class Banner
 {
-    public const string Version = "2.2.36";
+    public const string Version = "3.0.1";
 
     public sealed record Info(string Workspace, string Session, bool Resumed);
 

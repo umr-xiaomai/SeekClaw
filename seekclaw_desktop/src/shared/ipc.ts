@@ -1,4 +1,5 @@
 import type { ConversationBrowserApi } from './browser.js'
+import type { UsageDashboardData, UsageDashboardQuery } from './usage-dashboard.js'
 import type { FilePreviewDirectoryEntry, FilePreviewPayload, OpenLinkResult } from './markdown-links.js'
 import type {
   ServerFilePickerKind,
@@ -183,6 +184,9 @@ export interface DesktopApi {
   setZoomFactor?(factor: number): void
   getZoomFactor?(): number
   notify(title: string, body: string): Promise<void>
+  usage?: {
+    dashboard(query?: UsageDashboardQuery): Promise<UsageDashboardData>
+  }
   project: {
     openTerminal(path: string): Promise<void>
     gitOverview(path: string): Promise<GitOverview>

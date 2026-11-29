@@ -22,6 +22,7 @@ public sealed partial class Agent
         WorkspaceInfo workspace,
         WorkspaceInfo sessionWorkspace,
         ModelInfo model,
+        ReasoningLevel reasoningSelection,
         string sessionId,
         bool networkEnabled,
         string? turnRequestId,
@@ -39,6 +40,13 @@ public sealed partial class Agent
         if (tool is null)
         {
             var message = $"Unknown tool: {call.Name}";
+            events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
+            return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
+        }
+
+        if (!model.Capabilities.ToolCalling)
+        {
+            const string message = "Tool execution denied: the active model does not support tool calling.";
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
@@ -138,6 +146,8 @@ public sealed partial class Agent
             Coordinator = fileLocks,
             Owner = lockScope.Owner,
             SubAgentDepth = subAgentScope?.Depth ?? 0,
+            InvokedModel = model,
+            ReasoningSelection = reasoningSelection,
             ApprovalGate = approvalGate,
         };
 

@@ -1,0 +1,1651 @@
+// Run after pnpm build: node scripts/test-desktop-visual.mjs [path-to-out]
+// Uses the production renderer and preload in a disposable Electron window.
+// Main-process IPC is in-memory, and the renderer cannot make network requests.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { access, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+const script = fileURLToPath(import.meta.url)
+const root = dirname(dirname(script))
+const out = resolve(process.argv[2] ?? join(root, 'out'))
+const input = '帮我检查桌面端响应式布局。'
+const reply = '视觉验收摘要'
+const sessionTitle = '检查桌面端响应式布局'
+const projectName = '示例桌面项目'
+const newProjectFolder = '离线验收工作区'
+const fixtureVersion = '9.42.17'
+const models = [
+  'fixture/aurora-standard', 'fixture/aurora-fast', 'fixture/team/aurora-pro', 'fixture/aurora-image',
+  ...Array.from({ length: 12 }, (_, i) => `fixture/scroll-model-${String(i + 1).padStart(2, '0')}`),
+]
+const [standardModel, fastModel, proModel, imageModel] = models
+const catalogLevels = {
+  [standardModel]: { ordinaryLevels: ['low', 'medium', 'high', 'xhigh'], catalogDefault: 'medium' },
+  [fastModel]: { ordinaryLevels: ['low', 'high'], catalogDefault: 'low' },
+  [proModel]: { ordinaryLevels: ['high', 'xhigh'], catalogDefault: 'xhigh' },
+  [imageModel]: { ordinaryLevels: [], catalogDefault: null },
+}
+const modelId = ref => ref.slice(ref.indexOf('/') + 1)
+const modelName = ref => ref === proModel ? 'Aurora Pro' : modelId(ref)
+const pickerOption = '[role="option"]'
+const selectedOption = pickerOption + '[aria-selected="true"]'
+const selectors = {
+  composer: 'textarea[aria-label="消息"]',
+  sidebar: 'aside[aria-label="任务与项目"]',
+  collapse: 'button[aria-label="隐藏侧栏"], button[title="切换侧栏"]',
+  restore: 'button[aria-label="显示侧栏"], button[title="切换侧栏"]',
+  newTask: '.conversation-toolbar button[aria-label="新建任务"], .sidebar .primary-nav button.is-primary',
+  send: 'button[aria-label="发送消息"]',
+  model: '.model-reasoning-trigger',
+  modelDialog: '.model-reasoning-popover',
+  modelHeader: '.intensity-model-link',
+  modelCaption: '.model-header-caption',
+  modelLevel: '.intensity-model-link .intensity-title',
+  modelList: '.model-reasoning-popover[data-view="model"] [role="listbox"]',
+  modelIdTip: '.model-reasoning-popover .model-id-tooltip[role="tooltip"]',
+  modelReset: '.model-reasoning-popover button.model-reset-btn[aria-label*="重置"]',
+  modelBack: '.model-reasoning-popover button[aria-label*="返回"]',
+  range: '.model-reasoning-popover input[type="range"]',
+  sliderTrack: '.model-reasoning-popover .slider-rail',
+  sliderDragging: '.model-reasoning-popover .slider--dragging',
+  sliderFill: '.model-reasoning-popover .slider-fill',
+  sliderThumb: '.model-reasoning-popover .slider-bar-thumb',
+  sliderDots: '.model-reasoning-popover .slider-step-dot',
+  sliderStars: '.model-reasoning-popover .slider-stars i',
+  sliderEffects: '.model-reasoning-popover .slider-ultra-layer',
+  sliderBurst: '.model-reasoning-popover .slider-burst',
+  sliderSweep: '.model-reasoning-popover .slider-aurora',
+  settings: 'button[aria-label="设置"]',
+  closeSettings: 'button[title="返回应用"]',
+  appMenu: 'button[aria-label="应用菜单"]',
+  search: '.conversation-toolbar button[aria-label="搜索对话"]',
+  searchPopover: '[role="dialog"][aria-label="搜索对话"]',
+  searchField: '.toolbar-search-field',
+  searchInput: 'input[aria-label="搜索内容"]',
+  projectDialog: '.project-create-dialog[role="dialog"]',
+  browserPanel: '.conversation-browser-panel',
+  browserCollapse: 'button[aria-label="收起会话浏览器面板"]',
+}
+
+if (process.versions.electron) {
+  const directory = process.argv[3]
+  const temporaryParent = await realpath(tmpdir())
+  assert.equal(dirname(await realpath(directory)), temporaryParent)
+  assert.ok(directory.startsWith(join(temporaryParent, 'seekclaw-desktop-visual-')))
+  const { app, BrowserWindow, ipcMain, nativeTheme, session } = await import('electron')
+  const profile = join(directory, 'profile')
+  await mkdir(profile)
+  app.setPath('userData', profile)
+  app.setPath('sessionData', profile)
+  app.commandLine.appendSwitch('disable-background-networking')
+  app.commandLine.appendSwitch('force-device-scale-factor', '1')
+
+  const timeout = setTimeout(() => { console.error('Desktop visual runner timed out'); app.exit(1) }, 55_000)
+  // Electron waits for its ESM entrypoint to finish before becoming ready.
+  void (async () => {
+    try {
+      await app.whenReady()
+      console.log('Electron visual fixture ready')
+      const isolated = session.fromPartition('desktop-visual')
+      const networkAttempts = []
+      isolated.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+      isolated.setPermissionCheckHandler(() => false)
+      isolated.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
+        networkAttempts.push(details.url)
+        callback({ cancel: true })
+      })
+      await run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttempts, directory })
+      app.exit(0)
+    } catch (error) {
+      console.error(error)
+      app.exit(1)
+    } finally {
+      clearTimeout(timeout)
+    }
+  })()
+} else {
+  await Promise.all([access(join(out, 'renderer', 'index.html')), access(join(out, 'preload', 'index.cjs'))])
+  const { default: electron } = await import('electron')
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'seekclaw-desktop-visual-'))
+  const env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  console.log(`Desktop visual artifacts: ${directory}`)
+  const child = spawn(electron, [script, out, directory], { cwd: root, env, windowsHide: true, stdio: 'inherit' })
+  // Also time out imports/startup failures before the Electron-side watchdog is installed.
+  const timeout = setTimeout(() => child.kill(), 65_000)
+  try {
+    const code = await new Promise((resolve, reject) => { child.once('exit', resolve); child.once('error', reject) })
+    assert.equal(code, 0, `Desktop visual test failed; artifacts: ${directory}`)
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttempts, directory }) {
+  const workspace = join(directory, projectName)
+  await mkdir(workspace)
+  const pickedWorkspace = join(directory, newProjectFolder)
+  await mkdir(pickedWorkspace)
+  const requests = []
+  const unexpected = []
+  const checks = []
+  const handle = (channel, handler) => ipcMain.handle(channel, (_event, ...args) => handler(...args))
+  const date = '2026-01-05T10:05:00.000Z'
+  const saved = { id: 'visual-session', title: sessionTitle, titleSource: 'manual', workspace,
+    createdAt: date, updatedAt: date, modelRef: standardModel, reasoningLevel: 'high', hasStarted: true }
+  const contextUsage = { modelRef: standardModel, boundModelRef: standardModel, contextWindow: 128000,
+    usedTokens: 32000, estimated: false }
+  const other = { ...saved, id: 'previous-session', title: '整理发布说明和截图', updatedAt: '2026-01-04T10:00:00.000Z' }
+  const diff = 'diff --git a/src/desktop.ts b/src/desktop.ts\n--- a/src/desktop.ts\n+++ b/src/desktop.ts\n@@ -1,2 +1,3 @@\n export const title = "SeekClaw"\n-export const paneWidth = 280\n+export const paneWidth = 256\n+export const allowCollapse = true\n'
+  const transcript = [
+    { role: 'user', text: input },
+    { role: 'assistant', text: '', thinking: '先核对窗口宽度和输入区，再检查工作面板。', toolCalls: [
+      { id: 'fixture-read', name: 'read_file', input: '{"path":"src/desktop.ts"}' },
+      { id: 'fixture-edit', name: 'edit_file', input: '{"path":"src/desktop.ts"}' },
+    ] },
+    { role: 'tool', text: '读取 24 行。', toolCallId: 'fixture-read', toolName: 'read_file', toolFilePath: 'src/desktop.ts' },
+    { role: 'tool', text: '已更新侧栏尺寸。', toolCallId: 'fixture-edit', toolName: 'edit_file', toolFilePath: 'src/desktop.ts', toolDiff: diff },
+    { role: 'assistant', modelRef: models[0], text: `### ${reply}\n\n侧栏可折叠，消息和输入区继续使用独立的内容列。\n\n1. 宽屏：保持聊天内容可读。\n2. 窄窗：保留发送与模型操作。\n\n${'```'}ts\nexport const desktopLayout = { sidebar: "collapsible", composer: "always-reachable" };\n${'```'}\n\n| 场景 | 预期 |\n| --- | --- |\n| 工作面板 | 聊天仍可用 |\n| 跟随系统 | 及时切换明暗 |` },
+  ]
+  let configuredDefault = standardModel
+  const reasoningPreferences = new Map()
+  const requestDefault = ref => reasoningPreferences.get(ref) ?? catalogLevels[ref]?.catalogDefault ?? 'auto'
+  let pendingModelWrite
+  const modelSessionId = 'model-fixture-session'
+  const modelSessionTitle = '模型选择验收任务'
+  const modelReply = '已绑定验收模型'
+  const sessions = new Map([
+    [saved.id, { header: saved, messages: transcript, global: false }],
+    [other.id, { header: other, messages: transcript, global: true }],
+  ])
+  const result = data => ({ data: JSON.stringify(data) })
+  const daemon = {
+    'project.list': [{ id: 'visual-project', name: projectName, path: workspace, createdAt: date, updatedAt: date }],
+    'workspace.get': { path: workspace, name: projectName, mode: 'ask' },
+    'model.list': models,
+    'config.status': { hasAnomaly: false },
+    'ssh.list': { connections: [] },
+    'goal.get': null,
+    'subagent.status': [],
+    'routing.get': { failoverEnabled: false, deepSeekOptimizationEnabled: false },
+    'provider.list': [],
+    'mcp.list': [],
+    'skill.list': [],
+    'schedule.list': [],
+  }
+  handle('app:info', () => ({ version: fixtureVersion, platform: process.platform, supportsMica: false, runtimeMode: 'desktop',
+    defaultWorkspace: workspace, documentsPath: join(directory, 'documents'), userProfilePath: join(directory, 'profile') }))
+  const updateNativeColors = () => {
+    const dark = nativeTheme.shouldUseDarkColors
+    window.setBackgroundColor(dark ? '#181818' : '#ffffff')
+    if (process.platform !== 'darwin') window.setTitleBarOverlay({
+      color: dark ? '#181818' : '#ffffff', symbolColor: dark ? '#ffffff' : '#1a1c1f', height: 46,
+    })
+  }
+  handle('app:set-theme', theme => { nativeTheme.themeSource = theme; updateNativeColors() })
+  handle('app:set-zoom-factor', () => {})
+  handle('daemon:connect', () => ({ connected: true, endpoint: 'offline:visual-fixture' }))
+  handle('daemon:request', async (method, params) => {
+    requests.push({ method, params })
+    const pending = pendingModelWrite
+    if (pending && (method === 'model.switch' && params.model === pending.model ||
+      method === 'session.update' && params.modelRef === pending.model)) await pending.ready
+    if (method === 'agent.mode.get') return { data: 'ask' }
+    if (method === 'model.catalog') {
+      return result(models.map(ref => ({ ref, provider: 'fixture', id: modelId(ref), displayName: modelName(ref),
+        active: ref === configuredDefault, configuredDefault: ref === configuredDefault,
+        requestDefaultReasoningLevel: requestDefault(ref),
+        reasoning: {
+          ordinaryLevels: catalogLevels[ref]?.ordinaryLevels ?? [],
+          selectionLevels: [...(catalogLevels[ref]?.ordinaryLevels.length ? catalogLevels[ref].ordinaryLevels : ['auto']), 'ultra'],
+          configuredDefault: null, catalogDefault: catalogLevels[ref]?.catalogDefault ?? null,
+          source: catalogLevels[ref] ? 'catalog' : 'unknown',
+        },
+        capabilities: { reasoning: Boolean(catalogLevels[ref]?.ordinaryLevels.length), vision: ref === imageModel } })))
+    }
+    if (method === 'model.switch') {
+      assert.ok(models.includes(params.model), 'Unknown fixture default model')
+      configuredDefault = params.model
+      if (params.reasoningLevel !== undefined) reasoningPreferences.set(configuredDefault, params.reasoningLevel)
+      return { data: 'switched to ' + configuredDefault }
+    }
+    if (method === 'project.contextUsage') {
+      assert.equal(params.id, 'visual-project')
+      return result({ contextWindow: 128000, safeInputBudget: 96000,
+        rules: [{ id: 'workspace-rules', label: 'AGENTS.md', tokens: 512 }], skills: [], mcp: [] })
+    }
+    if (method === 'session.list') {
+      return result([...sessions.values()].filter(session => session.global === Boolean(params?.global)).map(session => session.header))
+    }
+    if (method === 'session.get' || method === 'session.update') {
+      const session = sessions.get(params.id)
+      assert.ok(session, 'Unknown fixture session ' + params.id)
+      if (method === 'session.get') return result({ ...session.header, messages: session.messages,
+        contextUsage: params.id === saved.id ? contextUsage : null })
+      if (params.modelRef && params.reasoningLevel === undefined) {
+        session.header.reasoningLevel = requestDefault(params.modelRef)
+      }
+      for (const key of ['title', 'modelRef', 'reasoningLevel', 'networkEnabled']) {
+        if (Object.hasOwn(params, key)) session.header[key] = params[key]
+      }
+      return result(session.header)
+    }
+    if (method === 'session.new') {
+      assert.ok(!sessions.has(modelSessionId), 'The model scenario should create exactly one session')
+      sessions.set(modelSessionId, { global: Boolean(params.global), messages: [], header: {
+        id: modelSessionId, workspace: params.workspace, createdAt: date, updatedAt: date,
+        modelRef: params.modelRef ?? configuredDefault,
+        reasoningLevel: params.reasoningLevel ?? requestDefault(params.modelRef ?? configuredDefault), hasStarted: false,
+      } })
+      return { data: modelSessionId }
+    }
+    if (method === 'chat') {
+      const session = sessions.get(params.sessionId)
+      assert.equal(session?.header.id, modelSessionId, 'First turn must use the new fixture session')
+      session.header.hasStarted = true
+      session.header.title = modelSessionTitle
+      session.header.titleSource = 'generated'
+      session.messages.push({ role: 'user', text: params.message },
+        { role: 'assistant', text: modelReply, modelRef: session.header.modelRef })
+      return { id: 100, event: 'result', data: modelReply }
+    }
+    if (Object.hasOwn(daemon, method)) return result(daemon[method])
+    unexpected.push(method)
+    throw new Error(`Unstubbed visual fixture method ${method}`)
+  })
+  handle('project:git-overview', () => ({ isRepository: true, root: workspace, branch: 'main', status: [' M src/desktop.ts'], diff }))
+  handle('project:git-branches', () => [{ name: 'main', isCurrent: true, isRemote: false }])
+  const windowCloseRequests = []
+  for (const channel of ['app:close', 'app:exit']) {
+    handle(channel, () => { windowCloseRequests.push(channel) })
+  }
+  let folderPickerCalls = 0
+  handle('app:select-workspace', () => { folderPickerCalls++; return pickedWorkspace })
+  const browserTabs = ['浏览器验收一', '浏览器验收二'].map((title, index) => ({
+    id: `fixture-tab-${index + 1}`, title, url: 'about:blank', loading: false, canGoBack: false, canGoForward: false,
+  }))
+  const browserScope = 'visual-fixture-browser'
+  let browserState = null
+  const browserCommands = []
+  let browserOverlay = false
+  handle('browser:state', id => browserState?.sessionId === id ? browserState : null)
+  handle('browser:open', ({ sessionId }) => {
+    assert.equal(sessionId, saved.id)
+    return browserState ??= { scope: browserScope, sessionId, tabs: browserTabs,
+      activeTabId: browserTabs[0].id, paused: false, busy: false }
+  })
+  handle('browser:command', (scope, command) => {
+    browserCommands.push({ scope, command })
+    assert.equal(scope, browserScope)
+    assert.equal(command.action, 'close')
+    assert.ok(browserState.tabs.some(tab => tab.id === command.tab_id))
+    const tabs = browserState.tabs.filter(tab => tab.id !== command.tab_id)
+    const activeTabId = tabs.some(tab => tab.id === browserState.activeTabId) ? browserState.activeTabId : tabs[0]?.id
+    return browserState = { ...browserState, tabs, activeTabId }
+  })
+  handle('browser:overlay', visible => { browserOverlay = visible })
+  handle('browser:layout', () => {})
+
+  const window = new BrowserWindow({ width: 1360, height: 880, minWidth: 760, minHeight: 620, useContentSize: true,
+    show: false, titleBarStyle: 'hidden', titleBarOverlay: process.platform === 'darwin' ? false : { height: 46, color: '#ffffff', symbolColor: '#1a1c1f' },
+    webPreferences: { preload: join(out, 'preload', 'index.cjs'), session: isolated, sandbox: true,
+      contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: true } })
+  window.on('close', event => {
+    event.preventDefault()
+    windowCloseRequests.push('BrowserWindow close')
+  })
+  const contents = window.webContents
+  const errors = []
+  let activeScenario = 'renderer startup'
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  contents.on('will-navigate', event => event.preventDefault())
+  contents.on('console-message', event => {
+    if (event.level !== 'error') return
+    const error = `${activeScenario}: ${event.message}`
+    errors.push(error)
+    console.error('Renderer error:', error)
+  })
+  contents.on('render-process-gone', (_event, detail) => { errors.push(`Renderer stopped: ${detail.reason}`) })
+  const evaluate = (fn, ...args) => contents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`)
+  const cdp = (method, params) => contents.debugger.sendCommand(method, params)
+  const findText = (scope, text) => evaluate((query, label) => [...document.querySelectorAll(query)]
+    .some(element => element.textContent.trim() === label && element.getClientRects().length > 0), scope, text)
+  const visible = selector => evaluate(s => [...document.querySelectorAll(s)].some(el => el.getClientRects().length > 0), selector)
+  const focusIs = (selector, text) => evaluate((s, label) => Boolean(document.activeElement?.matches(s) &&
+    (!label || document.activeElement.textContent.trim() === label)), selector, text)
+  const modelSummary = () => evaluate(s => document.querySelector(s).textContent.trim().replace(/\s+/g, ' '), selectors.model)
+  const showsModel = async ref => (await modelSummary()).includes(modelName(ref))
+  const reasoningWrites = from => requests.slice(from).filter(({ method, params }) =>
+    method === 'session.update' && Object.hasOwn(params, 'reasoningLevel'))
+  const rangeState = () => evaluate(s => {
+    const element = document.querySelector(s)
+    return element && { value: element.valueAsNumber, label: element.getAttribute('aria-valuetext'), max: Number(element.max) }
+  }, selectors.range)
+  const pressEscape = () => pressKey('Escape', 'Escape', 27)
+
+  async function until(test, label) {
+    const deadline = Date.now() + 3500
+    do {
+      if (await test()) return
+      await delay(25)
+    } while (Date.now() < deadline)
+    throw new Error(`Timed out: ${label}`)
+  }
+
+  async function controlPoint(selector, text, checkHit) {
+    const target = await evaluate((s, label) => {
+      const el = [...document.querySelectorAll(s)].find(item => item.getClientRects().length &&
+        (!label || item.textContent.trim() === label))
+      if (!el) return { error: 'missing' }
+      const { left, top, width, height } = el.getBoundingClientRect()
+      const x = left + width / 2
+      const y = top + height / 2
+      const hit = document.elementFromPoint(x, y)
+      return { x, y, error: el.matches(':disabled') ? 'disabled' : el.contains(hit) ? undefined : `covered by ${hit?.outerHTML.slice(0, 180)}` }
+    }, selector, text)
+    assert.ok(!target.error || (!checkHit && Number.isFinite(target.x)),
+      `${selector}${text ? ` (${text})` : ''}: ${target.error}`)
+    return { x: target.x, y: target.y }
+  }
+
+  async function click(selector, text) {
+    const { x, y } = await controlPoint(selector, text, true)
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 })
+  }
+
+  async function movePointer(selector, text) {
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...await controlPoint(selector, text, false) })
+  }
+
+  async function pressKey(key, code, windowsVirtualKeyCode, modifiers = 0) {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await cdp('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode, modifiers })
+    }
+  }
+
+  async function tabTo(selector, label, maxSteps = 4) {
+    for (let step = 0; step < maxSteps && !await focusIs(selector); step++) await pressKey('Tab', 'Tab', 9)
+    assert.ok(await focusIs(selector), `Tab reaches ${label}`)
+  }
+
+  async function focusRange() {
+    // Focus the control without moving the value. Keyboard input itself goes through Chromium.
+    await evaluate(s => document.querySelector(s).focus(), selectors.range)
+    await until(() => focusIs(selectors.range), 'native reasoning control receives focus')
+  }
+
+  async function startNewTask() {
+    if (await visible(selectors.newTask)) await click(selectors.newTask)
+    else await pressKey('n', 'KeyN', 78, process.platform === 'darwin' ? 4 : 2)
+  }
+
+  async function openModelList() {
+    await until(() => visible(selectors.modelDialog), 'model picker opens')
+    if (!await visible(selectors.modelList)) await click(selectors.modelHeader)
+    await until(() => visible(selectors.modelList), 'nested model list opens')
+  }
+
+  async function closeModelByKeyboard(scenario) {
+    const previousFocus = await evaluate(() => document.activeElement?.outerHTML.slice(0, 100))
+    try {
+      const nested = await visible(selectors.modelList) && !await showsModel(imageModel)
+      if (nested) {
+        await pressEscape()
+        await until(() => visible(selectors.modelHeader), 'first Escape returns to the reasoning panel')
+        await until(() => focusIs(selectors.modelHeader), 'first Escape returns focus to the model header')
+      }
+      await pressEscape()
+      await until(async () => !(await visible(selectors.modelDialog)), 'Escape closes model menu')
+      await until(() => focusIs(selectors.model), 'Escape returns focus to model trigger')
+    } catch (error) {
+      checks.push(`${scenario}: ${error.message} (initial focus: ${previousFocus})`)
+      if (await visible(selectors.modelDialog)) await click(selectors.model)
+    }
+  }
+
+  async function screenshot(name, { settle = true } = {}) {
+    if (settle) await evaluate(async () => {
+      const settled = async () => {
+        await document.fonts.ready
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const animations = document.getAnimations().filter(animation => animation.effect?.getTiming().iterations !== Infinity)
+        await Promise.allSettled(animations.map(animation => animation.finished))
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      }
+      await Promise.race([settled(), new Promise(resolve => setTimeout(resolve, 600))])
+    })
+    else await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const image = await contents.capturePage()
+    assert.ok(!image.isEmpty(), `Empty native capture: ${name}`)
+    await writeFile(join(directory, `${name}.png`), image.toPNG())
+    console.log(`Captured ${name}: ${JSON.stringify(image.getSize())}`)
+    return image
+  }
+
+  function panelLightness(image) {
+    const { width, height } = image.getSize()
+    const bitmap = image.toBitmap()
+    const offset = (Math.floor(height * 0.81) * width + width - 30) * 4
+    const [blue, green, red] = bitmap.subarray(offset, offset + 3)
+    return (red + green + blue) / 3
+  }
+
+  async function layout(scenario, controls) {
+    const faults = await evaluate((selectors) => {
+      const faults = []
+      for (const node of [document.documentElement, document.body, ...document.querySelectorAll('.app-shell, .app-body, .workspace-main, .conversation-scroll, .settings-main')]) {
+        if (node.clientWidth && node.scrollWidth > node.clientWidth + 2) faults.push(`${node.className || node.tagName}: ${node.scrollWidth}/${node.clientWidth}px`)
+      }
+      for (const selector of selectors) {
+        const node = [...document.querySelectorAll(selector)].find(item => item.getClientRects().length)
+        if (!node) { faults.push(`${selector} missing`); continue }
+        const { x, y, width, height, right, bottom } = node.getBoundingClientRect()
+        if (!width || !height || x < -1 || y < -1 || right > innerWidth + 1 || bottom > innerHeight + 1) faults.push(`${selector} out of bounds (${x},${y},${right},${bottom})`)
+        const top = document.elementFromPoint(x + width / 2, y + height / 2)
+        if (!node.contains(top)) faults.push(`${selector} covered by ${top?.className ?? 'outside viewport'}`)
+      }
+      return faults
+    }, controls)
+    checks.push(...faults.map(fault => `${scenario}: ${fault}`))
+  }
+
+  async function welcome(scenario) {
+    const trigger = '.composer-project-btn'
+    const menu = '.composer-project-popover[aria-label="选择工作区项目"]'
+    const search = menu + ' input[aria-label="搜索项目"]'
+    const faults = await evaluate(projectTrigger => {
+      const home = document.querySelector('.workspace-main .empty-state')
+      if (!home) return ['New-task welcome is missing']
+      const heading = home.querySelector('h1')?.textContent.trim()
+      const starterButtons = [...home.querySelectorAll('.starter-prompts button')]
+      const labels = starterButtons.map(el => el.textContent.trim())
+      const expected = ['探索并理解代码', '构建新功能、应用或工具', '审查代码并提出修改建议', '修复问题和失败']
+      const faults = []
+      if (heading !== '今天从哪里开始？') faults.push(`Unexpected welcome: ${heading}`)
+      if (JSON.stringify(labels) !== JSON.stringify(expected)) faults.push(`Unexpected welcome actions: ${JSON.stringify(labels)}`)
+      const projectButtons = document.querySelectorAll(projectTrigger)
+      const project = projectButtons[0]
+      if (projectButtons.length !== 1 || !home.contains(project)) faults.push('Expected one project trigger in the welcome')
+      else {
+        const headingRect = home.querySelector('h1')?.getBoundingClientRect()
+        const projectRect = project.getBoundingClientRect()
+        const cardsRect = home.querySelector('.starter-prompts')?.getBoundingClientRect()
+        if (!headingRect || !cardsRect || headingRect.bottom > projectRect.top || projectRect.bottom > cardsRect.top ||
+          Math.abs((headingRect.left + headingRect.right - projectRect.left - projectRect.right) / 2) > 2) {
+          faults.push('Project trigger must be centered between the title and starter prompts')
+        }
+      }
+      if (document.querySelectorAll('.composer-region .composer-env-btn').length !== 1) faults.push('Expected one execution environment trigger in Composer')
+      for (const button of starterButtons) {
+        const { left, top, width, height } = button.getBoundingClientRect()
+        const target = document.elementFromPoint(left + width / 2, top + height / 2)
+        if (!button.contains(target) || button.disabled) faults.push(`Welcome action unavailable: ${button.textContent.trim()}`)
+      }
+      const visuals = home.querySelectorAll('img, svg, picture, canvas, [role="img"], [class*="logo" i], [class*="mascot" i], [class*="placeholder" i]')
+      if ([...visuals].some(el => el.getClientRects().length && !el.closest('button'))) faults.push('Decorative logo/icon/placeholder in welcome')
+      if (/PI[- ]Desktop|临时聊点什么/i.test(document.body.innerText)) faults.push('PI-Desktop brand content in the app')
+      return faults
+    }, trigger)
+    checks.push(...faults.map(fault => `${scenario}: ${fault}`))
+
+    await click(trigger)
+    await until(() => focusIs(search), 'project menu opens and focuses search')
+    assert.ok(await evaluate((trigger, menu) => {
+      const button = document.querySelector(trigger)
+      const popup = document.querySelector(menu)
+      const { top, bottom, left, right } = popup.getBoundingClientRect()
+      return button.getAttribute('aria-expanded') === 'true' && popup.dataset.placement === 'below' &&
+        top >= button.getBoundingClientRect().bottom && bottom <= innerHeight && left >= 0 && right <= innerWidth
+    }, trigger, menu), `${scenario}: project menu opens below the trigger and fits the viewport`)
+    await pressEscape()
+    await until(() => focusIs(trigger), 'Escape returns focus to the project trigger')
+    await until(async () => !(await visible(menu)), 'Escape dismisses the project menu')
+    await pressKey('Tab', 'Tab', 9)
+    await until(() => focusIs('.starter-prompts button', '探索并理解代码'), 'Tab moves to the first starter prompt')
+    await pressKey('Tab', 'Tab', 9, 8)
+    await until(() => focusIs(trigger), 'Shift+Tab reaches the project trigger')
+    await pressKey(' ', 'Space', 32)
+    await until(() => focusIs(search), 'Space opens the project menu')
+    await pressKey('ArrowDown', 'ArrowDown', 40)
+    await until(() => focusIs(menu + ' .project-menu-item'), 'ArrowDown reaches a project menu action')
+    await pressEscape()
+    await until(async () => !(await visible(menu)), 'Escape also dismisses the project menu from an action')
+  }
+
+  async function conversationProject(expected) {
+    const header = await evaluate(() => {
+      const wrap = document.querySelector('.conversation-title')
+      const task = wrap.querySelector('strong')
+      const crumb = wrap.querySelector('.conversation-title-project')
+      const style = el => getComputedStyle(el)
+      return {
+        title: wrap.title, task: task.textContent.trim(), taskWidth: task.getBoundingClientRect().width,
+        project: crumb?.querySelector('.conversation-title-project-name')?.textContent.trim() ?? null,
+        hasFolder: Boolean(crumb?.querySelector('svg.lucide-folder')),
+        separator: crumb?.querySelector('.conversation-title-separator')?.textContent.trim(),
+        projectSize: crumb ? parseFloat(style(crumb).fontSize) : null, taskSize: parseFloat(style(task).fontSize),
+        muted: crumb ? style(crumb).color !== style(task).color && style(crumb).fontWeight < style(task).fontWeight : false,
+      }
+    })
+    assert.equal(header.project, expected)
+    assert.equal(header.title, expected ? `${expected} / ${header.task}` : header.task)
+    assert.ok(header.taskWidth > 0, 'Task title retains space in the toolbar')
+    if (expected) {
+      assert.ok(header.hasFolder && header.separator === '/', 'Project crumb includes a folder and slash')
+      assert.ok(header.projectSize < header.taskSize && header.muted, 'Project crumb is smaller and quieter than the task title')
+    }
+  }
+
+  async function welcomeProjectSelection() {
+    const trigger = '.home-welcome .composer-project-btn'
+    const menu = '.composer-project-popover[aria-label="选择工作区项目"]'
+    const search = menu + ' input[aria-label="搜索项目"]'
+    const initiallyBound = await visible('.conversation-title-project')
+    const select = async (item, label) => {
+      await click(trigger)
+      await until(() => focusIs(search), 'project selection menu opens')
+      await click(menu + ' ' + item, label)
+      await until(async () => !(await visible(menu)), 'project choice closes the menu')
+    }
+    const bindProject = () => select('.project-menu-item[title]', projectName)
+    await bindProject()
+    assert.ok(await findText(trigger, projectName), 'Welcome trigger shows the bound project')
+    await conversationProject(projectName)
+    await select('.project-clear-item', '不在项目中工作')
+    assert.ok(await findText(trigger, '选择项目'), 'Welcome trigger can choose a project again')
+    await conversationProject(null)
+    if (initiallyBound) await bindProject()
+  }
+
+  async function settingsFooterScenario() {
+    const footer = '.sidebar-settings-footer'
+    await until(() => findText(`${footer} .footer-version`, `v${fixtureVersion}`), 'sidebar shows the IPC version')
+    const state = await evaluate(s => {
+      const nav = document.querySelector(s)
+      const button = nav.querySelector('button')
+      const version = nav.querySelector('.footer-version')
+      return {
+        buttons: [...nav.querySelectorAll('button')].map(item => item.textContent.trim()),
+        hasIcon: Boolean(button.querySelector('svg')),
+        versionOnRight: version.getBoundingClientRect().left > button.getBoundingClientRect().right,
+      }
+    }, footer)
+    assert.deepEqual(state, { buttons: ['设置'], hasIcon: true, versionOnRight: true })
+
+    await click(selectors.settings)
+    const appearance = 'button[aria-label="外观"]'
+    await click(appearance)
+    for (const [label, workbench] of [
+      ['自定义', '.customization-workbench'],
+      ['计划任务', '.scheduled-tasks-workbench'],
+      ['归档任务', '.archived-tasks-workbench'],
+    ]) {
+      await click('.settings-nav-item', label)
+      const back = `${workbench} button[aria-label="返回设置"]`
+      await until(() => findText(back, '返回设置'), `${label} provides a return to settings`)
+      await click(back)
+      await until(() => visible(`${appearance}[aria-current="page"]`), `${label} returns to Appearance`)
+    }
+    await click(selectors.closeSettings)
+    await until(() => visible('.conversation-content h3'), 'settings returns to the conversation')
+    console.log('PASS: Settings footer version, three workbench links, and return to the originating section')
+  }
+
+  async function settingsLegibility(scenario, image) {
+    const labels = await evaluate(() => ['.page-back-button span', '.settings-nav-item:not(.active) span', '.theme-mode-pill:not(.active) span']
+      .flatMap(query => [...document.querySelectorAll(query)].flatMap(label => {
+        if (!label.getClientRects().length) return []
+        const range = document.createRange()
+        range.selectNodeContents(label)
+        const { x, y, right, bottom } = range.getBoundingClientRect()
+        return [{ text: label.textContent.trim(), x, y, right, bottom }]
+      })))
+    const { width, height } = image.getSize()
+    const bitmap = image.toBitmap()
+    assert.ok(labels.length >= 4, 'Expected settings labels to be visible for legibility sampling')
+    for (const { text, x, y, right, bottom } of labels) {
+      const pixels = []
+      for (let row = Math.max(0, Math.ceil(y)); row < Math.min(height, bottom); row++) {
+        for (let column = Math.max(0, Math.ceil(x)); column < Math.min(width, right); column++) {
+          const offset = (row * width + column) * 4
+          const [blue, green, red] = bitmap.subarray(offset, offset + 3)
+          pixels.push(0.2126 * red + 0.7152 * green + 0.0722 * blue)
+        }
+      }
+      pixels.sort((a, b) => a - b)
+      const median = pixels[Math.floor(pixels.length * 0.5)]
+      const brightText = pixels[Math.floor(pixels.length * 0.95)]
+      // A coarse painted-pixel check, not a WCAG calculation. It catches dark
+      // foreground on a dark surface even if computed CSS reports a light color.
+      if (!pixels.length || brightText - median < 42) checks.push(`${scenario}: low painted contrast for ${text} (${median?.toFixed(1)}–${brightText?.toFixed(1)})`)
+    }
+  }
+
+  async function colorMode(theme, expected) {
+    const read = () => evaluate(() => ({ preference: matchMedia('(prefers-color-scheme: dark)').matches,
+      setting: document.documentElement.dataset.theme, scheme: getComputedStyle(document.documentElement).colorScheme }))
+    await until(async () => {
+      const value = await read()
+      const matchesMedia = value.preference === (expected === 'dark')
+      return value.setting === theme && value.scheme.split(' ').includes(expected) && (theme !== 'system' || matchesMedia)
+    }, `${theme} adopts ${expected} colors`)
+    return read()
+  }
+
+  async function captionClear(selector, requireTitlebar = false) {
+    const { control, band } = await evaluate(s => {
+      const overlay = navigator.windowControlsOverlay
+      return { control: document.querySelector(s)?.getBoundingClientRect().toJSON(),
+        band: overlay?.visible ? overlay.getTitlebarAreaRect().toJSON() : null }
+    }, selector)
+    assert.ok(control?.width && control.height, selector + ' must have a visible hit area')
+    if (process.platform === 'win32') assert.ok(band?.width, 'Fixture must expose Windows caption geometry')
+    if (!band?.width) return
+    const intersectsTitlebar = control.top < band.bottom && control.bottom > band.top
+    if (requireTitlebar) assert.ok(intersectsTitlebar, selector + ' must sit in the title bar')
+    assert.ok(!intersectsTitlebar || (control.left >= band.left && control.right <= band.right),
+      selector + ' overlaps native caption controls: ' + JSON.stringify({ control, band }))
+  }
+
+  async function standaloneTop(scenario, { inlineHeadingDrag, back = selectors.closeSettings }) {
+    const geometry = await evaluate((backSelector, menuSelector) => {
+      const rect = element => element?.getBoundingClientRect().toJSON()
+      const row = document.querySelector('.workspace-destination .two-pane-content > .workspace-page-heading')
+      const drag = row?.querySelector('.workspace-chrome-drag')
+      const overlay = navigator.windowControlsOverlay
+      return {
+        row: rect(row),
+        title: rect(row?.querySelector('.workspace-page-title')),
+        headingMargin: row && getComputedStyle(row).marginBlockStart,
+        inlineHeadingMargin: row && ['margin', 'margin-top', 'margin-block', 'margin-block-start']
+          .some(property => row.style.getPropertyValue(property) !== ''),
+        dragPosition: drag && getComputedStyle(drag).position,
+        back: rect(document.querySelector(backSelector)),
+        menu: rect(document.querySelector(menuSelector)),
+        titlebarBottom: (overlay?.visible && overlay.getTitlebarAreaRect().bottom) || 46,
+      }
+    }, back, selectors.appMenu)
+    const { row, title, headingMargin, inlineHeadingMargin, dragPosition, back: backButton, menu, titlebarBottom } = geometry
+    const headingOffset = 10
+    const tolerance = 2
+    const details = JSON.stringify(geometry)
+    assert.ok(row?.height && title?.height && backButton?.height && menu?.height,
+      scenario + ' header controls must be visible: ' + details)
+    assert.equal(headingMargin, headingOffset + 'px', scenario + ' heading must use the shared top margin')
+    assert.equal(inlineHeadingMargin, false, scenario + ' heading must not set its top margin inline')
+    assert.ok(Math.abs(row.top - headingOffset) <= tolerance &&
+      Math.abs(row.bottom - (titlebarBottom + headingOffset)) <= tolerance,
+      scenario + ' right heading row must be offset by 10px: ' + details)
+    assert.ok(title.top >= row.top && title.bottom <= row.bottom && title.left >= row.left && title.right <= row.right,
+      scenario + ' title must fit inside the heading row: ' + details)
+    assert.equal(dragPosition, inlineHeadingDrag ? 'static' : 'absolute', scenario + ' heading drag area at this width')
+    assert.ok(backButton.top >= 0 && backButton.bottom <= titlebarBottom + tolerance,
+      scenario + ' return control must fit in the first titlebar row: ' + details)
+    for (const control of [backButton, title]) {
+      assert.ok(control.right <= menu.left || control.bottom <= menu.top || menu.bottom <= control.top,
+        scenario + ' header must clear the hamburger: ' + details)
+    }
+    await captionClear(back, true)
+    await captionClear(selectors.appMenu, true)
+    await layout(scenario + ' header', [back, selectors.appMenu])
+  }
+
+  async function appMenuScenario(name, destination) {
+    const menu = '[role="menu"][aria-label="应用菜单"]'
+    await captionClear(selectors.appMenu, true)
+    await click(selectors.appMenu)
+    await until(() => findText(menu + ' [role="menuitem"]', '文件'), 'hamburger opens the application menu')
+    assert.equal(await evaluate(s => document.querySelector(s).getAttribute('aria-expanded'), selectors.appMenu), 'true')
+    await screenshot(name)
+    await layout('application menu', [menu])
+    if (destination) await click(menu + ' [role="menuitem"]', destination)
+    else await click(selectors.appMenu)
+    await until(async () => !(await visible(menu)), 'application menu dismisses after selection or second click')
+    if (destination) return
+
+    const menuItem = menu + ' [role="menuitem"]'
+    const menuReady = () => evaluate(s => {
+      const panel = document.querySelector(s)
+      return panel && getComputedStyle(panel).pointerEvents !== 'none'
+    }, menu)
+    await pressKey('ArrowDown', 'ArrowDown', 40)
+    await until(() => evaluate(s => document.activeElement === document.querySelector(s), menuItem + ':not(:disabled):not([aria-disabled="true"])'),
+      'ArrowDown focuses the first enabled application menu item')
+    await pressKey('Escape', 'Escape', 27)
+    await until(async () => !(await visible(menu)), 'Escape from a menu item dismisses the menu')
+    assert.ok(await focusIs(selectors.appMenu), 'Escape from a menu item restores hamburger focus')
+
+    await click(selectors.appMenu)
+    await until(menuReady, 'application menu is ready for outside dismissal')
+    await click(selectors.composer)
+    await until(async () => !(await visible(menu)), 'outside click dismisses the application menu')
+    assert.ok(await focusIs(selectors.composer), 'Outside click reaches the composer')
+  }
+
+  async function searchScenario() {
+    await click(selectors.search)
+    await until(() => focusIs(selectors.searchInput), 'click opens search and focuses its input')
+    await pressKey('Escape', 'Escape', 27)
+    await until(() => focusIs(selectors.search), 'Escape restores search trigger focus')
+    await pressKey('ArrowDown', 'ArrowDown', 40)
+    await until(() => evaluate(s => document.activeElement?.matches(s + ':focus-visible'), selectors.searchInput),
+      'keyboard opening gives the search input visible focus')
+    const state = await evaluate(({ searchPopover, searchField, searchInput }) => {
+      const popup = document.querySelector(searchPopover)
+      const field = popup.querySelector(searchField)
+      const input = field.querySelector(searchInput)
+      const rect = el => el.getBoundingClientRect().toJSON()
+      const rings = [field, input].map(el => {
+        const style = getComputedStyle(el)
+        const borders = ['Top', 'Right', 'Bottom', 'Left'].map(edge => parseFloat(style['border' + edge + 'Width']))
+        return { outline: style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth),
+          border: Math.max(...borders), shadow: style.boxShadow }
+      })
+      const surface = getComputedStyle(popup)
+      return { bounds: rect(popup), icon: rect(field.querySelector('svg')), input: rect(input), rings,
+        width: innerWidth, height: innerHeight, border: parseFloat(surface.borderTopWidth),
+        outline: surface.outlineStyle === 'none' ? 0 : parseFloat(surface.outlineWidth),
+        backdrop: getComputedStyle(popup.parentElement).backgroundColor }
+    }, selectors)
+    const { bounds, icon, input, rings, width, height } = state
+    assert.ok(bounds.width <= 625 && bounds.left >= 8 && bounds.right <= width - 8 &&
+      Math.abs((bounds.left + bounds.right) / 2 - width / 2) <= 3 && bounds.bottom < height / 2,
+      'Search should sit near the top center with side clearance: ' + JSON.stringify(bounds))
+    assert.ok(icon.right <= input.left && Math.abs((icon.top + icon.bottom - input.top - input.bottom) / 2) <= 4,
+      'Search icon and input must share one row')
+    for (const ring of rings) assert.deepEqual(ring, { outline: 0, border: 0, shadow: 'none' }, 'Search row must stay borderless when focused')
+    assert.ok(state.border > 0 && state.border <= 2 && state.outline <= 1,
+      'Search surface should use a thin border: ' + JSON.stringify({ border: state.border, outline: state.outline }))
+    assert.equal(state.backdrop, 'rgba(0, 0, 0, 0)', 'Search must leave the transcript undimmed')
+    await cdp('Input.insertText', { text: reply })
+    const clear = 'button[aria-label="清除搜索"]'
+    await until(() => visible(clear), 'typing exposes clear search')
+    assert.equal(await evaluate(s => document.querySelector(s).value, selectors.searchInput), reply)
+    await screenshot('19-wide-conversation-search')
+    await layout('conversation search', [selectors.searchInput, clear])
+    // Sample the focused border after the screenshot has waited for rendering to settle.
+    const searchBorder = () => evaluate(s => getComputedStyle(document.querySelector(s)).borderTopColor, selectors.searchPopover)
+    assert.ok(await evaluate(s => document.activeElement?.matches(s + ':focus-visible'), selectors.searchInput),
+      'The search input must still have visible focus before Tab')
+    const focusedBorder = await searchBorder()
+    await pressKey('Tab', 'Tab', 9)
+    await until(() => focusIs(clear), 'Tab reaches clear search')
+    await until(async () => (await searchBorder()) !== focusedBorder, 'Keyboard focus should change the surface border')
+    await click(clear)
+    await until(() => focusIs(selectors.searchInput), 'clear search returns focus to the input')
+    await pressKey('Escape', 'Escape', 27)
+    await until(async () => !(await visible(selectors.searchPopover)), 'Escape dismisses search')
+    assert.ok(await focusIs(selectors.search), 'Escape returns focus to the conversation toolbar')
+  }
+
+  async function projectScenario() {
+    const dialog = selectors.projectDialog
+    const controls = { dialog, name: dialog + ' input[type="text"]', folder: dialog + ' .project-create-folder',
+      sources: dialog + ' [aria-labelledby="project-create-source-title"][role="group"] button',
+      submit: dialog + ' button[type="submit"]' }
+    const { name, folder, sources, submit } = controls
+    await click('button[title="添加项目"]')
+    await until(() => focusIs(name), 'create project focuses the name field')
+    await screenshot('20-wide-create-project')
+    const state = await evaluate(({ dialog, name, sources, folder, submit }) => {
+      const rect = el => el.getBoundingClientRect().toJSON()
+      const query = s => document.querySelector(s)
+      const card = query(dialog)
+      const [local, remote] = document.querySelectorAll(sources)
+      const confirm = query(submit)
+      return { card: rect(card), title: rect(card.querySelector('h2')), name: rect(query(name)), local: rect(local),
+        remote: rect(remote), folder: rect(query(folder)), submit: rect(confirm), cancel: rect(confirm.previousElementSibling),
+        localSelected: local.getAttribute('aria-pressed'), width: innerWidth, height: innerHeight }
+    }, controls)
+    const { card, title, local, remote, cancel, width, height } = state
+    assert.ok(card.left >= 16 && card.right <= width - 16 && card.top >= 16 && card.bottom <= height - 16 &&
+      Math.abs((card.left + card.right) / 2 - width / 2) <= 4 &&
+      Math.abs((card.top + card.bottom) / 2 - height / 2) <= 4, 'Project dialog must fit and center in the viewport')
+    assert.ok(title.bottom <= state.name.top && state.name.bottom <= local.top &&
+      local.bottom <= state.folder.top && state.folder.bottom <= cancel.top, 'Project fields and footer must stack in reading order')
+    assert.ok(local.right <= remote.left && Math.abs(local.top - remote.top) <= 3 &&
+      Math.abs(local.width - remote.width) <= 3, 'Project sources must be equal-width choices in one row')
+    assert.ok(Math.abs(state.name.left - state.folder.left) <= 3 && Math.abs(state.name.right - state.folder.right) <= 3,
+      'Project name and folder tile must share the same column')
+    assert.ok(cancel.right <= state.submit.left && Math.abs(cancel.top - state.submit.top) <= 3 &&
+      cancel.left >= card.left + card.width / 2, 'Project actions must share a right-aligned footer')
+    assert.equal(state.localSelected, 'true')
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, submit), true)
+    await layout('create project', [name, folder, submit, dialog + ' button[aria-label="关闭"]'])
+    await click(sources, '远程')
+    await until(() => evaluate(s => document.querySelector(s).disabled, folder), 'remote source without a host disables folder picking')
+    await click(sources, '此电脑')
+    await click(folder)
+    await until(() => evaluate((s, expected) => document.querySelector(s).value === expected, name, newProjectFolder), 'fixture folder fills the name')
+    assert.equal(folderPickerCalls, 1)
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, submit), false)
+    assert.ok(await findText(folder + ' strong', newProjectFolder), 'Selected workspace should be shown in the folder tile')
+    await screenshot('21-wide-create-project-folder-selected')
+    await pressKey('Escape', 'Escape', 27)
+    await until(async () => !(await visible(dialog)), 'Escape closes create project')
+  }
+
+  async function contextUsageScenario() {
+    const trigger = '.composer-region .context-window-trigger'
+    const popover = '[role="dialog"][aria-label="上下文用量"]'
+    await until(() => evaluate(s => document.querySelector(s)?.getAttribute('aria-label') === '查看上下文，剩余 75%', trigger),
+      'saved context usage reaches the Composer ring')
+    await click(trigger)
+    await until(() => focusIs(popover), 'context ring opens and focuses its popover')
+    assert.ok(await findText(popover + ' header strong', '剩余 96K tokens'))
+    assert.ok(await findText(popover + ' header strong', '75%'))
+    assert.ok(await evaluate(s => [...document.querySelectorAll(s + ' dt')].some(label =>
+      label.textContent === '上下文容量' && label.nextElementSibling?.textContent === '128K tokens'), popover))
+    await pressEscape()
+    await until(() => focusIs(trigger), 'Escape returns focus to the context ring')
+
+    const projectMenu = 'button[aria-label="' + projectName + ' 项目菜单"]'
+    await movePointer('.project-row', projectName)
+    await click(projectMenu)
+    await click('.context-menu [role="menuitem"]', '项目详情')
+    const editor = '.project-edit-dialog[role="dialog"]'
+    await until(() => findText(editor + ' h2', '编辑项目'), 'project details opens the editor')
+    const expand = editor + ' button[aria-label="展开规则明细"]'
+    await until(() => visible(expand), 'project context RPC populates token usage')
+    await click(expand)
+    const rules = editor + ' .token-usage-items li'
+    assert.ok(await findText(rules + ' .token-usage-item-name', 'AGENTS.md'))
+    assert.ok(await findText(rules + ' .token-usage-item-values span', '512 Token'))
+    await click(editor + ' button[aria-label="关闭"]')
+    await until(async () => !(await visible(editor)), 'project editor closes')
+    console.log('PASS: Composer context ring and project Token details')
+  }
+
+  async function browserScenario() {
+    const more = '.conversation-toolbar button[aria-label="更多操作"]'
+    const [first, second] = browserTabs
+    const tab = item => '[role="tab"][title="' + item.title + '"]'
+    const close = item => 'button[aria-label="关闭标签页：' + item.title + '"]'
+    const closeVisible = item => evaluate(s => {
+      const style = getComputedStyle(document.querySelector(s))
+      return Number(style.opacity) > 0 && style.pointerEvents !== 'none'
+    }, close(item))
+    const open = async () => {
+      await click(more)
+      await click('[role="menu"][aria-label="更多会话操作"] [role="menuitem"]', '会话浏览器')
+      await until(() => visible(selectors.browserPanel), 'conversation browser opens')
+    }
+    await open()
+    await captionClear(selectors.browserCollapse)
+    const headerGeometry = await evaluate((panelSelector, collapseSelector) => {
+      const header = document.querySelector(panelSelector)?.querySelector(':scope > .workspace-side-panel-header')
+      const heading = header?.querySelector('.workspace-side-panel-heading')
+      const actions = header?.querySelector('.workspace-side-panel-actions')
+      const button = actions?.querySelector(collapseSelector)
+      if (!heading || !button) return null
+      const rect = element => element.getBoundingClientRect().toJSON()
+      const headerStyle = getComputedStyle(header)
+      const headerRect = rect(header)
+      return {
+        header: headerRect, heading: rect(heading), actions: rect(actions), button: rect(button),
+        contentRight: headerRect.right - parseFloat(headerStyle.borderRightWidth) - parseFloat(headerStyle.paddingRight),
+        enabled: !button.disabled && button.getAttribute('aria-disabled') !== 'true',
+      }
+    }, selectors.browserPanel, selectors.browserCollapse)
+    assert.ok(headerGeometry, 'Browser collapse control must belong to the shared side panel header actions')
+    const { header, heading, actions, button, contentRight, enabled } = headerGeometry
+    const tolerance = 2
+    assert.ok(enabled && button.width && button.height && button.top >= header.top && button.bottom <= header.bottom &&
+      heading.right <= actions.left + tolerance && button.left >= actions.left - tolerance &&
+      Math.abs(button.right - actions.right) <= tolerance && Math.abs(button.right - contentRight) <= tolerance,
+    'Browser collapse control must fit at the trailing edge of the shared header: ' + JSON.stringify(headerGeometry))
+    await layout('conversation browser', [selectors.browserCollapse, tab(first), tab(second)])
+    await evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      const finite = document.getAnimations().filter(animation => animation.effect?.getTiming().iterations !== Infinity)
+      await Promise.allSettled(finite.map(animation => animation.finished))
+    })
+    await click(selectors.search)
+    await until(() => visible(selectors.searchPopover), 'search opens above the conversation browser')
+    await until(() => browserOverlay, 'native browser overlay bridge hides the view while search is open')
+    await pressKey('Escape', 'Escape', 27)
+    await until(() => !browserOverlay, 'native browser overlay bridge restores the view after search')
+    await movePointer(selectors.browserCollapse)
+    const fineHover = await evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches)
+    assert.equal(await closeVisible(second), !fineHover, 'Idle tab close is tucked away for a fine hover pointer')
+    await screenshot('22-wide-conversation-browser')
+    await movePointer(tab(second))
+    await until(() => closeVisible(second), 'hovering a browser tab reveals its close button')
+    await captionClear(close(second))
+    if (fineHover) assert.equal(await closeVisible(first), false, 'Hover only reveals close on the pointed tab')
+    await screenshot('23-wide-browser-tab-close-hover')
+    await movePointer(selectors.browserCollapse)
+    await evaluate(s => document.querySelector(s).focus(), tab(second))
+    await pressKey('Tab', 'Tab', 9)
+    await until(() => focusIs(close(second)), 'Tab reaches the browser tab close')
+    await until(() => closeVisible(second), 'keyboard focus reveals the tab close')
+    await click(close(second))
+    await until(async () => !(await visible(tab(second))), 'close removes just the targeted browser tab')
+    assert.deepEqual(browserCommands, [{ scope: browserScope, command: { action: 'close', tab_id: second.id } }])
+    assert.ok(await visible(tab(first)))
+    await click(selectors.browserCollapse)
+    await until(async () => !(await visible(selectors.browserPanel)), 'collapse hides the browser panel')
+    await open()
+    assert.ok(await visible(tab(first)), 'Collapse must preserve the remaining tab')
+    await click(selectors.browserCollapse)
+    await until(async () => !(await visible(selectors.browserPanel)), 'browser panel closed for other scenarios')
+    assert.equal(browserCommands.length, 1, 'Collapse must not send a browser-tab close command')
+    assert.deepEqual(windowCloseRequests, [], 'Browser controls must not request a window close')
+  }
+
+  async function modelSelectionScenario() {
+    const persistedDefault = proModel
+    const startedModel = fastModel
+    const openDraft = async () => {
+      await startNewTask()
+      await until(() => visible('.empty-state h1'), 'new model draft opens')
+      await until(() => focusIs(selectors.composer), 'new model draft focuses composer')
+    }
+    const selectModel = async (ref, key) => {
+      await click(selectors.model)
+      await openModelList()
+      const label = modelName(ref)
+      const optionIndex = await evaluate((s, name) => [...document.querySelectorAll(s)]
+        .findIndex(el => el.textContent.trim() === name), pickerOption, label)
+      assert.ok(optionIndex >= 0, 'Model list includes ' + ref)
+      await pressKey('Home', 'Home', 36)
+      for (let index = 0; index < optionIndex; index++) await pressKey('ArrowDown', 'ArrowDown', 40)
+      await until(() => focusIs(pickerOption, label), 'keyboard reaches ' + ref)
+
+      let releaseWrite
+      const ready = new Promise(resolve => { releaseWrite = resolve })
+      pendingModelWrite = { model: ref, ready }
+      try {
+        if (key === 'Enter') await pressKey('Enter', 'Enter', 13)
+        else await pressKey(' ', 'Space', 32)
+        await until(() => evaluate(s => document.querySelector(s)?.getAttribute('aria-busy') === 'true', selectors.modelDialog),
+          'the open picker marks the pending daemon model write as busy')
+        assert.ok(await evaluate(s => document.querySelector(s)?.disabled, selectors.range),
+          'reasoning updates stay disabled while a model change is pending')
+      } finally {
+        pendingModelWrite = undefined
+        releaseWrite()
+      }
+      await until(() => evaluate((s, name) => document.querySelector(s)?.textContent.includes(name),
+        selectors.modelHeader, label), 'selection returns to the main panel with ' + ref)
+      await until(() => focusIs(selectors.modelHeader), 'model header regains focus after saving ' + ref)
+      await until(() => findText(selectors.model, '选择推理强度'), 'main panel shows the trigger prompt after saving ' + ref)
+      await closeModelByKeyboard('selecting ' + ref)
+      await until(() => showsModel(ref), 'composer summary shows ' + ref)
+    }
+    const mutations = from => requests.slice(from).filter(({ method }) =>
+      ['model.switch', 'session.new', 'session.update', 'chat'].includes(method))
+    const openSavedChat = async title => {
+      await click('.thread-row', title)
+      await until(() => findText('.thread-row[aria-current="page"]', title), 'active session is ' + title)
+    }
+
+    window.setContentSize(1360, 880)
+    await until(() => evaluate(() => innerWidth >= 1200), 'wide model test viewport')
+    if (!await visible(selectors.sidebar)) {
+      await click(selectors.restore)
+      await until(() => visible(selectors.sidebar), 'sidebar opens for model sessions')
+    }
+    await openSavedChat(sessionTitle)
+    await until(() => findText('.conversation-content h3', reply), 'saved session transcript is ready')
+    await openDraft()
+    const draftAStart = requests.length
+    await selectModel(persistedDefault, 'Space')
+    assert.deepEqual(mutations(draftAStart), [{ method: 'model.switch', params: { model: persistedDefault } }],
+      'Changing model on draft A only persists the global default')
+    assert.equal(configuredDefault, persistedDefault)
+    const preferenceWrites = requests.length
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'draft has the range for the selected model')
+    await click(selectors.modelReset)
+    await until(async () => (await rangeState())?.value === 1, 'draft reset reads the Pro catalog’s middle stop')
+    await until(() => findText(selectors.modelLevel, '极高'), 'Pro catalog default uses the X-High label')
+    await focusRange()
+    await pressKey('End', 'End', 35)
+    await until(async () => (await rangeState())?.value === 2, 'draft explicitly selects Ultra')
+    await closeModelByKeyboard('draft reasoning preference')
+    await until(async () => /Ultra/.test(await modelSummary()), 'closed draft pill shows explicit Ultra')
+    assert.deepEqual(mutations(preferenceWrites), [{ method: 'model.switch', params: { model: proModel, reasoningLevel: 'ultra' } }],
+      'An unsent draft persists its per-model preference through the daemon')
+
+    // New Task reuses an active empty draft. Leave A before creating B.
+    await openSavedChat(sessionTitle)
+    await until(() => findText('.conversation-content h3', reply), 'saved session reloads before draft B')
+    await openDraft()
+    await until(() => showsModel(persistedDefault), 'independent draft B inherits the persisted default')
+    assert.match(await modelSummary(), /Ultra/, 'A new draft inherits the explicit preference for the same model')
+    assert.deepEqual(mutations(draftAStart).map(({ method }) => method), ['model.switch', 'model.switch'],
+      'Opening another draft does not write a preference')
+
+    const draftBStart = requests.length
+    const firstPrompt = '请验证新任务绑定的模型。'
+    await cdp('Input.insertText', { text: firstPrompt })
+    await until(() => evaluate(s => !document.querySelector(s).disabled, selectors.send), 'first prompt is ready to send')
+    await click(selectors.send)
+    await until(() => findText('.conversation-content p', modelReply), 'first turn renders fixture reply')
+    await until(() => requests.slice(draftBStart).some(({ method, params }) => method === 'session.get' && params.id === modelSessionId),
+      'first turn reloads the saved session')
+    const firstTurn = mutations(draftBStart)
+    assert.deepEqual(firstTurn.map(({ method }) => method), ['session.new', 'chat'])
+    assert.equal(firstTurn[0].params.modelRef, persistedDefault, 'First send explicitly binds the inherited model')
+    assert.equal(firstTurn[0].params.reasoningLevel, 'ultra', 'First send binds the inherited explicit reasoning preference')
+    assert.equal(firstTurn[1].params.sessionId, modelSessionId)
+    assert.equal(firstTurn[1].params.message, firstPrompt)
+    assert.equal(sessions.get(modelSessionId).header.modelRef, persistedDefault)
+
+    const startedSession = requests.length
+    await selectModel(startedModel, 'Enter')
+    assert.match(await modelSummary(), /低|Low/, 'Switching models binds the fast model’s own default')
+    assert.doesNotMatch(await modelSummary(), /极高|超高|X-High|Ultra/, 'The current UI does not report an unsupported tier')
+    const startedChanges = mutations(startedSession)
+    assert.deepEqual(startedChanges.map(({ method }) => method), ['session.update'], 'Started model selection is session-local')
+    assert.equal(startedChanges[0].params.id, modelSessionId)
+    assert.equal(startedChanges[0].params.modelRef, startedModel)
+    assert.equal(startedChanges[0].params.reasoningLevel, undefined, 'Runtime selects the target model default')
+    assert.equal(sessions.get(modelSessionId).header.reasoningLevel, 'low')
+    assert.equal(configuredDefault, persistedDefault)
+    await screenshot('26-started-session-model')
+    await openDraft()
+    await until(() => showsModel(persistedDefault), 'next draft keeps the persisted default')
+
+    const reloadStart = requests.length
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => requests.slice(reloadStart).some(({ method }) => method === 'model.catalog'), 'renderer reloads the daemon model catalog')
+    await until(() => findText('.thread-row', modelSessionTitle), 'reloaded renderer sees the started session')
+    await openSavedChat(modelSessionTitle)
+    await until(() => findText('.conversation-content p', modelReply), 'reloaded session restores its first turn')
+    await until(() => showsModel(startedModel), 'reloaded session retains its own model')
+    await openDraft()
+    await until(() => showsModel(persistedDefault), 'reloaded renderer restores the daemon default for new drafts')
+    assert.match(await modelSummary(), /Ultra/, 'Renderer reload restores the per-model Desktop reasoning preference')
+    assert.deepEqual(mutations(reloadStart), [], 'Reloading models and sessions needs no daemon writes')
+    await screenshot('27-reloaded-draft-model-default')
+    await click(selectors.model)
+    await until(() => visible(selectors.modelReset), 'draft reset control is available after reload')
+    const resetPreferenceAt = requests.length
+    await click(selectors.modelReset)
+    await until(async () => (await rangeState())?.value === 2, 'reset keeps the saved Pro request default')
+    await closeModelByKeyboard('draft default reset')
+    await openSavedChat(modelSessionTitle)
+    await openDraft()
+    await until(() => showsModel(persistedDefault), 'a separate draft inherits the pro model again')
+    assert.match(await modelSummary(), /Ultra/, 'Reset to the active default preserves the saved Ultra preference')
+    await click(selectors.model)
+    await until(async () => (await rangeState())?.value === 2, 'subsequent draft uses the saved Pro request default')
+    await closeModelByKeyboard('restored request default')
+    assert.deepEqual(mutations(resetPreferenceAt), [], 'Draft reset and reopening drafts need no daemon mutations')
+    console.log('PASS: draft model default, first-send binding, started session model, renderer reload, model focus restoration')
+  }
+
+  async function timelineAndReasoningScenario() {
+    const longSession = { ...saved, id: 'visual-timeline-session', title: '对话时间线验收' }
+    const prompt = index => '时间线验收回合 ' + String(index).padStart(2, '0')
+    const messages = Array.from({ length: 24 }, (_, i) => [
+      { role: 'user', text: prompt(i + 1) },
+      { role: 'assistant', text: '这是该回合的离线验收回复。\n\n' + '阅读该回合的定位结果。'.repeat(6) },
+    ]).flat()
+    sessions.set(longSession.id, { header: longSession, messages, global: false })
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText('.thread-row', longSession.title), 'long conversation appears in the sidebar')
+    await click('.thread-row', longSession.title)
+    const capsule = '.timeline-node-btn[data-kind="group"]'
+    const popover = '.timeline-popover-card'
+    const row = popover + ' .timeline-popover-row'
+    const targetPrompt = prompt(4)
+    await until(() => visible(capsule), 'long conversation renders grouped timeline markers')
+    const initialScroll = await evaluate(() => document.querySelector('.conversation-scroll').scrollTop)
+    await movePointer(capsule)
+    await until(() => evaluate((s, text) => [...document.querySelectorAll(s)].some(el => el.title === text), row, targetPrompt),
+      'hovering the first capsule reveals the exact fourth turn')
+    await screenshot('28-grouped-timeline-hover')
+    const targetRow = row + '[title="' + targetPrompt + '"]'
+    const turnId = await evaluate(s => document.querySelector(s).dataset.turnId, targetRow)
+    await movePointer(targetRow)
+    await click(targetRow)
+    const exactTurn = await evaluate(id => {
+      const scroll = document.querySelector('.conversation-scroll')
+      const turn = document.getElementById('message-' + id)
+      return { scrollTop: scroll.scrollTop, offset: turn?.getBoundingClientRect().top - scroll.getBoundingClientRect().top,
+        text: turn?.textContent, highlighted: turn?.classList.contains('target-highlight-flash') }
+    }, turnId)
+    assert.ok(exactTurn.text?.includes(targetPrompt) && exactTurn.highlighted, 'Selected row highlights the matching turn')
+    assert.ok(Math.abs(exactTurn.offset) <= 5 && Math.abs(exactTurn.scrollTop - initialScroll) > 50,
+      'Timeline places the exact selected turn at the scroll viewport top')
+    await until(async () => !(await visible(popover)), 'timeline card closes after selection')
+    await screenshot('29-grouped-timeline-exact-jump')
+
+    return longSession
+  }
+
+  async function reasoningPickerScenario(session) {
+    const within = (value, min, max, what) => assert.ok(value >= min && value <= max,
+      `${what}: ${value}, expected ${min}–${max}`)
+    const box = selector => evaluate(s => document.querySelector(s)?.getBoundingClientRect().toJSON(), selector)
+    const background = (selector, text) => evaluate((s, label) => {
+      const node = [...document.querySelectorAll(s)].find(el => !label || el.textContent.trim() === label)
+      return node && getComputedStyle(node).backgroundColor
+    }, selector, text)
+    const anchored = async () => {
+      await evaluate(async s => {
+        const panel = document.querySelector(s)
+        await new Promise(resolve => requestAnimationFrame(resolve))
+        await Promise.allSettled(panel.getAnimations().filter(animation =>
+          animation.effect?.getTiming().iterations !== Infinity).map(animation => animation.finished))
+      }, selectors.modelDialog)
+      const [panel, trigger, send] = await Promise.all([box(selectors.modelDialog), box(selectors.model), box(selectors.send)])
+      within(panel.width, 271.5, 284.5, 'Picker panel width')
+      within(Math.abs(panel.right - trigger.right), 0, 1.5, 'Picker right edge aligns with trigger')
+      within(trigger.top - panel.bottom, 7.5, 10.5, 'Picker gap above the trigger')
+      assert.ok(trigger.right <= send.left, 'Trigger sits left of Send')
+      return panel
+    }
+    const modelHeaderText = ref => evaluate((s, name) => {
+      const caption = document.querySelector(s)
+      return caption?.textContent.includes(name) && Number(getComputedStyle(caption).opacity) >= 0.95
+    }, selectors.modelCaption, modelName(ref))
+    const hint = () => findText(selectors.modelHeader + ' [role="status"]', '使用额度消耗更快')
+    const expectWrites = (from, ...levels) => {
+      const observed = reasoningWrites(from)
+      assert.deepEqual(observed.map(({ params }) => [params.id, params.reasoningLevel]),
+        levels.map(level => [session.id, level]), 'Writes commit exact reasoning levels to the selected session')
+    }
+    const waitForWireLevel = (from, level) => until(() => reasoningWrites(from).some(({ params }) =>
+      params.id === session.id && params.reasoningLevel === level), 'session persists ' + level)
+    const waitForValue = (index, message) => until(async () => (await rangeState())?.value === index, message)
+    const media = async motion => {
+      await cdp('Emulation.setEmulatedMedia', { features: [
+        { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: motion },
+      ] })
+      await colorMode('light', 'light')
+      await until(() => evaluate(value => matchMedia('(prefers-reduced-motion: reduce)').matches === (value === 'reduce'),
+        motion), 'Chromium applies the intended motion preference')
+    }
+    const trackEffects = () => evaluate((dialog, layer, dots) => {
+      const root = document.querySelector(dialog)
+      const animationList = root.getAnimations({ subtree: true })
+      const node = root.querySelector(layer)
+      return { starsOpacity: node ? Number(getComputedStyle(node).opacity) : 0,
+        visibleDots: [...root.querySelectorAll(dots)].filter(dot => Number(getComputedStyle(dot).opacity) > 0.1).length,
+        loops: animationList.filter(animation => animation.effect?.getTiming().iterations === Infinity &&
+          animation.playState === 'running').length }
+    }, selectors.modelDialog, selectors.sliderEffects, selectors.sliderDots)
+
+    await media('no-preference')
+    await movePointer(selectors.composer)
+    await until(() => showsModel(standardModel), 'timeline session composer shows its model')
+    assert.match(await modelSummary(), /高|High/, 'Closed pill summarizes both model and reasoning')
+    const idleTrigger = selectors.model + '[aria-expanded="false"]:not(:hover)'
+    const hoveredTrigger = selectors.model + '[aria-expanded="false"]:hover'
+    const expandedTrigger = selectors.model + '[aria-expanded="true"]:not(:hover)'
+    const transparent = 'rgba(0, 0, 0, 0)'
+    const highlight = 'rgb(229, 231, 235)'
+    await until(async () => await background(idleTrigger) === transparent, 'idle trigger is transparent')
+    await movePointer(selectors.model)
+    await until(async () => await background(hoveredTrigger) === highlight, 'hover highlights the closed trigger')
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'one click opens the main panel with the range')
+    await movePointer(selectors.composer)
+    await until(async () => await background(expandedTrigger) === highlight, 'reasoning panel keeps the trigger highlighted with pointer away')
+    await until(() => findText(selectors.model, '选择推理强度'), 'open pill displays only the reasoning prompt')
+    const main = await anchored()
+    const [header, reset, track] = await Promise.all([box(selectors.modelHeader), box(selectors.modelReset), box(selectors.sliderTrack)])
+    within(main.height, 115.5, 124.5, 'Main panel height')
+    within(Math.abs((header.left + header.width / 2) - (main.left + main.width / 2)), 0, 2, 'Two-line header centered in card')
+    within(main.right - reset.right, 11, 17, 'Reset right inset')
+    within(reset.top - main.top, 11, 17, 'Reset top inset')
+    within(reset.width, 26, 30, 'Reset hit area width')
+    within(reset.height, 26, 30, 'Reset hit area height')
+    within(track.height, 27, 29, 'Rail height')
+    within(track.left - main.left, 14, 19, 'Rail left inset')
+    within(main.right - track.right, 14, 19, 'Rail right inset')
+    within(track.top - header.bottom, 10, 17, 'Gap between header and rail')
+    assert.equal((await rangeState()).max, 4, 'Range exposes precisely the fixture model’s five supported stops')
+    assert.equal(await evaluate(s => document.querySelectorAll(s).length, selectors.sliderDots), 5)
+    const beforeHover = await background(selectors.modelHeader)
+    await movePointer(selectors.modelHeader)
+    await until(async () => (await background(selectors.modelHeader)) !== beforeHover, 'hover visibly shades the shared two-line button')
+    assert.equal(await evaluate((s, model) => {
+      const header = document.querySelector(s)
+      const compact = text => text.trim()
+      const textRects = [...header.querySelectorAll('*')].filter(el => el.children.length === 0 &&
+        (compact(el.textContent) === model || /^(高|High)$/.test(compact(el.textContent))))
+        .map(el => el.getBoundingClientRect())
+      const outer = header.getBoundingClientRect()
+      return textRects.length === 2 && textRects[0].bottom <= textRects[1].top + 1 && textRects.every(rect =>
+        rect.left > outer.left && rect.right < outer.right && rect.top >= outer.top && rect.bottom <= outer.bottom)
+    }, selectors.modelHeader, modelName(standardModel)), true, 'One rounded hover target encloses the tier and model on separate lines')
+    await screenshot('31-reasoning-overview')
+
+    await click(selectors.modelHeader)
+    await until(() => focusIs(selectedOption, modelName(standardModel)), 'nested picker initially focuses selected model')
+    await until(async () => await background(expandedTrigger) === highlight, 'model list keeps the trigger highlighted with pointer away')
+    const nested = await anchored()
+    within(Math.abs(main.width - nested.width), 0, 1, 'Nested picker shares the main panel width')
+    within(Math.abs(main.bottom - nested.bottom), 0, 1, 'Nested picker opens upward from the same bottom edge')
+    assert.ok(nested.height > main.height && nested.height <= 325, 'Nested picker expands into a capped-height list')
+    assert.ok(await evaluate(s => {
+      const list = document.querySelector(s)
+      return list.scrollHeight > list.clientHeight && /auto|scroll/.test(getComputedStyle(list).overflowY)
+    }, selectors.modelList), 'Long model catalog scrolls inside the panel')
+    assert.ok(await evaluate(s => {
+      const row = document.querySelector(s)
+      const check = row.querySelector('.model-option-check, .lucide-check')
+      return check && check.getBoundingClientRect().left > row.getBoundingClientRect().left + row.clientWidth / 2
+    }, selectedOption), 'Selected row shows a check at the trailing edge')
+    assert.match(await modelSummary(), new RegExp(modelName(standardModel)), 'Nested list restores the trigger model summary')
+    const tipFor = async (ref) => {
+      await until(() => findText(selectors.modelIdTip, modelId(ref)), 'raw ID tooltip for ' + ref)
+      const [row, tooltip] = await evaluate((option, tip, name, id) => [
+        [...document.querySelectorAll(option)].find(el => el.textContent.trim() === name)?.getBoundingClientRect().toJSON(),
+        [...document.querySelectorAll(tip)].find(el => el.textContent.trim() === id)?.getBoundingClientRect().toJSON(),
+      ], pickerOption, selectors.modelIdTip, modelName(ref), modelId(ref))
+      within(nested.left - tooltip.right, 8, 14, 'Tooltip gap left of the panel')
+      within(Math.abs(row.top + row.height / 2 - (tooltip.top + tooltip.height / 2)), 0, 2, 'Tooltip aligns to the row center')
+      within(row.height, 33, 37, 'Model row height')
+      assert.match(await background(selectors.modelIdTip, modelId(ref)), /rgb\((?:2[0-9]|3[0-9]),/, 'Raw ID tooltip has a dark background')
+    }
+    const idle = await background(pickerOption, modelName(proModel))
+    await movePointer(pickerOption, modelName(proModel))
+    await tipFor(proModel)
+    await until(async () => (await background(pickerOption, modelName(proModel))) !== idle, 'hover visibly highlights the pointed model row')
+    assert.equal(await evaluate(s => document.querySelector(s).matches(':focus-visible'), selectedOption), false,
+      'Mouse entry focuses the selected model without a keyboard-only ring')
+    await screenshot('32-reasoning-model-list-with-id-mouse')
+    await movePointer(selectors.composer)
+    await pressKey('ArrowDown', 'ArrowDown', 40)
+    await pressKey('ArrowUp', 'ArrowUp', 38)
+    await until(() => focusIs(selectedOption, modelName(standardModel)), 'arrow keys return to the focused model')
+    await tipFor(standardModel)
+    await pressEscape()
+    await until(() => focusIs(selectors.modelHeader), 'Escape from list restores focus to the model header')
+    await until(async () => !await visible(selectors.modelList), 'First Escape closes only the nested list')
+    await pressKey('Enter', 'Enter', 13)
+    await until(() => focusIs(selectedOption), 'Enter reopens the nested picker and focuses the selection')
+    await click(selectors.modelBack)
+    await until(() => focusIs(selectors.modelHeader), 'Back button restores header focus too')
+    await closeModelByKeyboard('nested model picker')
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'reopen main panel before outside click')
+    await click(selectors.composer)
+    await until(async () => !await visible(selectors.modelDialog), 'outside pointer closes the entire picker')
+    assert.ok(await focusIs(selectors.composer), 'Outside click keeps focus on its target')
+    await until(async () => await background(idleTrigger) === transparent, 'closing restores the transparent trigger')
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'reopen main panel to test trigger toggle')
+    await click(selectors.model)
+    await until(async () => !await visible(selectors.modelDialog), 'Clicking the open trigger toggles the panel closed')
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'reopen main panel for range interactions')
+
+    activeScenario = 'slider keyboard and drag previews'
+    await tabTo(selectors.range, 'native reasoning range')
+    const keyboard = requests.length
+    await pressKey('ArrowRight', 'ArrowRight', 39)
+    await waitForValue(3, 'ArrowRight moves from High to X-High')
+    assert.match((await rangeState()).label, /X-High|极高|超高/, 'range announces X-High')
+    await until(() => findText(selectors.modelLevel, '极高'), 'main header uses the same X-High label as the closed trigger')
+    assert.ok(await focusIs(selectors.range), 'keyboard adjustment retains range focus')
+    await waitForWireLevel(keyboard, 'xhigh')
+    expectWrites(keyboard, 'xhigh')
+    assert.equal((await trackEffects()).loops, 0, 'Non-Ultra has no continuous effects')
+    assert.equal((await trackEffects()).visibleDots, 5, 'Non-Ultra preserves all five legible detents')
+    const xHighFill = await evaluate(s => getComputedStyle(document.querySelector(s)).backgroundImage, selectors.sliderFill)
+    assert.match(xHighFill, /36, 142, 255.*92, 182, 255/, 'X-High renders the reference blue gradient')
+    await screenshot('30-native-reasoning-range')
+    await click(selectors.model)
+    await until(async () => !await visible(selectors.modelDialog), 'close the keyboard-focused range before mouse interaction')
+    await click(selectors.model)
+    await waitForValue(3, 'mouse opens the picker with the saved X-High value')
+    await until(() => evaluate((card, header) => [document.querySelector(card), document.querySelector(header)?.parentElement]
+      .every(el => el && Number(getComputedStyle(el).opacity) >= 0.99), selectors.modelDialog, selectors.modelHeader),
+    'picker opening fade finishes before the live drag capture')
+    await anchored()
+
+    const detents = await evaluate(s => [...document.querySelectorAll(s)].map(el => {
+      const b = el.getBoundingClientRect()
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2 }
+    }), selectors.sliderDots)
+    const [xHigh, ultra] = detents.slice(-2)
+    const preview = { x: xHigh.x + 0.72 * (ultra.x - xHigh.x), y: ultra.y }
+    const mouse = (type, point) => cdp('Input.dispatchMouseEvent', { type, ...point, button: type === 'mouseMoved' ? 'none' : 'left',
+      buttons: type === 'mouseReleased' ? 0 : 1, ...(type === 'mouseMoved' ? {} : { clickCount: 1 }) })
+    const originalThumb = await box(selectors.sliderThumb)
+    within(originalThumb.width, 25.5, 28.5, 'Idle thumb diameter')
+    const dragging = requests.length
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...xHigh })
+    assert.ok(await evaluate((point, selector) => document.elementFromPoint(point.x, point.y)?.matches(selector),
+      xHigh, selectors.range), 'The range receives the pointer at the X-High detent')
+    await mouse('mousePressed', xHigh)
+    await until(() => visible(selectors.sliderDragging), 'mouse down begins slider pointer capture')
+    await mouse('mouseMoved', preview)
+    await waitForValue(4, 'drag crossing the final midpoint previews Ultra before release')
+    await until(hint, 'crossing into Ultra immediately displays the quota warning')
+    assert.ok(await visible(selectors.sliderBurst), 'Entering Ultra starts one transient burst')
+    await screenshot('34-reasoning-ultra-entry', { settle: false })
+    await until(async () => (await box(selectors.sliderThumb)).width > originalThumb.width * 1.12, 'active thumb expands')
+    const movingThumb = await box(selectors.sliderThumb)
+    within(Math.abs(movingThumb.left + movingThumb.width / 2 - preview.x), 0, 4, 'Thumb follows the pointer ahead of snap')
+    await until(() => findText(selectors.modelLevel, 'Ultra'), 'Ultra uses the same label while dragging')
+    const ultraFill = await evaluate(s => getComputedStyle(document.querySelector(s)).backgroundImage, selectors.sliderEffects)
+    assert.match(ultraFill, /30, 76, 232.*94, 92, 245.*182, 166, 252/, 'Ultra renders the blue-purple reference gradient')
+    expectWrites(dragging)
+    await mouse('mouseMoved', xHigh)
+    await waitForValue(3, 'canceling the Ultra preview still tracks X-High before release')
+    await until(() => modelHeaderText(standardModel), 'leaving Ultra immediately restores the model subtitle')
+    assert.equal(await hint(), false, 'leaving Ultra clears the warning')
+    await until(async () => {
+      const state = await trackEffects()
+      return state.loops === 0 && state.starsOpacity <= 0.05 && state.visibleDots === 5
+    }, 'exit fades the Ultra layers and restores all five detents')
+    expectWrites(dragging)
+    await mouse('mouseMoved', preview)
+    await waitForValue(4, 'drag can return to Ultra before committing')
+    await mouse('mouseReleased', preview)
+    await waitForWireLevel(dragging, 'ultra')
+    expectWrites(dragging, 'ultra')
+    await movePointer(selectors.composer)
+    await until(async () => Math.abs((await box(selectors.sliderThumb)).width - originalThumb.width) < 1,
+      'leaving the rail after release restores the idle thumb')
+    const snapped = await box(selectors.sliderThumb)
+    within(Math.abs(snapped.left + snapped.width / 2 - ultra.x), 0, 2, 'Release snaps thumb to the Ultra detent')
+    await until(() => modelHeaderText(standardModel), 'Ultra warning times out and restores model subtitle')
+    assert.equal(await visible(selectors.sliderBurst), false, 'Ultra burst ends after entering')
+    const particles = await evaluate(s => document.querySelectorAll(s).length, selectors.sliderStars)
+    within(particles, 10, 14, 'Visible design uses 10–14 Ultra star positions')
+    assert.ok(await visible(selectors.sliderSweep), 'Ultra steady state retains its sweep')
+    assert.ok((await trackEffects()).loops >= 2, 'Ultra has ongoing star and sweep animations')
+    assert.equal((await trackEffects()).visibleDots, 0, 'Ultra fades out the visible detents')
+    await screenshot('33-reasoning-ultra-steady')
+
+    activeScenario = 'slider touch and reduced motion'
+    const touching = requests.length
+    await cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
+    try {
+      await cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [ultra] })
+      await until(() => visible(selectors.sliderDragging), 'touch down begins slider pointer capture')
+      await cdp('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [xHigh] })
+      await waitForValue(3, 'touch drag previews X-High before finger lift')
+      expectWrites(touching)
+      await cdp('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await waitForWireLevel(touching, 'xhigh')
+      expectWrites(touching, 'xhigh')
+      await until(async () => (await trackEffects()).loops === 0, 'after touch exit X-High has no running Ultra effects')
+
+      const canceled = requests.length
+      await cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [xHigh] })
+      await until(() => visible(selectors.sliderDragging), 'second touch starts a fresh gesture')
+      await cdp('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [ultra] })
+      await waitForValue(4, 'second touch previews Ultra')
+      await until(hint, 'touch preview shows the Ultra quota hint')
+      expectWrites(canceled)
+      await cdp('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+      await waitForValue(3, 'touch cancellation returns to committed X-High')
+      await until(async () => !await visible(selectors.sliderDragging) && !await hint(),
+        'touch cancellation releases slider capture and clears the preview hint')
+      expectWrites(canceled)
+      assert.equal(session.reasoningLevel, 'xhigh', 'touch cancellation preserves the saved X-High value')
+    } finally {
+      await cdp('Emulation.setTouchEmulationEnabled', { enabled: false })
+    }
+
+    await media('reduce')
+    const reduced = requests.length
+    await focusRange()
+    await pressKey('Home', 'Home', 36)
+    await waitForValue(0, 'Home moves to the lowest stop')
+    await waitForWireLevel(reduced, 'low')
+    await pressKey('End', 'End', 35)
+    await waitForValue(4, 'End selects Ultra even with reduced motion')
+    await waitForWireLevel(reduced, 'ultra')
+    await until(hint, 'reduced motion preserves the Ultra quota feedback')
+    assert.equal((await trackEffects()).loops, 0, 'Reduced motion stops continuous animation')
+    assert.equal(await evaluate(s => getComputedStyle(document.querySelector(s)).backgroundImage, selectors.sliderEffects), ultraFill,
+      'Reduced motion retains the Ultra gradient')
+    expectWrites(reduced, 'low', 'ultra')
+    await movePointer(selectors.modelHeader)
+    await until(() => modelHeaderText(standardModel), 'hovering the Ultra header restores model entry ahead of its timeout')
+
+    const resetWrite = requests.length
+    await click(selectors.modelReset)
+    await waitForValue(1, 'reset goes to this model’s catalog default Medium')
+    await waitForWireLevel(resetWrite, 'medium')
+    expectWrites(resetWrite, 'medium')
+    assert.equal(await hint(), false, 'reset to Medium removes Ultra feedback')
+    const trackClick = requests.length
+    const high = detents[2]
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...high })
+    await mouse('mousePressed', high)
+    await waitForValue(2, 'pressing an unselected detent previews High')
+    expectWrites(trackClick)
+    await mouse('mouseReleased', high)
+    await waitForWireLevel(trackClick, 'high')
+    expectWrites(trackClick, 'high')
+
+    activeScenario = 'switching from a reasoning model to a model without reasoning'
+    const imageChange = requests.length
+    await click(selectors.modelHeader)
+    await until(() => visible(selectors.modelList), 'model list is still reachable after the reset')
+    await click(pickerOption, modelName(imageModel))
+    await until(() => requests.slice(imageChange).some(({ method, params }) => method === 'session.update' &&
+      params.id === session.id && params.modelRef === imageModel), 'image model is bound to the started session')
+    await until(async () => {
+      const range = await rangeState()
+      return range?.value === 0 && range.max === 1 && range.label === '自动'
+    }, 'model without ordinary reasoning offers Auto and Ultra')
+    assert.equal(sessions.get(session.id).header.reasoningLevel, 'auto')
+    if (await visible(selectors.modelDialog)) await closeModelByKeyboard('model without ordinary reasoning')
+    await until(async () => (await showsModel(imageModel)) && /自动/.test(await modelSummary()), 'image model summary shows Auto')
+    activeScenario = 'reopening picker for a model without reasoning'
+    await click(selectors.model)
+    await openModelList()
+    await until(() => focusIs(selectedOption, modelName(imageModel)), 'no-reasoning model still exposes model switching')
+    activeScenario = 'switching back to a reasoning model'
+    await click(pickerOption, modelName(standardModel))
+    await until(() => modelHeaderText(standardModel), 'picking a reasoning model returns to its main panel')
+    await until(() => visible(selectors.range), 'switching from no reasoning restores the native range')
+    await closeModelByKeyboard('model switching from no reasoning')
+    assert.equal(configuredDefault, proModel, 'Started session reasoning and model changes preserve the new-session default')
+    console.log('PASS: picker layout, raw model IDs and focus, draft/session scope, mouse/touch/keyboard commits, Ultra effects and reduced motion')
+  }
+
+  try {
+    nativeTheme.themeSource = 'light'
+    await window.loadURL('about:blank')
+    contents.debugger.attach('1.3')
+    await cdp('Page.enable')
+    console.log('Chromium debugger ready')
+    // Browser-level input and emulation leave the host Windows theme untouched.
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] })
+    await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+      localStorage.setItem('seekclaw-theme', 'light');
+      localStorage.setItem('seekclaw-sidebar-visible-v1', 'true');
+      localStorage.setItem('seekclaw-sidebar-expansion-v2', ${JSON.stringify(JSON.stringify({ projects: { 'visual-project': true }, tasks: true }))});
+    ` })
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    // Capturing the fixture and dispatching CDP input also work with a hidden window.
+    console.log('Desktop renderer loaded')
+    await until(() => findText('.thread-row', sessionTitle), 'fixture chat row')
+    await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
+    await colorMode('light', 'light')
+    await screenshot('01-wide-light-chat')
+    await layout('wide light chat', [selectors.composer, selectors.send, selectors.model, `${selectors.collapse}, ${selectors.restore}`])
+
+    await click(selectors.collapse)
+    await until(async () => !(await visible(selectors.sidebar)), 'sidebar collapsed')
+    await screenshot('02-wide-sidebar-collapsed')
+    await layout('wide collapsed', [selectors.composer, selectors.send, `${selectors.collapse}, ${selectors.restore}`])
+    await click(selectors.restore)
+    await until(() => visible(selectors.sidebar), 'sidebar restored')
+    await layout('wide sidebar restored', [selectors.composer, selectors.send, selectors.collapse])
+    await screenshot('03-wide-sidebar-restored')
+    activeScenario = 'settings footer and workbench navigation'
+    await settingsFooterScenario()
+    activeScenario = 'wide and narrow layout and picker smoke checks'
+
+    await click('button[aria-label="查看代码更改"]')
+    await until(() => findText('.diff-card-filename', 'desktop.ts'), 'fixture Git changes')
+    await screenshot('04-wide-work-panel')
+    await layout('wide work panel', [selectors.composer, selectors.send, 'button[aria-label="关闭 Git 面板"]'])
+    const overlap = await evaluate(() => document.querySelector('.workspace-main').getBoundingClientRect().right -
+      document.querySelector('.git-panel').getBoundingClientRect().left)
+    assert.ok(overlap <= 1, `Work panel covers ${overlap}px of the chat column`)
+    await click('button[aria-label="关闭 Git 面板"]')
+    await until(async () => !(await visible('.git-panel')), 'work panel closed')
+
+    await appMenuScenario('18-wide-application-menu')
+    await searchScenario()
+    await projectScenario()
+    activeScenario = 'Composer and project context usage'
+    await contextUsageScenario()
+    activeScenario = 'conversation browser'
+    await browserScenario()
+    activeScenario = 'wide and narrow layout and picker smoke checks'
+
+    await startNewTask()
+    await until(() => visible('.empty-state h1'), 'new-task welcome')
+    await until(() => focusIs(selectors.composer), 'new task focuses composer')
+    await screenshot('05-wide-light-empty')
+    assert.equal(await evaluate(s => document.querySelector(s).querySelector('svg, img') !== null, selectors.model),
+      false, 'Composer model trigger contains only text')
+    await welcome('wide light empty')
+    await welcomeProjectSelection()
+    await layout('wide light empty', [selectors.composer, selectors.send, selectors.model])
+
+    await click(selectors.model)
+    await openModelList()
+    await until(() => findText(pickerOption, modelName(fastModel)), 'model choice')
+    await screenshot('06-wide-model-menu')
+    await layout('model menu', [selectors.modelDialog, selectedOption])
+    await closeModelByKeyboard('wide model menu')
+
+    await click(selectors.settings)
+    await until(() => visible('.settings-content .settings-row'), 'general settings')
+    await screenshot('07-wide-light-settings')
+    await standaloneTop('wide settings', { inlineHeadingDrag: true })
+    await layout('general settings', [selectors.closeSettings, 'button[aria-label="外观"]'])
+    await click('button[aria-label="外观"]')
+    await click('button[title="深色模式"]')
+    await colorMode('dark', 'dark')
+    // Let the explicit color switch reach Electron's native compositor.
+    await delay(250)
+    const darkSettings = await screenshot('08-wide-dark-settings')
+    await settingsLegibility('wide dark settings', darkSettings)
+    await click(selectors.closeSettings)
+    await until(() => visible('.empty-state h1'), 'return to new-task welcome')
+    await screenshot('09-wide-dark-empty')
+    await welcome('wide dark empty')
+    await layout('wide dark empty', [selectors.composer, selectors.send, selectors.model])
+    await click('.thread-row', other.title)
+    await until(() => findText('.conversation-title strong', other.title), 'global conversation title')
+    await conversationProject(null)
+    await click('.thread-row', sessionTitle)
+    await until(() => findText('.conversation-content h3', reply), 'dark chat transcript')
+    assert.ok(!(await visible('.composer-project-btn')), 'Project selector is hidden once the task has messages')
+    await conversationProject(projectName)
+    await screenshot('10-wide-dark-chat')
+    await layout('wide dark chat', [selectors.composer, selectors.send, selectors.model])
+
+    window.setContentSize(760, 680)
+    await until(() => evaluate(() => innerWidth === 760), '760px native viewport')
+    if (await visible(selectors.sidebar)) {
+      await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
+      await until(async () => !(await visible(selectors.sidebar)), 'narrow sidebar collapsed')
+    }
+    await conversationProject(projectName)
+    await screenshot('11-narrow-dark-chat')
+    await layout('narrow dark chat', [selectors.composer, selectors.send, selectors.model, selectors.restore])
+    try {
+      await click(selectors.restore)
+    } catch (error) {
+      // Preserve the click failure but continue recording the other scenarios.
+      checks.push(`narrow sidebar restore: ${error.message}`)
+      await pressKey('b', 'KeyB', 66, process.platform === 'darwin' ? 4 : 2)
+    }
+    await until(() => visible(selectors.sidebar), 'narrow sidebar opened')
+    await screenshot('12-narrow-sidebar-open')
+    await layout('narrow sidebar open', [selectors.collapse])
+    if (await visible('button.sidebar-scrim')) {
+      await click('button.sidebar-scrim')
+      await until(async () => !(await visible('button.sidebar-scrim')), 'narrow sidebar scrim closed')
+    }
+    await startNewTask()
+    await until(() => visible('.empty-state h1'), 'narrow new-task welcome')
+    await screenshot('13-narrow-dark-empty')
+    await welcome('narrow dark empty')
+    await layout('narrow dark empty', [selectors.composer, selectors.send, selectors.model, `${selectors.collapse}, ${selectors.restore}`])
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: '离线输入与焦点检查' })
+    assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), '离线输入与焦点检查')
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, selectors.send), false)
+    await click(selectors.model)
+    await until(() => visible(selectors.modelDialog), 'narrow model menu')
+    await screenshot('14-narrow-model-menu')
+    await layout('narrow model menu', [selectors.modelDialog])
+    await closeModelByKeyboard('narrow model menu')
+    await click(selectors.model)
+    await openModelList()
+    await click(pickerOption, modelName(fastModel))
+    await until(() => evaluate((s, name) => document.querySelector(s)?.textContent.includes(name),
+      selectors.modelHeader, modelName(fastModel)), 'mouse selection returns to the main panel with the fast model')
+    await closeModelByKeyboard('narrow model selection')
+    await until(() => showsModel(fastModel), 'model selection updates the closed trigger')
+
+    if (!await visible(selectors.settings)) await click(selectors.restore)
+    await click(selectors.settings)
+    await until(() => visible('button[aria-label="外观"]'), 'narrow settings appearance navigation')
+    await click('button[aria-label="外观"]')
+    await click('button[title="跟随系统设置"]')
+    const systemLight = await colorMode('system', 'light')
+    const systemLightImage = await screenshot('15-narrow-system-light-settings')
+    await layout('narrow settings', ['button[title="跟随系统设置"]', selectors.closeSettings])
+    await standaloneTop('narrow settings', { inlineHeadingDrag: false })
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }, { name: 'prefers-reduced-motion', value: 'reduce' }] })
+    const systemDark = await colorMode('system', 'dark')
+    const systemDarkImage = await screenshot('16-narrow-system-dark-settings')
+    await settingsLegibility('narrow system dark settings', systemDarkImage)
+    assert.equal(systemLight.preference, false)
+    assert.equal(systemDark.preference, true)
+    const lightness = [panelLightness(systemLightImage), panelLightness(systemDarkImage)]
+    assert.ok(lightness[0] >= 180 && lightness[1] <= 100, `Rendered settings must switch palettes with the system: ${lightness}`)
+    await click(selectors.closeSettings)
+    await until(() => visible('.empty-state h1'), 'return to narrow new-task welcome')
+    await screenshot('17-narrow-system-dark-empty')
+    await welcome('narrow system dark empty')
+    await layout('narrow system dark empty', [selectors.composer, selectors.send])
+    if (await visible(selectors.sidebar)) {
+      await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
+      await until(async () => !(await visible(selectors.sidebar)), 'sidebar collapses for compact application navigation')
+    }
+    await appMenuScenario('24-narrow-application-menu', '归档任务')
+    const archivedBack = '.archived-nav-header ' + selectors.closeSettings
+    await until(() => visible(archivedBack), 'archived tasks opens')
+    await standaloneTop('narrow archived tasks', { inlineHeadingDrag: false, back: archivedBack })
+    await screenshot('25-narrow-archived-tasks')
+    await click(archivedBack)
+    await until(async () => !(await visible(archivedBack)), 'archived tasks returns to chat')
+    assert.ok(requests.some(({ method }) => method === 'session.get'), 'Saved chat must go through real preload')
+    assert.ok(requests.some(({ method, params }) => method === 'model.switch' && params?.model === models[1]), 'Model selection must reach fixture IPC')
+    activeScenario = 'model selection, draft preferences and session scope'
+    await modelSelectionScenario()
+    activeScenario = 'conversation timeline'
+    const longSession = await timelineAndReasoningScenario()
+    activeScenario = 'model/reasoning panel overview and list layout'
+    await reasoningPickerScenario(longSession)
+  } catch (error) {
+    await screenshot('failure').catch(() => {})
+    const screen = await evaluate(() => document.body.innerText.slice(0, 1800)).catch(() => '')
+    console.error('Fixture screen:', screen, '\nFixture errors:', { errors, unexpected, networkAttempts, checks, windowCloseRequests })
+    throw error
+  } finally {
+    window.destroy()
+  }
+  assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+  assert.deepEqual(windowCloseRequests, [], 'Fixture window received a close request')
+  console.log('PASS: renderer layouts, welcome content, hit testing, input and keyboard focus, theme, no network requests')
+  console.log('PASS: application menu, conversation search, create project, and conversation browser regressions')
+}

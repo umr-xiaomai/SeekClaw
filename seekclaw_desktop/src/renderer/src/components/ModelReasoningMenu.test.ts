@@ -2,6 +2,7 @@ import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it } from 'vitest'
 import ModelReasoningMenu from './ModelReasoningMenu.vue'
+import { effectiveReasoningLevel, supportedReasoningLevels } from '../model-reasoning'
 import { ReasoningLevel } from '../types'
 
 function renderModel(model: string, reasoningLevels?: ReasoningLevel[], reasoningLevel = ReasoningLevel.Max): Promise<string> {
@@ -18,7 +19,7 @@ describe('model reasoning menu labels', () => {
     ['  local/Qwen/Qwen3.5-397B-A17B  ', 'Qwen/Qwen3.5-397B-A17B'],
     ['gpt-5.4', 'gpt-5.4']
   ])('preserves the full model id in %s', async (reference, modelId) => {
-    const html = await renderModel(reference)
+    const html = await renderModel(reference, [ReasoningLevel.Max, ReasoningLevel.Ultra])
 
     expect(html).toContain(`>${modelId}</span>`)
     expect(html).toContain(`模型与强度：${modelId} (最大)`)
@@ -26,17 +27,43 @@ describe('model reasoning menu labels', () => {
     expect(html).not.toContain('最大强度 (Max)')
   })
 
-  it('shows the nearest supported level for a saved session level', async () => {
+  it('exposes the text-only composer trigger as a closed dialog control', async () => {
+    const html = await renderModel('openai/gpt-5.4')
+    const trigger = html.match(/<button[^>]*class="model-reasoning-trigger[^>]*>[\s\S]*?<\/button>/)?.[0]
+
+    expect(trigger).toContain('aria-haspopup="dialog"')
+    expect(trigger).toContain('aria-expanded="false"')
+    expect(trigger).not.toMatch(/<(?:svg|img|i)\b/)
+  })
+
+  it.each([
+    [ReasoningLevel.XHigh, '极高'],
+    [ReasoningLevel.Ultra, 'Ultra']
+  ])('uses the picker label for the closed %s trigger', async (level, label) => {
+    const html = await renderModel('fixture/team/aurora-pro', [ReasoningLevel.High, ReasoningLevel.XHigh, ReasoningLevel.Ultra], level)
+
+    expect(html).toContain(`模型与强度：team/aurora-pro (${label})`)
+    expect(html).toMatch(new RegExp(`class="trigger-reasoning-label"[^>]*>${label}</span>`))
+  })
+
+  it('uses an available level when a saved choice is unavailable', async () => {
     const html = await renderModel('gateway/model', [ReasoningLevel.Low, ReasoningLevel.High], ReasoningLevel.Medium)
 
     expect(html).toMatch(/class="trigger-reasoning-label"[^>]*>低<\/span>/)
   })
 
-  it('renders a model without a reasoning label when reasoning is unsupported', async () => {
-    const html = await renderModel('gateway/team/vision-model', [])
+  it('shows Auto for an unknown model and keeps Ultra selectable', async () => {
+    const html = await renderModel('gateway/team/vision-model')
+    expect(html).toContain('模型与强度：team/vision-model (自动)')
+    expect(supportedReasoningLevels()).toEqual([ReasoningLevel.Auto, ReasoningLevel.Ultra])
+    const ultra = await renderModel('gateway/team/vision-model', undefined, ReasoningLevel.Ultra)
+    expect(ultra).toContain('模型与强度：team/vision-model (Ultra)')
+  })
 
-    expect(html).toContain('>team/vision-model</span>')
-    expect(html).not.toContain('class="trigger-reasoning-label"')
+  it('uses the exact Runtime level order and the Runtime default for an obsolete level', () => {
+    const levels = [ReasoningLevel.Low, ReasoningLevel.XHigh, ReasoningLevel.Max, ReasoningLevel.Ultra]
+    expect(supportedReasoningLevels({ source: 'catalog', ordinaryLevels: levels.slice(0, -1), selectionLevels: levels })).toEqual(levels)
+    expect(effectiveReasoningLevel(ReasoningLevel.High, levels, ReasoningLevel.Max)).toBe(ReasoningLevel.Max)
   })
 
   it('keeps the unconfigured-model fallback', async () => {

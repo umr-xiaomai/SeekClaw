@@ -319,6 +319,222 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal("completed", (await manager.WaitAsync("parent", "child", 1000, CancellationToken.None))["status"]!.GetValue<string>());
     }
 
+    [Fact]
+    public async Task Ultra_FailoverRebuildsCommanderList_AndInvalidOverrideUsesActualMain()
+    {
+        var config = Config();
+        config.Config.Agent.Mode = "auto";
+        config.Config.Routing.Retry.MaxAttempts = 1;
+        config.Config.ReasoningPreferences["test/model"] = ReasoningLevel.Ultra;
+        config.Config.Providers[0].Models.Add(new ModelConfig { Id = "selected-only", SubAgentEnabled = true });
+        var actual = RoutingProvider("actual", new ModelConfig { Id = "primary" },
+            new ModelConfig { Id = "legacy" },
+            new ModelConfig { Id = "hidden", SubAgentEnabled = false },
+            new ModelConfig { Id = new string('z', 200), SubAgentEnabled = true });
+        actual.Models.AddRange(Enumerable.Range(0, 15).Select(i => new ModelConfig
+        {
+            Id = $"option-{i:00}", Alias = i == 0 ? "Quick reader" : null, SubAgentEnabled = true,
+        }));
+        config.Config.Providers.Add(actual);
+        config.Config.Routing.Fallback = ["actual/primary"];
+
+        var issued = false;
+        var factory = new ScriptedFactory((_, request, _) =>
+        {
+            if (request.Provider.Id == "test") throw new LlmException("Selected route is temporarily unavailable", 503);
+            if (!request.System!.Contains("# Commander mode", StringComparison.Ordinal))
+                return Task.FromResult(new LlmCompletion { Text = "Child findings", FinishReason = "stop" });
+            if (issued) return Task.FromResult(new LlmCompletion { Text = "Parent report", FinishReason = "stop" });
+            issued = true;
+            return Task.FromResult(new LlmCompletion
+            {
+                ToolCalls = [new ToolCallRequest("delegation", "invoke_subagent",
+                    """{"role":"researcher","task":"Review the parser","model":"test/selected-only"}""")],
+            });
+        });
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var result = await runtime.Agent.RunTurnAsync(parent, runtime.Workspace, "Review the code", CancellationToken.None);
+
+        Assert.Null(result.Error);
+        Assert.Equal("Parent report", result.Text);
+        var selectedRequest = factory.Requests.First(request => request.Provider.Id == "test");
+        Assert.Contains("test/selected-only", selectedRequest.System);
+        var actualRequest = factory.Requests.First(request => request.Provider.Id == "actual");
+        Assert.Equal(ReasoningLevel.Ultra, actualRequest.ReasoningLevel);
+        Assert.Contains("bulk file reading", actualRequest.System);
+        Assert.Contains("actual/option-00 (Quick reader)", actualRequest.System);
+        Assert.Equal(12, actualRequest.System!.Split('\n').Count(line => line.StartsWith("- actual/option-", StringComparison.Ordinal)));
+        Assert.DoesNotContain("actual/option-12", actualRequest.System);
+        Assert.DoesNotContain("test/selected-only", actualRequest.System);
+        Assert.DoesNotContain("actual/legacy", actualRequest.System);
+        Assert.DoesNotContain("actual/hidden", actualRequest.System);
+        Assert.DoesNotContain(new string('z', 200), actualRequest.System);
+        var child = Assert.Single(factory.Requests, request => request.ReasoningLevel != ReasoningLevel.Ultra);
+        Assert.Equal("actual", child.Provider.Id);
+        Assert.Equal("primary", child.Model.Id);
+        Assert.Equal(ReasoningLevel.Auto, child.ReasoningLevel);
+        Assert.DoesNotContain("# Commander mode", child.System);
+        Assert.DoesNotContain(child.Tools, tool => tool.Name is "invoke_subagent" or "subagent");
+        Assert.Equal("actual/primary", Assert.Single(runtime.SubAgentTasks.List(parent.Header.Id))!["model"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Ultra_UsesDirectoryDefaultAndPinsChild_WhenTargetRequestFails()
+    {
+        var config = Config();
+        config.Config.Routing.Retry.MaxAttempts = 1;
+        config.Config.Providers[0].Models.Add(new ModelConfig { Id = "alternative", Alias = "quick", SubAgentEnabled = true,
+            Capabilities = new ModelCapabilities { DefaultReasoningLevel = ReasoningLevel.Ultra },
+            CatalogCapabilities = new ModelCatalogCapabilities
+            {
+                SupportedReasoningLevels = [ReasoningLevel.Low, ReasoningLevel.Medium, ReasoningLevel.Max],
+                DefaultReasoningLevel = ReasoningLevel.Low,
+            },
+        });
+        config.Config.ReasoningPreferences["test/alternative"] = ReasoningLevel.Max;
+        config.Config.Providers.Add(RoutingProvider("failover", new ModelConfig { Id = "available" }));
+        config.Config.Routing.Fallback = ["failover/available"];
+        var factory = new ScriptedFactory((_, request, _) => request.Model.Id == "alternative"
+            ? throw new LlmException("Child endpoint timed out", 503)
+            : Task.FromResult(new LlmCompletion { Text = "unexpected", FinishReason = "stop" }));
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var context = Context(runtime, parent, invokedModel: runtime.Models.Resolve("test/model"), reasoning: ReasoningLevel.Ultra);
+        var task = await runtime.SubAgentRunner.StartAsync(new SubAgentTaskRequest("researcher", "Analyze parser", "quick"),
+            context, CancellationToken.None);
+        var record = await Finished(runtime, parent.Header.Id, task["id"]!.GetValue<string>());
+        Assert.Equal("failed", record["status"]!.GetValue<string>());
+        Assert.Equal("test/alternative", record["model"]!.GetValue<string>());
+        var attempt = Assert.Single(factory.Requests);
+        Assert.Equal("alternative", attempt.Model.Id);
+        Assert.Equal(ReasoningLevel.Low, attempt.ReasoningLevel);
+        Assert.DoesNotContain("# Commander mode", attempt.System);
+    }
+
+    [Theory]
+    [InlineData("other/vendor/legacy", ReasoningLevel.High, "other/vendor/legacy")]
+    [InlineData("other/vendor/legacy", ReasoningLevel.Ultra, "test/model")]
+    [InlineData("other/disabled", ReasoningLevel.High, "test/model")]
+    [InlineData("off/legacy", ReasoningLevel.High, "test/model")]
+    [InlineData("other/missing", ReasoningLevel.High, "test/model")]
+    [InlineData("ambiguous", ReasoningLevel.Ultra, "test/model")]
+    public async Task Delegation_ValidatesTargetAndRecordsActualModelThroughContinuation(
+        string target, ReasoningLevel reasoning, string expected)
+    {
+        var config = Config();
+        config.Config.Providers[0].Models.AddRange([
+            new ModelConfig { Id = "one", Alias = "ambiguous", SubAgentEnabled = true },
+            new ModelConfig { Id = "two", Alias = "ambiguous", SubAgentEnabled = true },
+        ]);
+        config.Config.Providers.Add(RoutingProvider("other", new ModelConfig { Id = "vendor/legacy" },
+            new ModelConfig { Id = "disabled", SubAgentEnabled = false },
+            new ModelConfig { Id = "different-model", Alias = "disabled" }));
+        var disabledProvider = RoutingProvider("off", new ModelConfig { Id = "legacy", SubAgentEnabled = true });
+        disabledProvider.Enabled = false;
+        config.Config.Providers.Add(disabledProvider);
+        var factory = new ScriptedFactory((_, _, _) => Task.FromResult(new LlmCompletion { Text = "Done", FinishReason = "stop" }));
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var context = Context(runtime, parent, invokedModel: runtime.Models.Resolve("test/model"), reasoning: reasoning);
+        var task = await runtime.SubAgentRunner.StartAsync(new SubAgentTaskRequest("researcher", "Review source", target),
+            context, CancellationToken.None);
+        var id = task["id"]!.GetValue<string>();
+        Assert.Equal(expected, (await Finished(runtime, parent.Header.Id, id))["model"]!.GetValue<string>());
+        await runtime.SubAgentRunner.SendAsync(id, "Check another path", context, CancellationToken.None, target);
+        var record = await Finished(runtime, parent.Header.Id, id);
+        Assert.Equal("completed", record["status"]!.GetValue<string>());
+        Assert.Equal(expected, record["model"]!.GetValue<string>());
+        Assert.Equal(new[] { expected, expected }, factory.Requests.Select(request => $"{request.Provider.Id}/{request.Model.Id}"));
+    }
+
+    [Fact]
+    public async Task Ultra_NoToolCapability_KeepsCommanderInstructionsButCannotDelegate()
+    {
+        var config = Config();
+        config.Config.Providers[0].Models[0].Capabilities.ToolCalling = false;
+        config.Config.Providers[0].Models.Add(new ModelConfig { Id = "option", SubAgentEnabled = true });
+        var factory = new ScriptedFactory((index, _, _) => Task.FromResult(index == 1
+            ? new LlmCompletion { ToolCalls = [new ToolCallRequest("denied", "subagent",
+                """{"action":"spawn","task":"Read the source"}""")] }
+            : new LlmCompletion { Text = "Done", FinishReason = "stop" }));
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var result = await runtime.Agent.RunTurnAsync(parent, runtime.Workspace, "Review the source", CancellationToken.None,
+            reasoningLevel: ReasoningLevel.Ultra);
+        Assert.Null(result.Error);
+        Assert.Empty(runtime.SubAgentTasks.List(parent.Header.Id));
+        Assert.All(factory.Requests, request =>
+        {
+            Assert.Contains("# Commander mode", request.System);
+            Assert.DoesNotContain("Optional child model IDs", request.System);
+            Assert.Empty(request.Tools);
+        });
+    }
+
+    [Fact]
+    public async Task Ultra_FollowupRevalidatesPreviouslyEligibleModel_AndUsesActualMainWhenDisabled()
+    {
+        var config = Config();
+        var model = new ModelConfig { Id = "temporary", SubAgentEnabled = true };
+        config.Config.Providers[0].Models.Add(model);
+        var factory = new ScriptedFactory((_, _, _) => Task.FromResult(new LlmCompletion { Text = "Done", FinishReason = "stop" }));
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var context = Context(runtime, parent, invokedModel: runtime.Models.Resolve("test/model"), reasoning: ReasoningLevel.Ultra);
+        var task = await runtime.SubAgentRunner.StartAsync(new SubAgentTaskRequest("researcher", "Inspect source", "test/temporary"),
+            context, CancellationToken.None);
+        var id = task["id"]!.GetValue<string>();
+        Assert.Equal("test/temporary", (await Finished(runtime, parent.Header.Id, id))["model"]!.GetValue<string>());
+
+        model.SubAgentEnabled = false;
+        await runtime.SubAgentRunner.SendAsync(id, "Continue reviewing", context, CancellationToken.None);
+        var record = await Finished(runtime, parent.Header.Id, id);
+        Assert.Equal("completed", record["status"]!.GetValue<string>());
+        Assert.Equal("test/model", record["model"]!.GetValue<string>());
+        Assert.Equal(new[] { "temporary", "model" }, factory.Requests.Select(request => request.Model.Id));
+    }
+
+    [Fact]
+    public async Task OrdinaryChild_RecordsSuccessfulFailoverAndRejectsFurtherDelegation()
+    {
+        var config = Config();
+        config.Config.Routing.Retry.MaxAttempts = 1;
+        config.Config.Providers.Add(RoutingProvider("other", new ModelConfig { Id = "candidate" }));
+        config.Config.Providers.Add(RoutingProvider("last", new ModelConfig { Id = "worker" }));
+        config.Config.Routing.Fallback = ["last/worker"];
+        var delegated = false;
+        var factory = new ScriptedFactory((_, request, _) =>
+        {
+            if (request.Provider.Id == "other") throw new LlmException("Child route unavailable", 503);
+            if (delegated) return Task.FromResult(new LlmCompletion { Text = "Done", FinishReason = "stop" });
+            delegated = true;
+            return Task.FromResult(new LlmCompletion
+            {
+                ToolCalls = [new ToolCallRequest("recursive", "subagent",
+                    """{"action":"spawn","task":"Spawn another child"}""")],
+            });
+        });
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var context = Context(runtime, parent, invokedModel: runtime.Models.Resolve("test/model"));
+        var task = await runtime.SubAgentRunner.StartAsync(new SubAgentTaskRequest("general", "Review source", "other/candidate"),
+            context, CancellationToken.None);
+        var record = await Finished(runtime, parent.Header.Id, task["id"]!.GetValue<string>());
+        Assert.Equal("completed", record["status"]!.GetValue<string>());
+        Assert.Equal("last/worker", record["model"]!.GetValue<string>());
+        var childId = record["sessionId"]!.GetValue<string>();
+        Assert.Empty(runtime.SubAgentTasks.List(childId));
+        var transcript = runtime.Sessions.Load(runtime.Workspace, childId)!;
+        Assert.Contains(transcript.Messages, message => message.Role == ChatRole.Tool && !message.ToolSuccess
+            && message.Text.Contains("Unknown tool: subagent", StringComparison.Ordinal));
+    }
+
+    private static ProviderConfig RoutingProvider(string id, params ModelConfig[] models) => new()
+    {
+        Id = id, Kind = "openai", BaseUrl = $"https://{id}.invalid/v1", Models = [.. models],
+    };
+
     private ConfigStore Config()
     {
         var config = new ConfigStore(Path.Combine(_root, "config.json"), Path.Combine(_root, "state.json"));
@@ -345,10 +561,12 @@ public sealed class SubAgentCollaborationTests : IDisposable
         });
     }
 
-    private static ToolContext Context(SeekClawRuntime runtime, AgentSession parent, bool networkEnabled = true, IToolApprovalGate? approval = null) => new()
+    private static ToolContext Context(SeekClawRuntime runtime, AgentSession parent, bool networkEnabled = true,
+        IToolApprovalGate? approval = null, ModelInfo? invokedModel = null, ReasoningLevel reasoning = ReasoningLevel.Auto) => new()
     {
         Workspace = runtime.Workspace, SessionWorkspace = runtime.Workspace, Events = runtime.Events, Agent = runtime.ConfigStore.Config.Agent,
-        SessionId = parent.Header.Id, Owner = parent.Header.Id, NetworkEnabled = networkEnabled, ApprovalGate = approval
+        SessionId = parent.Header.Id, Owner = parent.Header.Id, NetworkEnabled = networkEnabled, ApprovalGate = approval,
+        InvokedModel = invokedModel, ReasoningSelection = reasoning,
     };
 
     private static async Task<JsonObject> Finished(SeekClawRuntime runtime, string parent, string id)

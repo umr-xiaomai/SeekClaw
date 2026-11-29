@@ -1,19 +1,18 @@
 <script setup lang="ts">
 import {
   Activity,
+  Archive,
   ArrowLeft,
   Blocks,
   Bot,
+  CalendarClock,
   Check,
   ChevronRight,
-  Circle,
-  Clock,
   Copy,
   Eye,
   EyeOff,
   Folder,
   FolderOpen,
-  Gauge,
   Globe,
   Globe2,
   GripVertical,
@@ -40,7 +39,6 @@ import {
   Wifi,
   Wrench,
   X,
-  Zap,
   ZoomIn,
   ZoomOut
 } from "@lucide/vue"
@@ -67,8 +65,13 @@ import {
 } from './memory-groups'
 import type { ProjectItem } from '../types'
 import TwoPaneLayout from './TwoPaneLayout.vue'
-import UsageTrendChart, { type TimelinePoint } from './UsageTrendChart.vue'
-import UsageModelBarChart from './UsageModelBarChart.vue'
+import UsageDashboard from './UsageDashboard.vue'
+import type {
+  UsageDailyAggregate,
+  UsageDashboardData,
+  UsageDashboardQuery,
+  UsageModelAggregate
+} from '../../../shared/usage-dashboard'
 import type { WebServerConfig, WebServerHost, WebServerStatus } from '@shared/web-server'
 import type { SshConnectionInfo, SshTestResult } from '../../../shared/ssh'
 import { renderQrData } from '../qr-svg'
@@ -119,6 +122,8 @@ interface ModelInfo {
   alias?: string
   contextWindow: number
   maxOutput: number
+  contextWindowSource?: string
+  maxOutputSource?: string
   tags: string[]
   capabilities: Record<string, boolean | string>
 }
@@ -134,16 +139,7 @@ interface SkillInfo {
   scope: 'workspace' | 'global'
 }
 
-interface HealthCheck {
-  name: string
-  ok: boolean
-  detail: string
-  kind: 'runtime' | 'provider'
-}
-
-interface UsageInfo {
-  provider: string
-  model: string
+interface LegacyUsageCounts {
   calls: number
   failures: number
   inputTokens: number
@@ -153,7 +149,16 @@ interface UsageInfo {
   outputTokens: number
   totalTokens?: number
   avgLatencyMs: number
+}
+
+interface LegacyUsageAggregate extends LegacyUsageCounts {
+  provider: string
+  model: string
   successRate: number
+}
+
+interface LegacyUsageDay extends LegacyUsageCounts {
+  date: string
 }
 
 interface CrossSessionMemoryInfo {
@@ -172,6 +177,7 @@ const props = defineProps<{
   fontFamily?: string
   monoFontFamily?: string
   zoomFactor?: number
+  showSessionStats: boolean
   daemonConnected: boolean
   initialSection?: SettingsSection
   workspacePath?: string
@@ -185,7 +191,9 @@ const emit = defineEmits<{
   changeFontFamily: [font: string]
   changeMonoFontFamily: [font: string]
   changeZoomFactor: [factor: number]
+  changeShowSessionStats: [visible: boolean]
   openWorkspace: []
+  openWorkspacePage: [page: (typeof workspacePages)[number]['id'], returnSection: SettingsSection]
   runtimeChanged: []
   sshChanged: []
 }>()
@@ -207,12 +215,27 @@ const providers = ref<ProviderInfo[]>([])
 const models = ref<ModelInfo[]>([])
 const mcpServers = ref<McpServerInfo[]>([])
 const skills = ref<SkillInfo[]>([])
-const checks = ref<HealthCheck[]>([])
-const usage = ref<UsageInfo[]>([])
-const usageDays = ref<number>(14)
-const timeline = ref<TimelinePoint[]>([])
+const LEGACY_USAGE_DAYS = 90
+const usageDashboard = ref<UsageDashboardData>({ records: [], aggregates: [], days: [], requestCount: 0 })
+const usageQuery = ref<UsageDashboardQuery>({})
+const loadedUsageQuery = ref<UsageDashboardQuery>({})
+const usageFiltersMatch = computed(() =>
+  (loadedUsageQuery.value.status ?? 'all') === (usageQuery.value.status ?? 'all') &&
+  loadedUsageQuery.value.date === usageQuery.value.date)
+// Keep summaries during a query change and show log rows only for the selected page and filters.
+const usageRecords = computed(() => {
+  const loaded = loadedUsageQuery.value
+  const current = usageQuery.value
+  const samePage = (loaded.page ?? 1) === (current.page ?? 1) &&
+    (loaded.pageSize ?? 50) === (current.pageSize ?? 50)
+  return usageFiltersMatch.value && samePage ? usageDashboard.value.records : []
+})
+const usageRequestCount = computed(() =>
+  usageFiltersMatch.value ? usageDashboard.value.requestCount : 0)
+const requestLogsAvailable = Boolean(window.seekclaw?.usage?.dashboard)
 const usageLoading = ref(false)
-const diagnosticsChecking = ref(false)
+const usageError = ref<string>()
+const diagnosticsActive = computed(() => props.open && props.page !== 'extensions' && section.value === 'diagnostics')
 let usageFetchSequence = 0
 const selectedModel = ref('')
 const providerEditorOpen = ref(false)
@@ -231,50 +254,9 @@ const activeModel = computed(() => models.value.find((model) => model.active))
 const modelOptions = computed(() => models.value.map((model) => ({
   value: model.ref,
   label: model.ref,
-  description: `${model.contextWindow.toLocaleString()} 上下文 · ${model.provider}`,
+  description: `${model.contextWindow.toLocaleString()} 上下文${model.contextWindowSource === 'estimate' ? '（估算值）' : ''} · ${model.provider}`,
   disabled: !model.providerEnabled
 })))
-
-const totalUsage = computed(() => {
-  let calls = 0
-  let failures = 0
-  let tokens = 0
-  let cachedTokens = 0
-  let totalLatency = 0
-
-  for (const item of usage.value) {
-    calls += item.calls
-    failures += item.failures
-    const itemInput = promptInputTokens(item)
-    tokens += itemInput + item.outputTokens
-    cachedTokens += item.cachedInputTokens ?? 0
-    totalLatency += item.avgLatencyMs * item.calls
-  }
-
-  const successRate = calls > 0 ? (calls - failures) / calls : 1.0
-  const cacheEfficiency = tokens > 0 ? Math.min(100, Math.round((cachedTokens / tokens) * 100)) : 0
-  const avgLatencyMs = calls > 0 ? Math.round(totalLatency / calls) : 0
-
-  return {
-    calls,
-    failures,
-    tokens,
-    cachedTokens,
-    successRate,
-    cacheEfficiency,
-    avgLatencyMs
-  }
-})
-
-function promptInputTokens(item: UsageInfo): number {
-  return item.totalInputTokens && item.totalInputTokens > 0 ? item.totalInputTokens : item.inputTokens
-}
-
-function cacheHitRate(item: UsageInfo): number {
-  const cached = item.cachedInputTokens ?? 0
-  const total = promptInputTokens(item)
-  return total > 0 ? Math.min(100, Math.round(cached / total * 100)) : 0
-}
 
 const sections: Array<{ id: SettingsSection; label: string; icon: typeof Settings2 }> = [
   { id: 'general', label: '常规', icon: Settings2 },
@@ -287,6 +269,12 @@ const sections: Array<{ id: SettingsSection; label: string; icon: typeof Setting
   { id: 'remote', label: '局域网访问', icon: Wifi },
   { id: 'advanced', label: '高级设置', icon: SlidersHorizontal }
 ]
+
+const workspacePages = [
+  { id: 'customization', label: '自定义', icon: SlidersHorizontal },
+  { id: 'scheduled', label: '计划任务', icon: CalendarClock },
+  { id: 'archived', label: '归档任务', icon: Archive }
+] as const
 
 // --- SSH Connections State & Logic ---
 const sshConnections = ref<SshConnectionInfo[]>([])
@@ -493,7 +481,7 @@ async function copyWebValue(text: string, key: string, message: string): Promise
 
 // --- Appearance Section State & Logic ---
 const presetColors = [
-  { value: 'default', label: '默认蓝', hex: '#007acc' },
+  { value: 'default', label: '跟随主题', hex: 'var(--text)' },
   { value: '#7c3aed', label: '极光紫', hex: '#7c3aed' },
   { value: '#0284c7', label: '天穹蓝', hex: '#0284c7' },
   { value: '#10b981', label: '翡翠绿', hex: '#10b981' },
@@ -509,11 +497,22 @@ const isCustomColor = computed(() => {
   const current = currentAccentColor.value
   return current !== 'default' && !presetColors.some((c) => c.value === current)
 })
-const customColorHex = ref(
-  props.accentColor && props.accentColor !== 'default' && props.accentColor.startsWith('#')
-    ? props.accentColor
-    : '#007acc'
-)
+const customColorHex = ref('')
+const defaultAccentSwatch = ref<HTMLElement | null>(null)
+
+watch(currentAccentColor, (color) => {
+  if (isCustomColor.value && /^#[\da-f]{6}$/i.test(color)) customColorHex.value = color
+}, { immediate: true })
+
+function seedCustomColor(event: FocusEvent): void {
+  if (customColorHex.value || !defaultAccentSwatch.value) return
+  const neutral = getComputedStyle(defaultAccentSwatch.value).backgroundColor
+  const channels = neutral.match(/^rgb\((\d+), (\d+), (\d+)\)$/)?.slice(1)
+  if (!channels) return
+  // A native color input needs a concrete hex value when its picker opens.
+  const input = event.currentTarget as HTMLInputElement
+  input.value = `#${channels.map((channel) => Number(channel).toString(16).padStart(2, '0')).join('')}`
+}
 
 function selectAccent(color: string): void {
   emit('changeAccentColor', color)
@@ -526,9 +525,14 @@ function handleCustomColorChange(event: Event): void {
 }
 
 const fontPresets = [
-  { value: 'default', label: '默认系统字体', description: '跟随操作系统（Segoe UI Variable / 苹方 / 微软雅黑）', font: '' },
+  {
+    value: 'default',
+    label: '默认：HarmonyOS Sans SC（华为）',
+    description: '使用华为提供的内置 HarmonyOS Sans SC，缺字时回退到系统字体',
+    font: ''
+  },
   { value: 'modern', label: '苹方 / 微软雅黑', description: '现代平滑的中西文无衬线', font: '"PingFang SC", "Microsoft YaHei", sans-serif' },
-  { value: 'harmony', label: '鸿蒙字体 / MiSans', description: '高分屏优化的现代排版', font: '"HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", sans-serif' },
+  { value: 'harmony', label: 'HarmonyOS Sans SC / MiSans', description: '指定字体顺序，缺字时依次回退到 MiSans 和微软雅黑', font: '"HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", sans-serif' },
   { value: 'inter', label: 'Inter / 现代无衬线', description: '流行国际化 UI 字体与中文混排', font: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif' },
   { value: 'serif', label: '宋体 / 典雅衬线', description: '古典文雅的书卷衬线字体', font: '"Songti SC", "SimSun", "Noto Serif CJK SC", Georgia, serif' },
   { value: 'custom', label: '自定义字体...', description: '手动指定已安装的字体名称', font: '__custom__' }
@@ -639,6 +643,9 @@ function stepZoom(direction: 1 | -1): void {
 }
 
 const pageTitle = computed(() => props.page === 'extensions' ? 'MCP 与技能' : '设置')
+const sectionTitle = computed(() =>
+  section.value === 'mcp' ? 'MCP 服务器' : sections.find((item) => item.id === section.value)?.label ?? pageTitle.value
+)
 const visibleSections = computed(() =>
   props.page === 'extensions'
     ? sections.filter((item) => item.id === 'mcp' || item.id === 'skills')
@@ -672,7 +679,7 @@ function showPath(path: string): void {
 }
 
 async function loadCurrentSection(): Promise<void> {
-  if (!props.open) return
+  if (!props.open || section.value === 'diagnostics') return
   if (section.value === 'remote') {
     loading.value = true
     error.value = ''
@@ -695,7 +702,6 @@ async function loadCurrentSection(): Promise<void> {
     if (section.value === 'models') await loadModels()
     if (section.value === 'mcp') mcpServers.value = await requestJson<McpServerInfo[]>('mcp.list')
     if (section.value === 'skills') skills.value = await requestJson<SkillInfo[]>('skill.list')
-    if (section.value === 'diagnostics') await loadDiagnostics()
     if (section.value === 'connections') await loadConnectionsSection()
     if (section.value === 'advanced') await loadAdvanced()
   } catch (reason) {
@@ -1020,56 +1026,75 @@ async function loadModels(): Promise<void> {
   selectedModel.value = modelData.find((model) => model.active)?.ref ?? modelData[0]?.ref ?? ''
 }
 
-async function loadDiagnostics(): Promise<void> {
-  diagnosticsChecking.value = true
-  const usagePromise = loadUsageOnly()
-  try {
-    const healthData = await requestJson<HealthCheck[]>('doctor.run')
-    checks.value = healthData
-  } catch (err) {
-    fail(err)
-  } finally {
-    diagnosticsChecking.value = false
+function normalizeLegacyUsageCounts(item: LegacyUsageCounts) {
+  const totalInputTokens = item.totalInputTokens ||
+    Math.max(item.inputTokens, (item.totalTokens ?? 0) - item.outputTokens)
+  return {
+    calls: item.calls,
+    failures: item.failures,
+    inputTokens: item.inputTokens,
+    totalInputTokens,
+    cachedInputTokens: item.cachedInputTokens ?? 0,
+    cacheCreationInputTokens: item.cacheCreationInputTokens ?? 0,
+    outputTokens: item.outputTokens,
+    totalTokens: totalInputTokens + item.outputTokens,
+    avgLatencyMs: item.avgLatencyMs
   }
-  await usagePromise
 }
 
-async function loadUsageOnly(): Promise<void> {
-  const currentSeq = ++usageFetchSequence
+async function loadLegacyUsageDashboard(): Promise<UsageDashboardData> {
+  const params = { days: LEGACY_USAGE_DAYS }
+  const [legacyAggregates, legacyDays] = await Promise.all([
+    requestJson<LegacyUsageAggregate[]>('usage.get', params),
+    requestJson<LegacyUsageDay[]>('usage.timeline', params)
+  ])
+  const aggregates = legacyAggregates.map((item): UsageModelAggregate => ({
+    ...normalizeLegacyUsageCounts(item),
+    provider: item.provider,
+    model: item.model,
+    successRate: item.successRate
+  }))
+  return {
+    records: [],
+    aggregates,
+    days: legacyDays.map((item): UsageDailyAggregate => ({ ...normalizeLegacyUsageCounts(item), date: item.date })),
+    requestCount: aggregates.reduce((total, item) => total + item.calls, 0)
+  }
+}
+
+async function loadUsageOnly(query = usageQuery.value): Promise<void> {
+  if (!diagnosticsActive.value) return
+  // Electron contextBridge needs a plain object rather than a Vue proxy.
+  const querySnapshot = { ...query }
+  const sequence = ++usageFetchSequence
   usageLoading.value = true
+  usageError.value = undefined
   try {
-    const days = usageDays.value
-    const [usageData, timelineData] = await Promise.all([
-      requestJson<UsageInfo[]>('usage.get', { days }),
-      requestJson<TimelinePoint[]>('usage.timeline', { days })
-    ])
-    if (currentSeq !== usageFetchSequence) return
-    usage.value = usageData
-    timeline.value = timelineData
-  } catch (err) {
-    if (currentSeq === usageFetchSequence) {
-      fail(err)
+    const usageApi = window.seekclaw?.usage
+    const data = usageApi?.dashboard ? await usageApi.dashboard(querySnapshot) : await loadLegacyUsageDashboard()
+    if (sequence === usageFetchSequence && diagnosticsActive.value) {
+      usageDashboard.value = data
+      loadedUsageQuery.value = querySnapshot
+    }
+  } catch (reason) {
+    if (sequence === usageFetchSequence && diagnosticsActive.value) {
+      usageError.value = reason instanceof Error ? reason.message : String(reason)
     }
   } finally {
-    if (currentSeq === usageFetchSequence) {
-      usageLoading.value = false
-    }
+    if (sequence === usageFetchSequence && diagnosticsActive.value) usageLoading.value = false
   }
 }
 
-function selectUsageDays(days: number): void {
-  if (usageDays.value === days) {
-    void loadUsageOnly()
-  } else {
-    usageDays.value = days
-  }
+function invalidateUsage(): void {
+  usageFetchSequence++
+  usageLoading.value = false
 }
 
-watch(usageDays, () => {
-  if (section.value === 'diagnostics') {
-    void loadUsageOnly()
-  }
-})
+function changeUsageQuery(query: UsageDashboardQuery): void {
+  if (!diagnosticsActive.value || !requestLogsAvailable) return
+  usageQuery.value = { ...query }
+  void loadUsageOnly()
+}
 
 function newProvider(): void {
   error.value = ''
@@ -1111,6 +1136,14 @@ async function saveProvider(value: ProviderFormValue): Promise<void> {
       models: value.models.split(/\r?\n|,/).map((model) => model.trim()).filter(Boolean),
       modelDetails: (value.modelDetails ?? []).map((model) => ({
         ...model,
+        reasoning: undefined,
+        contextWindow: model.contextWindowAuto === false ? model.contextWindow : undefined,
+        maxOutput: model.maxOutputAuto === false ? model.maxOutput : undefined,
+        effectiveContextWindow: undefined,
+        effectiveMaxOutput: undefined,
+        contextWindowSource: undefined,
+        maxOutputSource: undefined,
+        catalogCapabilities: model.catalogCapabilities ? { ...model.catalogCapabilities } : model.catalogCapabilities,
         capabilities: model.capabilities ? {
           ...model.capabilities,
           supportedReasoningLevels: model.capabilities.supportedReasoningLevels
@@ -1361,6 +1394,17 @@ watch(() => props.page, () => {
   void loadCurrentSection()
 })
 watch(section, () => { void loadCurrentSection() })
+watch([diagnosticsActive, () => props.daemonConnected], ([active, connected], [wasActive]) => {
+  if (!active || (wasActive && !connected)) {
+    invalidateUsage()
+    return
+  }
+  if (!wasActive) {
+    error.value = ''
+    notice.value = ''
+  }
+  void loadUsageOnly()
+}, { immediate: true })
 
 /**
  * Enabling a server returns immediately and connects in the background, so the
@@ -1393,6 +1437,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  invalidateUsage()
   unsubscribeMcpEvents?.()
   unsubscribeMcpEvents = null
   unsubscribeWebServerStatus?.()
@@ -1401,24 +1446,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open" class="settings-dialog settings-workbench embedded-page" role="region" :aria-label="pageTitle">
+  <div v-if="open" class="settings-dialog settings-workbench embedded-page workspace-destination" role="region" :aria-label="pageTitle">
     <TwoPaneLayout
       storage-key="seekclaw-settings-sidebar-width"
-      :default-width="260"
+      :default-width="275"
       :min-width="200"
       :max-width="480"
       :can-collapse="false"
       :aria-label="pageTitle"
     >
+      <template #back>
+        <div class="settings-nav-header workspace-page-back-control">
+          <button class="page-back-button" type="button" title="返回应用" @click="emit('close')">
+            <ArrowLeft :size="16" />
+            <span>返回应用</span>
+          </button>
+        </div>
+      </template>
+
       <template #sidebar>
         <nav class="settings-nav" aria-label="页面导航">
-          <div class="settings-nav-header">
-            <button class="page-back-button" type="button" title="返回应用" @click="emit('close')">
-              <ArrowLeft :size="16" />
-              <span>返回应用</span>
-            </button>
-          </div>
-
           <div class="settings-nav-group-title">
             {{ pageTitle }}
           </div>
@@ -1430,34 +1477,40 @@ onBeforeUnmount(() => {
               <component :is="item.icon" :size="17" />
               <span>{{ item.label }}</span>
             </button>
+            <template v-if="page !== 'extensions'">
+              <div class="settings-nav-group-title">工作区</div>
+              <button v-for="item in workspacePages" :key="item.id" class="settings-nav-item" type="button"
+                @click="emit('openWorkspacePage', item.id, section)">
+                <component :is="item.icon" :size="17" aria-hidden="true" />
+                <span>{{ item.label }}</span>
+              </button>
+            </template>
           </div>
         </nav>
       </template>
 
-      <main class="settings-main">
+      <template #heading>
+        <h3 class="workspace-page-title">{{ sectionTitle }}</h3>
+      </template>
+
+      <div class="settings-main">
       <div class="settings-content">
         <div v-if="loading" class="settings-loading">
           <LoaderCircle class="spin" :size="20" /> 正在加载
         </div>
 
         <template v-else-if="section === 'general'">
-          <div class="settings-section-heading">
-            <div>
-              <h3>常规</h3>
-            </div>
-          </div>
-
           <section class="settings-group">
             <div class="settings-row">
               <div><strong>外观</strong><small>界面主题</small></div>
               <div class="segmented-control">
-                <button :class="{ active: theme === 'system' }" title="跟随系统" @click="emit('changeTheme', 'system')">
+                <button type="button" :class="{ active: theme === 'system' }" :aria-pressed="theme === 'system'" aria-label="跟随系统" title="跟随系统" @click="emit('changeTheme', 'system')">
                   <Monitor :size="16" />
                 </button>
-                <button :class="{ active: theme === 'light' }" title="浅色" @click="emit('changeTheme', 'light')">
+                <button type="button" :class="{ active: theme === 'light' }" :aria-pressed="theme === 'light'" aria-label="浅色" title="浅色" @click="emit('changeTheme', 'light')">
                   <Sun :size="16" />
                 </button>
-                <button :class="{ active: theme === 'dark' }" title="深色" @click="emit('changeTheme', 'dark')">
+                <button type="button" :class="{ active: theme === 'dark' }" :aria-pressed="theme === 'dark'" aria-label="深色" title="深色" @click="emit('changeTheme', 'dark')">
                   <Moon :size="16" />
                 </button>
               </div>
@@ -1480,10 +1533,7 @@ onBeforeUnmount(() => {
 
         <template v-else-if="section === 'appearance'">
           <div class="settings-section-heading">
-            <div>
-              <h3>外观</h3>
-              <p>定制界面主题模式、主题色彩、字体与显示缩放</p>
-            </div>
+            <p>定制界面主题模式、主题色彩、字体与显示缩放</p>
           </div>
 
           <!-- 界面主题 -->
@@ -1498,6 +1548,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="theme-mode-pill"
                   :class="{ active: theme === 'system' }"
+                  :aria-pressed="theme === 'system'"
                   title="跟随系统设置"
                   @click="emit('changeTheme', 'system')"
                 >
@@ -1508,6 +1559,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="theme-mode-pill"
                   :class="{ active: theme === 'light' }"
+                  :aria-pressed="theme === 'light'"
                   title="浅色模式"
                   @click="emit('changeTheme', 'light')"
                 >
@@ -1518,6 +1570,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="theme-mode-pill"
                   :class="{ active: theme === 'dark' }"
+                  :aria-pressed="theme === 'dark'"
                   title="深色模式"
                   @click="emit('changeTheme', 'dark')"
                 >
@@ -1543,10 +1596,15 @@ onBeforeUnmount(() => {
                     type="button"
                     class="accent-swatch"
                     :class="{ active: currentAccentColor === color.value }"
+                    :aria-pressed="currentAccentColor === color.value"
                     :title="color.label"
                     @click="selectAccent(color.value)"
                   >
-                    <span class="accent-swatch-circle" :style="{ backgroundColor: color.hex }" />
+                    <span
+                      :ref="(element) => { if (color.value === 'default') defaultAccentSwatch = element as HTMLElement | null }"
+                      class="accent-swatch-circle"
+                      :style="{ backgroundColor: color.hex }"
+                    />
                     <span class="accent-swatch-name">{{ color.label }}</span>
                     <Check v-if="currentAccentColor === color.value" :size="12" class="accent-check" />
                   </button>
@@ -1557,10 +1615,12 @@ onBeforeUnmount(() => {
                     <input
                       type="color"
                       class="native-color-picker-input"
-                      :value="customColorHex"
+                      :value="customColorHex || '#000000'"
+                      aria-label="自定义主题色"
+                      @focus="seedCustomColor"
                       @input="handleCustomColorChange"
                     />
-                    <span class="custom-color-swatch-preview" :style="{ backgroundColor: customColorHex }" />
+                    <span class="custom-color-swatch-preview" :style="{ backgroundColor: customColorHex || 'var(--text)' }" />
                     <span>{{ isCustomColor ? customColorHex.toUpperCase() : '自定义颜色' }}</span>
                   </label>
 
@@ -1568,7 +1628,7 @@ onBeforeUnmount(() => {
                     v-if="currentAccentColor !== 'default'"
                     type="button"
                     class="secondary-button compact-reset-btn"
-                    title="重置为默认强调色"
+                    title="恢复随主题变化的强调色"
                     @click="selectAccent('default')"
                   >
                     <RotateCcw :size="13" /> 恢复默认颜色
@@ -1583,7 +1643,7 @@ onBeforeUnmount(() => {
             <div class="settings-row">
               <div>
                 <strong>界面字体</strong>
-                <small>调整软件标题、菜单、正文与输入框的字体族</small>
+                <small>SeekClaw 默认使用华为提供的 HarmonyOS Sans SC。Copyright 2021 Huawei Device Co., Ltd.</small>
               </div>
               <div class="font-setting-control">
                 <SelectMenu
@@ -1710,14 +1770,24 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </section>
+
+          <section class="settings-group">
+            <label class="provider-enabled-row">
+              <span>
+                <strong>显示会话统计</strong>
+                <small>在输入框下方显示轮次、缓存命中率、生成速度和输入／输出 token 数</small>
+              </span>
+              <input class="sr-only" type="checkbox" aria-label="显示会话统计"
+                :checked="showSessionStats"
+                @change="emit('changeShowSessionStats', ($event.target as HTMLInputElement).checked)" />
+              <span class="toggle-switch" aria-hidden="true"><span /></span>
+            </label>
+          </section>
         </template>
 
         <template v-else-if="section === 'models'">
           <div class="settings-section-heading">
-            <div>
-              <h3>模型与提供商</h3>
-              <p>{{ activeModel?.ref || '未选择模型' }}</p>
-            </div>
+            <p>{{ activeModel?.ref || '未选择模型' }}</p>
             <button class="secondary-button" @click="newProvider">
               <Plus :size="15" /> 模型提供商
             </button>
@@ -1725,7 +1795,7 @@ onBeforeUnmount(() => {
 
           <section class="settings-group compact-group">
             <div class="settings-row">
-              <div><strong>活动模型</strong><small>{{ activeModel ? `${activeModel.contextWindow.toLocaleString()} 上下文` :
+              <div><strong>活动模型</strong><small>{{ activeModel ? `${activeModel.contextWindow.toLocaleString()} 上下文${activeModel.contextWindowSource === 'estimate' ? '（估算值）' : ''}` :
                 '无可用模型' }}</small></div>
               <div class="row-actions model-actions">
                 <SelectMenu v-model="selectedModel" class="settings-select model-select" :options="modelOptions"
@@ -1788,11 +1858,8 @@ onBeforeUnmount(() => {
 
         <template v-else-if="section === 'mcp'">
           <div class="settings-section-heading">
-            <div>
-              <h3>MCP 服务器</h3>
-              <p>{{mcpServers.filter((server) => server.connected).length}} / {{ mcpServers.length }} 已连接 · {{
-                mcpServers.reduce((sum, server) => sum + server.toolCount, 0)}} 个工具</p>
-            </div>
+            <p>{{mcpServers.filter((server) => server.connected).length}} / {{ mcpServers.length }} 已连接 · {{
+              mcpServers.reduce((sum, server) => sum + server.toolCount, 0)}} 个工具</p>
             <div class="row-actions">
               <button class="icon-button" title="重新加载" :disabled="action === 'mcp.reload'" @click="reloadMcp">
                 <RefreshCw :class="{ spin: action === 'mcp.reload' }" :size="17" />
@@ -1835,10 +1902,7 @@ onBeforeUnmount(() => {
 
         <template v-else-if="section === 'skills'">
           <div class="settings-section-heading">
-            <div>
-              <h3>技能</h3>
-              <p>{{skills.filter((skill) => skill.enabled).length}} 已启用</p>
-            </div>
+            <p>{{skills.filter((skill) => skill.enabled).length}} 已启用</p>
             <div class="row-actions">
               <button class="icon-button" title="刷新" @click="loadCurrentSection">
                 <RefreshCw :size="17" />
@@ -1868,198 +1932,24 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="section === 'diagnostics'">
-          <div class="settings-section-heading">
-            <div>
-              <h3>诊断与用量</h3>
-              <p>运行时健康体检与智能体调用效能看板</p>
-            </div>
-            <div class="row-actions">
-              <div class="days-segmented-filter">
-                <button type="button" class="filter-chip" :class="{ active: usageDays === 7 }" @click="selectUsageDays(7)">
-                  近 7 天
-                </button>
-                <button type="button" class="filter-chip" :class="{ active: usageDays === 14 }" @click="selectUsageDays(14)">
-                  近 14 天
-                </button>
-                <button type="button" class="filter-chip" :class="{ active: usageDays === 30 }" @click="selectUsageDays(30)">
-                  近 30 天
-                </button>
-              </div>
-              <button class="secondary-button" :disabled="loading || diagnosticsChecking" @click="loadDiagnostics">
-                <RefreshCw :size="15" :class="{ spin: loading || diagnosticsChecking }" /> 重新检查
-              </button>
-            </div>
+          <UsageDashboard
+            :records="usageRecords"
+            :aggregates="usageDashboard.aggregates"
+            :days="usageDashboard.days"
+            :request-count="usageRequestCount"
+            :query="usageQuery"
+            :request-logs-available="requestLogsAvailable"
+            :loading="usageLoading"
+            :error="usageError"
+            @change-query="changeUsageQuery"
+          />
+          <div v-if="!requestLogsAvailable" class="settings-section-heading">
+            <p>用量汇总仅覆盖最近 {{ LEGACY_USAGE_DAYS }} 天。</p>
           </div>
-
-          <!-- KPI Metric Cards (No Cost) -->
-          <div v-if="usageLoading" class="usage-kpi-grid">
-            <div v-for="i in 4" :key="i" class="kpi-card skeleton-card">
-              <div class="skeleton-block skeleton-icon" />
-              <div class="kpi-data">
-                <div class="skeleton-block skeleton-line short" />
-                <div class="skeleton-block skeleton-line title" />
-                <div class="skeleton-block skeleton-line sub" />
-              </div>
-            </div>
-          </div>
-          <section v-else class="usage-kpi-grid">
-            <div class="kpi-card">
-              <div class="kpi-icon-badge kpi-indigo">
-                <Gauge :size="18" />
-              </div>
-              <div class="kpi-data">
-                <span class="kpi-title">总调用量</span>
-                <div class="kpi-main-metric">
-                  <strong>{{ totalUsage.calls.toLocaleString() }}</strong>
-                  <span class="kpi-tag" :class="{ 'tag-success': totalUsage.successRate >= 0.95 }">
-                    {{ Math.round(totalUsage.successRate * 100) }}% 成功
-                  </span>
-                </div>
-                <small class="kpi-subtext">异常失败 {{ totalUsage.failures }} 次</small>
-              </div>
-            </div>
-
-            <div class="kpi-card">
-              <div class="kpi-icon-badge kpi-purple">
-                <Activity :size="18" />
-              </div>
-              <div class="kpi-data">
-                <span class="kpi-title">消耗 Tokens</span>
-                <div class="kpi-main-metric">
-                  <strong>{{ totalUsage.tokens.toLocaleString() }}</strong>
-                </div>
-                <small class="kpi-subtext">输入 + 输出累计上下文处理量</small>
-              </div>
-            </div>
-
-            <div class="kpi-card">
-              <div class="kpi-icon-badge kpi-teal">
-                <Zap :size="18" />
-              </div>
-              <div class="kpi-data">
-                <span class="kpi-title">缓存节省效率</span>
-                <div class="kpi-main-metric">
-                  <strong>{{ totalUsage.cacheEfficiency }}%</strong>
-                  <span class="kpi-tag tag-cyan">Prompt Cache</span>
-                </div>
-                <small class="kpi-subtext">
-                  命中 {{ totalUsage.cachedTokens.toLocaleString() }} Tokens
-                </small>
-              </div>
-            </div>
-
-            <div class="kpi-card">
-              <div class="kpi-icon-badge kpi-amber">
-                <Clock :size="18" />
-              </div>
-              <div class="kpi-data">
-                <span class="kpi-title">平均响应延迟</span>
-                <div class="kpi-main-metric">
-                  <strong>{{ totalUsage.avgLatencyMs }}</strong>
-                  <span class="kpi-unit">ms</span>
-                </div>
-                <small class="kpi-subtext">端到端网络与生成延迟均值</small>
-              </div>
-            </div>
-          </section>
-
-          <!-- Visual Charts Dashboard -->
-          <div v-if="usageLoading" class="usage-charts-dashboard skeleton-dashboard">
-            <div class="trend-chart-card skeleton-card">
-              <div class="skeleton-block skeleton-chart-header" />
-              <div class="skeleton-block skeleton-chart-body" />
-            </div>
-            <div class="model-bar-card skeleton-card">
-              <div class="skeleton-block skeleton-chart-header" />
-              <div class="skeleton-block skeleton-chart-body" />
-            </div>
-          </div>
-          <section v-else class="usage-charts-dashboard">
-            <UsageTrendChart :data="timeline" />
-            <UsageModelBarChart :items="usage" />
-          </section>
-
-          <!-- System Doctor Diagnostics -->
-          <div class="diagnostics-sub-heading">
-            <div>
-              <h4>系统健康体检</h4>
-              <small>{{checks.filter(c => c.ok).length}} / {{ checks.length }} 项检查通过</small>
-            </div>
-          </div>
-
-          <section class="settings-group diagnostic-list">
-            <div v-for="check in checks" :key="check.name" class="settings-row">
-              <div><strong>{{ check.name }}</strong><small>{{ check.detail }}</small></div>
-              <span class="check-status" :class="{ ok: check.ok }">
-                <Check v-if="check.ok" :size="15" />
-                <X v-else :size="15" />
-                {{ check.ok ? '正常' : '异常' }}
-              </span>
-            </div>
-          </section>
-
-          <!-- Model Usage Detail Table -->
-          <div v-if="usageLoading" class="skeleton-table-wrap">
-            <div class="skeleton-block skeleton-table-row" v-for="i in 3" :key="i" />
-          </div>
-          <template v-else-if="usage.length > 0">
-            <div class="diagnostics-sub-heading">
-              <div>
-                <h4>模型用量明细</h4>
-                <small>共 {{ usage.length }} 个活跃模型配置记录</small>
-              </div>
-            </div>
-
-            <section class="usage-table-wrap">
-            <table class="usage-table">
-              <thead>
-                <tr>
-                  <th style="text-align: left;">模型</th>
-                  <th>调用</th>
-                  <th>成功率</th>
-                  <th>缓存命中</th>
-                  <th>普通输入</th>
-                  <th>生成输出</th>
-                  <th>总 Tokens</th>
-                  <th>平均延迟</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in usage" :key="`${item.provider}/${item.model}`">
-                  <td style="text-align: left;">
-                    <div class="model-row-identity">
-                      <strong>{{ item.model }}</strong>
-                      <small>{{ item.provider }}</small>
-                    </div>
-                  </td>
-                  <td>{{ item.calls.toLocaleString() }}</td>
-                  <td>{{ Math.round(item.successRate * 100) }}%</td>
-                  <td>
-                    <span class="cache-rate">{{ cacheHitRate(item) }}%</span>
-                    <small v-if="item.cachedInputTokens" class="table-sub-detail">
-                      命中 {{ item.cachedInputTokens.toLocaleString() }}
-                    </small>
-                  </td>
-                  <td>{{ Math.max(0, promptInputTokens(item) - (item.cachedInputTokens ?? 0)).toLocaleString() }}</td>
-                  <td>{{ item.outputTokens.toLocaleString() }}</td>
-                  <td>
-                    <strong class="total-tokens-cell">
-                      {{ (promptInputTokens(item) + item.outputTokens).toLocaleString() }}
-                    </strong>
-                  </td>
-                  <td>{{ Math.round(item.avgLatencyMs) }} ms</td>
-                </tr>
-              </tbody>
-            </table>
-          </section>
-          </template>
         </template>
 
         <template v-else-if="section === 'connections'">
           <div class="settings-section-heading">
-            <div>
-              <h3>连接</h3>
-            </div>
             <button type="button" class="secondary-button compact-button" @click="openAddSshDialog">
               <Plus :size="14" />
               添加 SSH 连接
@@ -2136,9 +2026,6 @@ onBeforeUnmount(() => {
 
         <template v-else-if="section === 'remote'">
           <div class="settings-section-heading">
-            <div>
-              <h3>局域网访问</h3>
-            </div>
             <span class="remote-status-badge" :class="{ active: webStatus?.running }">
               <span class="remote-status-dot" />
               {{ webStatus?.running ? `运行中 · ${webStatus.clientCount} 台设备已连接` : '未开启' }}
@@ -2340,12 +2227,6 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="section === 'advanced'">
-          <div class="settings-section-heading">
-            <div>
-              <h3>高级设置</h3>
-            </div>
-          </div>
-
           <section class="settings-group">
             <label class="provider-enabled-row">
               <span>
@@ -2545,7 +2426,7 @@ onBeforeUnmount(() => {
         </template>
 
       </div>
-    </main>
+    </div>
     </TwoPaneLayout>
   </div>
   <Teleport to="body">
@@ -2566,3 +2447,15 @@ onBeforeUnmount(() => {
   <SshConnectionDialog :open="sshEditorOpen" :editing="editingSshConnection"
     @close="sshEditorOpen = false" @saved="handleSshEditorSaved" />
 </template>
+
+<style scoped>
+.settings-dialog .settings-group.remote-access-card {
+  padding: 10px 16px;
+}
+
+@container workbench-content (max-width: 420px) {
+  .settings-dialog .settings-group.remote-access-card {
+    padding-inline: 12px;
+  }
+}
+</style>

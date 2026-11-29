@@ -39,7 +39,7 @@ public static class ComputerUseModule
         {
             var driver = _activeDriver;
             _activeDriver = null;
-            await driver.DisposeAsync().ConfigureAwait(false);
+            await ComputerUseSession.For(driver).CloseAsync().ConfigureAwait(false);
         }
     }
 }

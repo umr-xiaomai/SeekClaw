@@ -66,6 +66,7 @@ public sealed class UniversalVisionDriver : IComputerDriver, IScreenCapture, IIn
 
             return null;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return null;
@@ -202,12 +203,9 @@ public sealed class UniversalVisionDriver : IComputerDriver, IScreenCapture, IIn
                 CreateNoWindow = true
             };
 
-            using var process = Process.Start(psi);
-            if (process is null) return false;
-
-            await process.WaitForExitAsync(ct).ConfigureAwait(false);
-            return process.ExitCode == 0;
+            return await ComputerUseProcess.RunAsync(psi, ct).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return false;
@@ -226,14 +224,14 @@ public sealed class UniversalVisionDriver : IComputerDriver, IScreenCapture, IIn
             };
             try
             {
-                using var p = Process.Start(psi);
+                using var p = ComputerUseProcess.Start(psi, ct);
                 if (p != null)
                 {
-                    var title = (await p.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false)).Trim();
-                    await p.WaitForExitAsync(ct).ConfigureAwait(false);
+                    var title = (await ComputerUseProcess.ReadOutputAsync(p, ct).ConfigureAwait(false)).Trim();
                     return string.IsNullOrEmpty(title) ? null : title;
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
         }
         else if (OperatingSystem.IsMacOS())
@@ -247,14 +245,14 @@ public sealed class UniversalVisionDriver : IComputerDriver, IScreenCapture, IIn
             };
             try
             {
-                using var p = Process.Start(psi);
+                using var p = ComputerUseProcess.Start(psi, ct);
                 if (p != null)
                 {
-                    var title = (await p.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false)).Trim();
-                    await p.WaitForExitAsync(ct).ConfigureAwait(false);
+                    var title = (await ComputerUseProcess.ReadOutputAsync(p, ct).ConfigureAwait(false)).Trim();
                     return string.IsNullOrEmpty(title) ? null : title;
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
         }
 
@@ -293,5 +291,9 @@ public sealed class UniversalVisionDriver : IComputerDriver, IScreenCapture, IIn
         return (0, 0);
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        _lastCapture = null;
+        return ValueTask.CompletedTask;
+    }
 }

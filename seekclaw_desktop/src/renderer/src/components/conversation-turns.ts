@@ -60,3 +60,32 @@ export function extractConversationTurns(messages: ChatMessage[] = []): Conversa
 
   return turns
 }
+
+const TIMELINE_GROUP_SIZE = 10
+
+export interface ConversationTimelineMarker {
+  id: string
+  turns: ConversationTurn[]
+  heading: string
+  range: string
+  grouped: boolean
+}
+
+export function groupConversationTimeline(turns: readonly ConversationTurn[]): ConversationTimelineMarker[] {
+  const markers: ConversationTimelineMarker[] = []
+  for (let start = 0; start < turns.length;) {
+    const grouped = turns.length - start >= TIMELINE_GROUP_SIZE
+    const members = turns.slice(start, start + (grouped ? TIMELINE_GROUP_SIZE : 1))
+    const first = members[0]!
+    const range = grouped ? `第 ${first.index}–${members.at(-1)!.index} 轮` : `第 ${first.index} 轮`
+    const firstLine = first.userText.trim().split(/\r?\n/, 1)[0]
+    const text = cleanMarkdownPreview(firstLine).replace(/\s+/g, ' ')
+    const characters = [...text]
+    const heading = !text || /^\[(图片|文件|代码块)\]$/.test(text)
+      ? range
+      : characters.length > 42 ? `${characters.slice(0, 42).join('')}…` : text
+    markers.push({ id: first.id, turns: members, heading, range, grouped })
+    start += members.length
+  }
+  return markers
+}

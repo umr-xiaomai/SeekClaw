@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { fileBadgeText, fileExtClass } from '../app-helpers'
+import { requestImagePreview } from '../image-preview'
 import type { FileAttachment, ImageAttachment } from '../types'
 
 defineProps<{
@@ -7,8 +8,6 @@ defineProps<{
   images?: ImageAttachment[]
   imageSources: Record<string, string>
 }>()
-
-const emit = defineEmits<{ previewImage: [id: string, name: string] }>()
 
 function revealFile(path: string): void {
   void window.seekclaw.showItemInFolder(path)
@@ -26,7 +25,7 @@ function revealFile(path: string): void {
     </button>
     <button v-for="image in images" :key="image.id" type="button" class="image-attachment"
       :title="`预览 ${image.name}`" :aria-label="`预览 ${image.name}`" :disabled="!imageSources[image.id]"
-      @click="emit('previewImage', image.id, image.name)">
+      @click="requestImagePreview(imageSources[image.id], image.name, $event)">
       <img v-if="imageSources[image.id]" :src="imageSources[image.id]" alt="" loading="lazy">
       <span v-else class="image-attachment-placeholder" aria-hidden="true" />
       <span class="image-attachment-label">

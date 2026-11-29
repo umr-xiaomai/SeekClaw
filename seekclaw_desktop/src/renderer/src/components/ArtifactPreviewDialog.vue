@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { Code2, LoaderCircle, Monitor, RefreshCw, Smartphone, X } from '@lucide/vue'
+import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
+import { Code2, LoaderCircle, Monitor, RefreshCw, Smartphone } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ArtifactWidget } from '../types'
 import { previewDocument } from '../conversation-widgets'
@@ -37,7 +38,8 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ close: []; resize: [width: number] }>()
 const filename = computed(() => props.artifact.path.split(/[\\/]/).pop() || props.artifact.path)
 
-const panelRef = ref<HTMLElement | null>(null)
+const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
+const panelRef = computed(() => panelShell.value?.element)
 const html = ref<string | null>(null)
 const error = ref('')
 const loading = ref(false)
@@ -159,7 +161,7 @@ function resetPanelWidth(): void {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.open) {
+  if (event.key === 'Escape' && !event.defaultPrevented && panelRef.value?.getClientRects().length && props.open) {
     emit('close')
   }
 }
@@ -187,23 +189,20 @@ onBeforeUnmount(() => {
 
 <template>
   <Transition name="side-panel">
-    <aside
+    <WorkspaceSidePanel
       v-if="open"
-      ref="panelRef"
+      ref="panelShell"
       class="artifact-preview-panel"
       :class="{ 'is-resizing': resizing }"
       :style="{ '--artifact-panel-width': `${effectivePanelWidth}px` }"
       :aria-label="`预览 ${artifact.title}`"
+      close-label="关闭产物预览 (Esc)"
+      resize-label="调整预览面板宽度"
+      @close="emit('close')"
+      @resize-start="startResize"
+      @resize-reset="resetPanelWidth"
     >
-      <div
-        class="artifact-panel-resize-handle"
-        role="separator"
-        aria-label="调整预览面板宽度"
-        aria-orientation="vertical"
-        @pointerdown="startResize"
-        @dblclick="resetPanelWidth"
-      />
-      <header class="artifact-preview-toolbar">
+      <template #header>
         <div class="artifact-preview-title">
           <span class="artifact-title-badge">
             <Code2 :size="15" />
@@ -211,7 +210,8 @@ onBeforeUnmount(() => {
           </span>
           <small v-if="artifact.title !== filename" :title="artifact.title">{{ artifact.title }}</small>
         </div>
-        <div class="artifact-toolbar-actions">
+      </template>
+      <template #actions>
           <div class="artifact-viewport-control" role="group" aria-label="预览宽度">
             <button type="button" :aria-pressed="!mobile" title="桌面宽度" aria-label="桌面宽度" @click="mobile = false">
               <Monitor :size="14" />
@@ -223,11 +223,7 @@ onBeforeUnmount(() => {
           <button type="button" class="icon-button-mini" :disabled="loading" title="重新读取文件" aria-label="重新读取文件" @click="load">
             <RefreshCw :size="14" :class="{ spin: loading }" />
           </button>
-          <button type="button" class="icon-button-mini" title="关闭预览 (Esc)" aria-label="关闭预览" @click="emit('close')">
-            <X :size="15" />
-          </button>
-        </div>
-      </header>
+      </template>
       <div class="artifact-preview-canvas" :class="{ mobile }" :aria-busy="loading">
         <div v-if="loading" class="artifact-preview-state" role="status">
           <LoaderCircle :size="22" class="spin" />
@@ -248,6 +244,6 @@ onBeforeUnmount(() => {
           referrerpolicy="no-referrer"
         />
       </div>
-    </aside>
+    </WorkspaceSidePanel>
   </Transition>
 </template>

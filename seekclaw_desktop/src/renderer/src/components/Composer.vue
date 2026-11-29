@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowUp, FileText, Image as ImageIcon, LoaderCircle, Paperclip, Plus, Slash, Sparkles, Square, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { FileAttachment, ImageAttachment, ReasoningLevel } from '../types'
 import type { WorkspaceFileItem } from '../../../shared/ipc'
 import { confirmAction } from '../confirmation'
@@ -8,33 +8,49 @@ import { fileBadgeText, fileExtClass, getFileExtension } from '../app-helpers'
 import { clearTaskDraft, getTaskDraft, saveTaskDraft, type ComposerDraft } from '../composer-drafts'
 import {
   applyMentionReplacement,
+  isTypedCompactCommand,
+  removeCompactCommandToken,
   detectComposerTrigger,
   filterSlashCommands,
   type ComposerCommandId,
   type ComposerTriggerMatch,
   type SlashCommandItem
 } from '../composer-triggers'
-import ImagePreviewDialog from './ImagePreviewDialog.vue'
+import { requestImagePreview } from '../image-preview'
 import ApprovalModeMenu from './ApprovalModeMenu.vue'
 import ModelReasoningMenu from './ModelReasoningMenu.vue'
+import ContextWindowPopover from './ContextWindowPopover.vue'
+import type { ContextWindowView } from '../context-window'
 
 const props = defineProps<{
   busy: boolean
   obscured?: boolean
   disabled?: boolean
+  modelChangePending?: boolean
   disabledPlaceholder?: string
   taskId?: string
+  contextWindow?: ContextWindowView
   workspacePath?: string
   hasActiveSession?: boolean
+  compactStatus?: { status: string; message: string }
   model: string
   models: string[]
+  modelLabels?: ReadonlyMap<string, { id: string; name: string }>
   mode: string
   reasoningLevel: ReasoningLevel
   reasoningLevels?: ReasoningLevel[]
+  defaultReasoningLevel?: ReasoningLevel
   supportsImages: boolean
   networkEnabled?: boolean
   optimizePrompt?: (text: string) => Promise<string>
 }>()
+
+const composerControlsDisabled = computed(() => props.disabled || props.modelChangePending)
+const compacting = computed(() => props.compactStatus?.status === 'running' || props.compactStatus?.status === 'cancelling')
+const sendDisabled = computed(() => composerControlsDisabled.value || !isTypedCompactCommand(value.value) && (
+  compacting.value || (!value.value.trim() && images.value.length === 0 && attachedFiles.value.length === 0)
+  || (images.value.length > 0 && !props.supportsImages)
+))
 
 const emit = defineEmits<{
   send: [message: string, images: ImageAttachment[], files?: FileAttachment[]]
@@ -44,6 +60,7 @@ const emit = defineEmits<{
   changeReasoningLevel: [level: ReasoningLevel]
   changeNetwork: [enabled: boolean]
   command: [commandId: ComposerCommandId]
+  cancelCompact: []
 }>()
 
 const maxImageCount = 10
@@ -57,22 +74,37 @@ const isDragOver = ref(false)
 const selectingFiles = ref(false)
 const imageNotice = ref('')
 const optimizing = ref(false)
-const previewImage = ref<ImageAttachment | null>(null)
 const textarea = ref<HTMLTextAreaElement | null>(null)
 
 function imageUrl(image: ImageAttachment): string {
   return `data:${image.mediaType};base64,${image.data}`
 }
 
-function resize(): void {
-  if (!textarea.value) return
-  textarea.value.style.height = '0'
-  textarea.value.style.height = `${Math.min(176, Math.max(30, textarea.value.scrollHeight))}px`
+function resizeTextareaFallback(): void {
+  const input = textarea.value
+  if (!input || CSS.supports('field-sizing', 'content') || !input.clientWidth) return
+
+  const measure = input.cloneNode() as HTMLTextAreaElement
+  measure.value = input.value
+  measure.setAttribute('aria-hidden', 'true')
+  measure.tabIndex = -1
+  Object.assign(measure.style, {
+    position: 'absolute',
+    visibility: 'hidden',
+    inset: '0 auto auto 0',
+    width: `${input.clientWidth}px`,
+    minHeight: '0',
+    height: '0'
+  })
+  input.after(measure)
+  const height = Math.min(176, Math.max(30, measure.scrollHeight))
+  measure.remove()
+  input.style.height = `${height}px`
 }
 
 async function optimizeCurrentPrompt(): Promise<void> {
   const text = value.value.trim()
-  if (props.disabled || props.busy || optimizing.value || !text || !props.optimizePrompt) return
+  if (composerControlsDisabled.value || props.busy || optimizing.value || !text || !props.optimizePrompt) return
   if (!props.model) {
     imageNotice.value = '尚未配置模型，请先在设置中新建 Provider 和模型。'
     return
@@ -98,7 +130,7 @@ async function optimizeCurrentPrompt(): Promise<void> {
 
     value.value = optimized
     imageNotice.value = '提示词已优化。'
-    void nextTick(() => { resize(); focus() })
+    void nextTick(focus)
   } catch (reason) {
     imageNotice.value = reason instanceof Error ? reason.message : '优化提示词失败，请重试。'
   } finally {
@@ -201,7 +233,7 @@ function removeAttachedFile(id: string): void {
 }
 
 async function selectFiles(): Promise<void> {
-  if (props.disabled || selectingFiles.value) return
+  if (composerControlsDisabled.value || selectingFiles.value) return
   selectingFiles.value = true
   try {
     const paths = await window.seekclaw.selectFiles()
@@ -229,7 +261,7 @@ async function selectFiles(): Promise<void> {
 }
 
 async function selectImages(): Promise<void> {
-  if (props.disabled || selectingFiles.value) return
+  if (composerControlsDisabled.value || selectingFiles.value) return
   selectingFiles.value = true
   try {
     const selection = await window.seekclaw.selectImages()
@@ -316,11 +348,6 @@ function handlePlusSelectImages(): void {
   void selectImages()
 }
 
-function handlePlusOptimizePrompt(): void {
-  plusMenuOpen.value = false
-  void optimizeCurrentPrompt()
-}
-
 function handlePlusOutsidePointer(event: MouseEvent): void {
   const target = event.target as Node | null
   if (!target) return
@@ -357,6 +384,7 @@ async function handlePaste(event: ClipboardEvent): Promise<void> {
   let handledImage = false
 
   if (imageItemFiles.length > 0 && props.supportsImages) {
+    event.preventDefault()
     try {
       const candidates = await Promise.all(imageItemFiles.map(async (file, index) => {
         const nativePath = window.seekclaw?.getPathForFile?.(file) || (file as unknown as { path?: string }).path || ''
@@ -376,7 +404,6 @@ async function handlePaste(event: ClipboardEvent): Promise<void> {
   }
 
   // 2. 提取剪贴板中的文件列表（如在文件管理器中复制的文件）
-  let pastedFileCount = 0
   for (const file of clipboardFiles) {
     const isImg = isImageFile(file.name, file.type)
 
@@ -388,55 +415,37 @@ async function handlePaste(event: ClipboardEvent): Promise<void> {
     const nativePath = window.seekclaw?.getPathForFile?.(file) || (file as unknown as { path?: string }).path || ''
     if (nativePath) {
       if (isImg && props.supportsImages) {
+        event.preventDefault()
         try {
           const data = await readClipboardFile(file)
-          addImages([{
+          const warning = addImages([{
             name: file.name,
             mediaType: file.type || 'image/png',
             data,
             sizeBytes: file.size,
             path: nativePath
           }])
+          if (warning) imageNotice.value = warning
           handledImage = true
         } catch {
-          if (addFileByPath(nativePath, file.size)) pastedFileCount++
+          addFileByPath(nativePath, file.size)
         }
-      } else {
-        if (addFileByPath(nativePath, file.size)) pastedFileCount++
+      } else if (addFileByPath(nativePath, file.size)) {
+        event.preventDefault()
       }
     }
-  }
-
-  if (handledImage || pastedFileCount > 0) {
-    event.preventDefault()
-    const notices: string[] = []
-    if (handledImage && imageItemFiles.length > 0) notices.push(`已粘贴 ${imageItemFiles.length} 张图片`)
-    if (pastedFileCount > 0) notices.push(`已附加 ${pastedFileCount} 个文件`)
-    if (notices.length > 0) showDropNotice(notices.join('，'))
   }
 }
 
 const shellRef = ref<HTMLElement | null>(null)
-const dropNotice = ref('')
-let dropNoticeTimer: ReturnType<typeof setTimeout> | undefined
-
-function showDropNotice(text: string): void {
-  dropNotice.value = text
-  if (dropNoticeTimer) clearTimeout(dropNoticeTimer)
-  dropNoticeTimer = setTimeout(() => { dropNotice.value = '' }, 3000)
-}
-
-onBeforeUnmount(() => {
-  if (dropNoticeTimer) clearTimeout(dropNoticeTimer)
-})
 
 function handleDragEnter(event: DragEvent): void {
-  if (props.disabled) return
+  if (composerControlsDisabled.value) return
   isDragOver.value = true
 }
 
 function handleDragOver(event: DragEvent): void {
-  if (props.disabled) return
+  if (composerControlsDisabled.value) return
   event.preventDefault()
   isDragOver.value = true
 }
@@ -451,12 +460,9 @@ function handleDragLeave(event: DragEvent): void {
 async function handleDrop(event: DragEvent): Promise<void> {
   event.preventDefault()
   isDragOver.value = false
-  if (props.disabled) return
+  if (composerControlsDisabled.value) return
   const droppedFiles = Array.from(event.dataTransfer?.files ?? [])
   if (droppedFiles.length === 0) return
-
-  let addedFileCount = 0
-  let addedImageCount = 0
 
   for (const file of droppedFiles) {
     const nativePath = window.seekclaw?.getPathForFile?.(file) || (file as unknown as { path?: string }).path || ''
@@ -475,24 +481,14 @@ async function handleDrop(event: DragEvent): Promise<void> {
           path: nativePath || undefined
         }])
         if (warning) imageNotice.value = warning
-        else addedImageCount++
       } catch {
         // 读取图片内容失败时回退为普通文件
-        if (nativePath && addFileByPath(nativePath, file.size)) addedFileCount++
+        if (nativePath) addFileByPath(nativePath, file.size)
       }
-    } else {
+    } else if (nativePath) {
       // 非图片文件，或模型不支持图片理解时作为普通文件附件
-      if (nativePath) {
-        if (addFileByPath(nativePath, file.size)) addedFileCount++
-      }
+      addFileByPath(nativePath, file.size)
     }
-  }
-
-  const notices: string[] = []
-  if (addedImageCount > 0) notices.push(`已添加 ${addedImageCount} 张图片`)
-  if (addedFileCount > 0) notices.push(`已附加 ${addedFileCount} 个文件`)
-  if (notices.length > 0) {
-    showDropNotice(notices.join('，'))
   }
 }
 
@@ -505,7 +501,12 @@ export type { ComposerDraft }
 
 function submit(): void {
   const message = value.value.trim()
-  if ((!message && images.value.length === 0 && attachedFiles.value.length === 0) || props.disabled) return
+  if (composerControlsDisabled.value) return
+  if (isTypedCompactCommand(message)) {
+    submitCompactCommand()
+    return
+  }
+  if (compacting.value || (!message && images.value.length === 0 && attachedFiles.value.length === 0)) return
   if (images.value.length > 0 && !props.supportsImages) {
     imageNotice.value = '当前模型不支持图片理解，请切换支持视觉的模型。'
     return
@@ -527,7 +528,6 @@ function submit(): void {
   images.value = []
   attachedFiles.value = []
   imageNotice.value = ''
-  void nextTick(resize)
 }
 
 // ---- @ mentions and / slash command palette ----
@@ -555,7 +555,7 @@ const triggerItemsCount = computed(() => {
 })
 
 const showTriggerPopover = computed(() => {
-  if (props.disabled || !triggerMatch.value || triggerDismissed.value) return false
+  if (composerControlsDisabled.value || !triggerMatch.value || triggerDismissed.value) return false
   return true
 })
 
@@ -597,7 +597,7 @@ async function fetchMentionFiles(query: string): Promise<void> {
 
 function evaluateTriggers(resetDismiss = false): void {
   if (resetDismiss) triggerDismissed.value = false
-  if (props.disabled) {
+  if (composerControlsDisabled.value) {
     triggerMatch.value = null
     return
   }
@@ -629,7 +629,6 @@ function selectMentionFile(item: WorkspaceFileItem): void {
   triggerMatch.value = null
   triggerDismissed.value = false
   void nextTick(() => {
-    resize()
     if (textarea.value) {
       textarea.value.focus()
       textarea.value.setSelectionRange(applied.nextCursor, applied.nextCursor)
@@ -637,7 +636,19 @@ function selectMentionFile(item: WorkspaceFileItem): void {
   })
 }
 
+function submitCompactCommand(): void {
+  value.value = removeCompactCommandToken(value.value)
+  triggerMatch.value = null
+  triggerDismissed.value = false
+  emit('command', 'compact')
+  void nextTick(focus)
+}
+
 function selectSlashCommand(item: SlashCommandItem): void {
+  if (item.id === 'compact') {
+    submitCompactCommand()
+    return
+  }
   triggerMatch.value = null
   triggerDismissed.value = false
   if (item.id === 'clear') {
@@ -648,13 +659,12 @@ function selectSlashCommand(item: SlashCommandItem): void {
     triggerMatch.value = null
   triggerDismissed.value = false
   if (props.taskId) clearTaskDraft(props.taskId)
-    void nextTick(() => { resize(); focus() })
+    void nextTick(focus)
     return
   }
   if (item.id === 'optimize') {
     value.value = value.value.replace(/^\s*\/\S*\s*/, '').trim()
     void nextTick(() => {
-      resize()
       focus()
       void optimizeCurrentPrompt()
     })
@@ -664,7 +674,6 @@ function selectSlashCommand(item: SlashCommandItem): void {
   triggerMatch.value = null
   triggerDismissed.value = false
   if (props.taskId) clearTaskDraft(props.taskId)
-  void nextTick(resize)
   emit('command', item.id)
 }
 
@@ -690,6 +699,11 @@ onBeforeUnmount(() => {
 
 function handleKeydown(event: KeyboardEvent): void {
   if (event.isComposing) return
+  if (event.key === 'Enter' && !event.shiftKey && isTypedCompactCommand(value.value)) {
+    event.preventDefault()
+    submit()
+    return
+  }
   if (showTriggerPopover.value) {
     const count = triggerItemsCount.value
     if (event.key === 'Escape') {
@@ -738,10 +752,7 @@ function setValue(nextValue: string): void {
   if (props.taskId) {
     saveTaskDraft(props.taskId, nextValue, images.value, attachedFiles.value)
   }
-  void nextTick(() => {
-    resize()
-    focus()
-  })
+  void nextTick(focus)
 }
 
 function getValue(): string {
@@ -757,10 +768,7 @@ function populate(nextValue: string, nextImages?: ImageAttachment[], nextFiles?:
   if (props.taskId) {
     saveTaskDraft(props.taskId, nextValue, images.value, attachedFiles.value)
   }
-  void nextTick(() => {
-    resize()
-    focus()
-  })
+  void nextTick(focus)
 }
 
 function clearDraft(taskId?: string): void {
@@ -769,7 +777,22 @@ function clearDraft(taskId?: string): void {
 }
 
 defineExpose({ focus, setValue, getValue, populate, clearDraft })
-watch(value, resize)
+watch([value, () => props.obscured], resizeTextareaFallback, { flush: 'post' })
+
+let textareaResizeObserver: ResizeObserver | undefined
+onMounted(() => {
+  const input = textarea.value
+  if (!input || CSS.supports('field-sizing', 'content')) return
+  let width = input.clientWidth
+  resizeTextareaFallback()
+  textareaResizeObserver = new ResizeObserver(() => {
+    if (input.clientWidth === width) return
+    width = input.clientWidth
+    resizeTextareaFallback()
+  })
+  textareaResizeObserver.observe(input)
+})
+onBeforeUnmount(() => textareaResizeObserver?.disconnect())
 
 watch(() => props.taskId, (newTaskId, oldTaskId) => {
   // 1. 如果此前有活动的会话，暂存该会话当前未发送的草稿内容（文本及附件）
@@ -790,13 +813,9 @@ watch(() => props.taskId, (newTaskId, oldTaskId) => {
   }
 
   imageNotice.value = ''
-  previewImage.value = null
   triggerMatch.value = null
   triggerDismissed.value = false
-  void nextTick(() => {
-    resize()
-    focus()
-  })
+  void nextTick(focus)
 })
 
 watch(() => props.supportsImages, async (supported) => {
@@ -850,12 +869,8 @@ watch(() => props.supportsImages, async (supported) => {
 
 <template>
   <div v-show="!obscured" class="composer-frame">
-    <div v-if="$slots.context" class="composer-context-strip">
-      <slot name="context" />
-    </div>
     <div ref="shellRef" class="composer-shell" :class="{ 'drag-over': isDragOver }" @dragenter="handleDragEnter"
       @dragover="handleDragOver" @dragleave="handleDragLeave" @drop="handleDrop">
-      <p v-if="dropNotice" class="composer-image-notice" role="status">{{ dropNotice }}</p>
       <div v-if="attachedFiles.length" class="composer-files-strip" aria-label="待发送文件附件">
         <div v-for="file in attachedFiles" :key="file.id" class="composer-file-chip" :title="file.path">
           <span class="file-ext-badge" :class="fileExtClass(file.extension)">
@@ -869,7 +884,7 @@ watch(() => props.supportsImages, async (supported) => {
       </div>
       <div v-if="images.length" class="composer-image-strip" aria-label="待发送图片">
         <div v-for="image in images" :key="image.id" class="composer-image-card">
-          <button type="button" class="composer-image-preview" :title="`预览 ${image.name}`" @click="previewImage = image">
+          <button type="button" class="composer-image-preview" :title="`预览 ${image.name}`" @click="requestImagePreview(imageUrl(image), image.name, $event)">
             <img :src="imageUrl(image)" :alt="image.name">
           </button>
           <button type="button" class="composer-image-remove" :title="`移除 ${image.name}`" @click="removeImage(image.id)">
@@ -878,7 +893,11 @@ watch(() => props.supportsImages, async (supported) => {
         </div>
       </div>
       <p v-if="imageNotice" class="composer-image-notice" role="status">{{ imageNotice }}</p>
-      <textarea ref="textarea" v-model="value" :disabled="disabled" rows="1"
+      <div v-if="compactStatus" class="composer-compaction-status">
+        <span role="status">{{ compactStatus.message }}</span>
+        <button v-if="compactStatus.status === 'running'" type="button" @click="emit('cancelCompact')">取消</button>
+      </div>
+      <textarea ref="textarea" v-model="value" :disabled="composerControlsDisabled" rows="1"
         :placeholder="disabled ? (disabledPlaceholder || '恢复任务后可继续对话') : '随心输入（支持 @ 引用文件，/ 快捷命令）'"
         aria-label="消息" @input="evaluateTriggers(true)" @click="evaluateTriggers(false)"
         @keydown="handleKeydown" @paste="handlePaste" />
@@ -889,11 +908,11 @@ watch(() => props.supportsImages, async (supported) => {
             ref="plusTrigger"
             class="composer-plus-btn"
             type="button"
-            title="添加附件或优化提示词"
-            aria-label="添加附件或优化提示词"
+            title="添加附件"
+            aria-label="添加附件"
             aria-haspopup="menu"
             :aria-expanded="plusMenuOpen"
-            :disabled="disabled || selectingFiles"
+            :disabled="composerControlsDisabled || selectingFiles"
             @click="togglePlusMenu"
             @keydown="handlePlusMenuKeydown"
           >
@@ -903,19 +922,48 @@ watch(() => props.supportsImages, async (supported) => {
           <!-- Approval Mode Selector -->
           <ApprovalModeMenu
             :model-value="mode"
-            :disabled="disabled"
+            :disabled="composerControlsDisabled || obscured"
             @update:model-value="emit('changeMode', $event)"
           />
+          <div v-if="$slots.context" class="composer-toolbar-context">
+            <slot name="context" />
+          </div>
         </div>
 
         <div class="composer-toolbar-right">
+          <button
+            v-if="optimizePrompt"
+            type="button"
+            class="composer-optimize-btn"
+            :title="optimizing ? '正在优化提示词…' : '优化提示词'"
+            :aria-label="optimizing ? '正在优化提示词' : '优化提示词'"
+            :aria-busy="optimizing"
+            :disabled="composerControlsDisabled || busy || optimizing || !value.trim()"
+            @click="optimizeCurrentPrompt"
+          >
+            <LoaderCircle v-if="optimizing" class="spin" :size="15" aria-hidden="true" />
+            <Sparkles v-else :size="15" aria-hidden="true" />
+          </button>
+
+          <ContextWindowPopover
+            v-if="contextWindow"
+            :context="contextWindow"
+            :context-key="taskId"
+            :disabled="obscured"
+          />
+
           <!-- Unified Model & Reasoning Depth Menu -->
           <ModelReasoningMenu
             :model="model"
             :models="models"
+            :model-labels="modelLabels"
             :reasoning-level="reasoningLevel"
             :reasoning-levels="reasoningLevels"
-            :disabled="disabled"
+            :default-reasoning-level="defaultReasoningLevel"
+            :context-key="taskId"
+            :model-change-pending="modelChangePending"
+            :model-selection-locked="busy"
+            :disabled="disabled || obscured"
             @update:model="emit('changeModel', $event)"
             @update:reasoning-level="emit('changeReasoningLevel', $event)"
           />
@@ -938,7 +986,7 @@ watch(() => props.supportsImages, async (supported) => {
             :class="{ active: Boolean(value.trim() || images.length > 0 || attachedFiles.length > 0) }"
             :title="busy ? '排队发送（本轮结束后自动发送）' : '发送'"
             :aria-label="busy ? '排队发送消息' : '发送消息'"
-            :disabled="disabled || (!value.trim() && images.length === 0 && attachedFiles.length === 0) || (images.length > 0 && !supportsImages)"
+            :disabled="sendDisabled"
             @click="submit"
           >
             <ArrowUp :size="18" />
@@ -978,18 +1026,6 @@ watch(() => props.supportsImages, async (supported) => {
         >
           <ImageIcon :size="15" />
           <span>添加图片</span>
-        </button>
-        <button
-          type="button"
-          class="plus-popover-item"
-          :class="{ disabled: !value.trim() || busy || optimizing }"
-          :disabled="!value.trim() || busy || optimizing"
-          role="menuitem"
-          @click="handlePlusOptimizePrompt"
-        >
-          <LoaderCircle v-if="optimizing" class="spin" :size="15" />
-          <Sparkles v-else :size="15" />
-          <span>优化提示词</span>
         </button>
       </section>
     </Transition>
@@ -1040,7 +1076,7 @@ watch(() => props.supportsImages, async (supported) => {
             <small v-if="workspacePath">↑↓ 选择 · Enter 引用并附加</small>
           </header>
           <div v-if="!workspacePath" class="composer-trigger-empty">
-            请先在左下角选择项目工作目录，以检索文件
+            请先选择项目工作目录，以检索文件
           </div>
           <div v-else-if="mentionLoading && mentionFiles.length === 0" class="composer-trigger-empty">
             正在索引工作区文件…
@@ -1069,6 +1105,24 @@ watch(() => props.supportsImages, async (supported) => {
     </Transition>
   </Teleport>
 
-  <ImagePreviewDialog :src="previewImage ? imageUrl(previewImage) : undefined" :name="previewImage?.name"
-    @close="previewImage = null" />
 </template>
+
+<style scoped>
+.composer-compaction-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px;
+  color: var(--muted, inherit);
+  font-size: 12px;
+}
+
+.composer-compaction-status button {
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+</style>

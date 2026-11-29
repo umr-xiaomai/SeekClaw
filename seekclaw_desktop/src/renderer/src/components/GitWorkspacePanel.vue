@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import {
   ArrowLeft,
   Braces,
@@ -50,6 +51,8 @@ interface TreeNode {
   children?: TreeNode[]
 }
 
+const DEFAULT_PANEL_WIDTH = 390
+
 const props = withDefaults(defineProps<{
   open: boolean
   project?: ProjectItem
@@ -57,7 +60,7 @@ const props = withDefaults(defineProps<{
   diffOverride?: ToolDiffPreview | null
   width?: number
 }>(), {
-  width: 240
+  width: DEFAULT_PANEL_WIDTH
 })
 
 const emit = defineEmits<{
@@ -77,9 +80,9 @@ let resizeStartWidth = 0
 
 const MIN_PANEL_WIDTH = 180
 const MAX_PANEL_WIDTH = 1400
-const DEFAULT_PANEL_WIDTH = 240
 
-const panelRef = ref<HTMLElement | null>(null)
+const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
+const panelRef = computed(() => panelShell.value?.element)
 const branchSearchInputRef = ref<HTMLInputElement | null>(null)
 const newBranchInputRef = ref<HTMLInputElement | null>(null)
 
@@ -613,25 +616,21 @@ onBeforeUnmount(() => {
 
 <template>
   <Transition name="side-panel">
-    <aside
-      ref="panelRef"
+    <WorkspaceSidePanel
+      ref="panelShell"
       v-if="open"
       class="git-panel codex-git-workbench"
       :class="{ 'is-resizing': resizing || treeResizing }"
       :style="panelStyle"
       :aria-label="diffOverride ? '文件变更' : '项目 Git 工具'"
+      close-label="关闭 Git 面板"
+      resize-label="调整 Git 面板宽度"
+      @close="emit('close')"
+      @resize-start="startResize"
+      @resize-reset="resetPanelWidth"
       @click="closeMenu(); closeBranchMenu()"
     >
-      <div
-        class="git-panel-resize-handle"
-        role="separator"
-        aria-label="调整 Git 面板宽度"
-        aria-orientation="vertical"
-        @pointerdown="startResize"
-        @dblclick="resetPanelWidth"
-      />
-
-      <header class="git-panel-header">
+      <template #header>
         <div class="git-panel-title">
           <div v-if="diffOverride" class="git-header-title-badge">
             <Braces :size="16" />
@@ -652,8 +651,8 @@ onBeforeUnmount(() => {
             <RefreshCw :size="15" :class="{ spin: loading }" />
           </button>
         </div>
-
-        <div class="git-panel-header-actions">
+      </template>
+      <template #actions>
           <button
             v-if="!diffOverride"
             class="icon-button-mini"
@@ -674,123 +673,134 @@ onBeforeUnmount(() => {
           >
             <TerminalSquare :size="15" />
           </button>
-          <button class="icon-button-mini" title="关闭面板" aria-label="关闭 Git 面板" @click="emit('close')">
-            <X :size="14" />
-          </button>
-        </div>
-      </header>
+      </template>
+
+      <div v-if="!diffOverride" class="git-panel-tabs" role="tablist" aria-label="Git 视图">
+        <button :class="{ active: tab === 'diff' }" role="tab" :aria-selected="tab === 'diff'" @click="selectTab('diff')">
+          <Braces :size="15" />
+          <span>更改 ({{ parsedFiles.length }})</span>
+        </button>
+        <button :class="{ active: tab === 'history' }" role="tab" :aria-selected="tab === 'history'" @click="selectTab('history')">
+          <History :size="15" />
+          <span>提交记录</span>
+        </button>
+      </div>
 
       <div v-if="!diffOverride && tab === 'diff'" class="git-workbench-toolbar">
         <div class="git-toolbar-row-top">
-          <button type="button" class="git-branch-stats-chip" title="切换分支" aria-label="切换分支" :aria-expanded="branchMenuOpen" aria-haspopup="dialog" @click.stop="toggleBranchMenu">
-            <span class="git-branch-label">
-              <span>分支</span>
-              <ChevronDown :size="13" />
-            </span>
+          <div class="git-branch-slot">
+            <button
+              type="button"
+              class="git-upstream-tracking-pill"
+              :title="overview?.upstream ? `${overview.branch} → ${overview.upstream}` : overview?.branch || '本地分支'"
+              :aria-label="overview?.branch ? `切换分支，当前分支 ${overview.branch}` : '切换分支'"
+              :aria-expanded="branchMenuOpen"
+              aria-haspopup="dialog"
+              @click.stop="toggleBranchMenu"
+            >
+              <GitBranch :size="14" aria-hidden="true" />
+              <span class="tracking-current">{{ overview?.branch || '分支' }}</span>
+              <span v-if="overview?.upstream" class="tracking-arrow" aria-hidden="true">→</span>
+              <span v-if="overview?.upstream" class="tracking-remote">{{ overview.upstream }}</span>
+              <ChevronDown :size="12" class="tracking-chevron" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="git-diff-tools">
             <span class="git-stats-summary">
               <span v-if="totalAdditions > 0" class="stat-add">+{{ totalAdditions }}</span>
               <span v-if="totalDeletions > 0" class="stat-del">-{{ totalDeletions }}</span>
               <span v-if="totalAdditions === 0 && totalDeletions === 0" class="stat-clean">0</span>
             </span>
-          </button>
+            <div class="git-toolbar-actions" @click.stop>
+              <button
+                type="button"
+                class="git-tool-btn"
+                :class="{ active: menuOpen }"
+                title="更多选项"
+                aria-label="更多 Git 选项"
+                :aria-expanded="menuOpen"
+                aria-haspopup="menu"
+                @click.stop="toggleMenu"
+              >
+                <MoreHorizontal :size="15" />
+              </button>
 
-          <div class="git-toolbar-actions" @click.stop>
-            <button
-              type="button"
-              class="git-tool-btn"
-              :class="{ active: menuOpen }"
-              title="更多选项"
-              aria-label="更多 Git 选项"
-              :aria-expanded="menuOpen"
-              aria-haspopup="menu"
-              @click.stop="toggleMenu"
-            >
-              <MoreHorizontal :size="15" />
-            </button>
+              <button
+                type="button"
+                class="git-tool-btn"
+                :title="isAllCollapsed ? '展开全部差异' : '折叠全部差异'"
+                :aria-label="isAllCollapsed ? '展开全部差异' : '折叠全部差异'"
+                @click="toggleCollapseAll"
+              >
+                <Layers :size="15" />
+              </button>
 
-            <button
-              type="button"
-              class="git-tool-btn"
-              :title="isAllCollapsed ? '展开全部差异' : '折叠全部差异'"
-              :aria-label="isAllCollapsed ? '展开全部差异' : '折叠全部差异'"
-              @click="toggleCollapseAll"
-            >
-              <Layers :size="15" />
-            </button>
+              <button
+                type="button"
+                class="git-tool-btn"
+                title="复制完整 Patch"
+                aria-label="复制完整 Patch"
+                @click="copyToClipboard(displayedDiff, '已复制完整差异 Patch')"
+              >
+                <Copy :size="15" />
+              </button>
 
-            <button
-              type="button"
-              class="git-tool-btn"
-              title="复制完整 Patch"
-              aria-label="复制完整 Patch"
-              @click="copyToClipboard(displayedDiff, '已复制完整差异 Patch')"
-            >
-              <Copy :size="15" />
-            </button>
+              <Transition name="popover-fade">
+                <div v-if="menuOpen" class="git-more-menu-popover" role="menu">
+                  <button type="button" class="git-menu-item" @click="refresh(); closeMenu()">
+                    <RefreshCw :size="14" />
+                    <span>刷新</span>
+                  </button>
 
-            <Transition name="popover-fade">
-              <div v-if="menuOpen" class="git-more-menu-popover" role="menu">
-                <button type="button" class="git-menu-item" @click="refresh(); closeMenu()">
-                  <RefreshCw :size="14" />
-                  <span>刷新</span>
-                </button>
+                  <button
+                    type="button"
+                    class="git-menu-item"
+                    @click="wrapLines = !wrapLines; closeMenu()"
+                  >
+                    <WrapText :size="14" />
+                    <span>自动换行</span>
+                    <Check v-if="wrapLines" :size="14" class="menu-item-check" />
+                  </button>
 
-                <button
-                  type="button"
-                  class="git-menu-item"
-                  @click="wrapLines = !wrapLines; closeMenu()"
-                >
-                  <WrapText :size="14" />
-                  <span>自动换行</span>
-                  <Check v-if="wrapLines" :size="14" class="menu-item-check" />
-                </button>
+                  <button
+                    type="button"
+                    class="git-menu-item"
+                    @click="collapseAll(false); closeMenu()"
+                  >
+                    <Layers :size="14" />
+                    <span>展开全部差异</span>
+                  </button>
 
-                <button
-                  type="button"
-                  class="git-menu-item"
-                  @click="collapseAll(false); closeMenu()"
-                >
-                  <Layers :size="14" />
-                  <span>展开全部差异</span>
-                </button>
+                  <button
+                    type="button"
+                    class="git-menu-item"
+                    @click="collapseAll(true); closeMenu()"
+                  >
+                    <Layers :size="14" />
+                    <span>折叠全部差异</span>
+                  </button>
 
-                <button
-                  type="button"
-                  class="git-menu-item"
-                  @click="collapseAll(true); closeMenu()"
-                >
-                  <Layers :size="14" />
-                  <span>折叠全部差异</span>
-                </button>
+                  <div class="git-menu-divider" />
 
-                <div class="git-menu-divider" />
+                  <button
+                    type="button"
+                    class="git-menu-item"
+                    @click="wordDiffEnabled = !wordDiffEnabled; closeMenu()"
+                  >
+                    <FileText :size="14" />
+                    <span>词级差异</span>
+                    <Check v-if="wordDiffEnabled" :size="14" class="menu-item-check" />
+                  </button>
 
-                <button
-                  type="button"
-                  class="git-menu-item"
-                  @click="wordDiffEnabled = !wordDiffEnabled; closeMenu()"
-                >
-                  <FileText :size="14" />
-                  <span>词级差异</span>
-                  <Check v-if="wordDiffEnabled" :size="14" class="menu-item-check" />
-                </button>
-
-                <button type="button" class="git-menu-item" @click="copyGitApply">
-                  <Copy :size="14" />
-                  <span>复制 git apply 命令</span>
-                </button>
-              </div>
-            </Transition>
+                  <button type="button" class="git-menu-item" @click="copyGitApply">
+                    <Copy :size="14" />
+                    <span>复制 git apply 命令</span>
+                  </button>
+                </div>
+              </Transition>
+            </div>
           </div>
-        </div>
-
-        <div class="git-toolbar-row-bottom">
-          <button type="button" class="git-upstream-tracking-pill" :title="overview?.upstream ? `追踪远端: ${overview.upstream}` : '本地分支'" :aria-expanded="branchMenuOpen" aria-haspopup="dialog" @click.stop="toggleBranchMenu">
-            <span class="tracking-current">{{ overview?.branch || 'master' }}</span>
-            <span v-if="overview?.upstream" class="tracking-arrow">→</span>
-            <span v-if="overview?.upstream" class="tracking-remote">{{ overview.upstream }}</span>
-            <ChevronDown :size="12" class="tracking-chevron" />
-          </button>
         </div>
 
         <Transition name="popover-fade">
@@ -920,17 +930,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </Transition>
-      </div>
-
-      <div v-if="!diffOverride" class="git-panel-tabs" role="tablist" aria-label="Git 视图">
-        <button :class="{ active: tab === 'diff' }" role="tab" :aria-selected="tab === 'diff'" @click="selectTab('diff')">
-          <Braces :size="15" />
-          <span>更改 ({{ parsedFiles.length }})</span>
-        </button>
-        <button :class="{ active: tab === 'history' }" role="tab" :aria-selected="tab === 'history'" @click="selectTab('history')">
-          <History :size="15" />
-          <span>提交记录</span>
-        </button>
       </div>
 
       <div class="git-panel-workbench-body">
@@ -1090,17 +1089,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-
-            <button
-              v-if="!showFileTree && parsedFiles.length > 0"
-              type="button"
-              class="git-tree-floating-toggle"
-              title="展开文件列表"
-              @click="showFileTree = true"
-            >
-              <PanelRightOpen :size="13" />
-              <span>文件 ({{ parsedFiles.length }})</span>
-            </button>
 
             <div
               v-if="showFileTree"
@@ -1425,7 +1413,7 @@ onBeforeUnmount(() => {
           <span>{{ copyToast }}</span>
         </div>
       </Transition>
-    </aside>
+    </WorkspaceSidePanel>
   </Transition>
 </template>
 

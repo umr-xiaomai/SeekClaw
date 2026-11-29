@@ -11,21 +11,28 @@ namespace SeekClaw.Runtime.Providers;
 public interface ILlmHttpFactory
 {
     HttpClient GetClient(ProviderConfig provider);
+    HttpClient GetSingleSendClient(ProviderConfig provider) => GetClient(provider);
 }
 
 public sealed class LlmHttpFactory : ILlmHttpFactory, IDisposable
 {
     private readonly ConcurrentDictionary<string, HttpClient> _clients = new();
 
-    public HttpClient GetClient(ProviderConfig provider)
+    public HttpClient GetClient(ProviderConfig provider) => GetClient(provider, singleSend: false);
+
+    public HttpClient GetSingleSendClient(ProviderConfig provider) => GetClient(provider, singleSend: true);
+
+    private HttpClient GetClient(ProviderConfig provider, bool singleSend)
     {
-        var key = $"{provider.Id}|{provider.BaseUrl}|{provider.Proxy}|{provider.TimeoutSeconds}";
+        var key = $"{provider.Id}|{provider.BaseUrl}|{provider.Proxy}|{provider.TimeoutSeconds}|{singleSend}";
         return _clients.GetOrAdd(key, _ =>
         {
             var handler = new SocketsHttpHandler
             {
                 ConnectTimeout = TimeSpan.FromSeconds(Math.Clamp(provider.TimeoutSeconds, 1, 30)),
-                PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+                AllowAutoRedirect = !singleSend,
+                // Replay on a fresh connection to avoid resending on a stale pooled connection.
+                PooledConnectionLifetime = singleSend ? TimeSpan.Zero : TimeSpan.FromMinutes(10),
                 AutomaticDecompression = DecompressionMethods.All,
             };
             if (!string.IsNullOrWhiteSpace(provider.Proxy))

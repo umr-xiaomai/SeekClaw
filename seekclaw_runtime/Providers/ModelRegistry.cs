@@ -7,6 +7,7 @@ public sealed record ModelInfo(ProviderConfig Provider, ModelConfig Model)
 {
     public string Ref => $"{Provider.Id}/{Model.Id}";
     public ModelCapabilities Capabilities => Model.Capabilities;
+    public ResolvedModelCapacity Capacity => ModelCapabilityResolver.ResolveCapacity(Provider, Model);
 }
 
 public interface IModelRegistry

@@ -15,7 +15,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
     public async IAsyncEnumerable<LlmStreamEvent> StreamAsync(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
-        var http = httpFactory.GetClient(request.Provider);
+        var http = request.SingleSend ? httpFactory.GetSingleSendClient(request.Provider) : httpFactory.GetClient(request.Provider);
         var url = LlmUrl.JoinV1(request.Provider.BaseUrl, "messages");
         var hasImages = request.Messages.Any(message => message.Images is { Count: > 0 });
 
@@ -24,6 +24,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
             Content = new StringContent(BuildBody(request).ToJsonString(), Encoding.UTF8, "application/json"),
         };
         ApplyHeaders(message, request);
+        if (request.SingleSend) message.Headers.ConnectionClose = true;
 
         using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         headerCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, request.Provider.TimeoutSeconds)));
@@ -53,24 +54,15 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 var status = (int)response.StatusCode;
                 var body = "";
                 try { body = await response.Content.ReadAsStringAsync(headerCts.Token).ConfigureAwait(false); } catch { }
-                var detail = OpenAiCompatibleClient.ExtractErrorMessage(body);
-                throw new LlmException(
-                    $"{request.Provider.Id} returned HTTP {status}: {detail}",
-                    status,
-                    retryable: status is 408 or 409 or 429 or 529 or >= 500)
-                {
-                    RetryAfter = DeepSeekOptimizationPolicy.ExtractRetryAfter(response),
-                    ErrorCode = DeepSeekOptimizationPolicy.ClassifyErrorCode(status, detail),
-                };
+                throw LlmApiErrors.FromBody(request.Provider.Id, status, body,
+                    DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
             }
 
             // Compatible gateways do not always honour stream=false. If one answers with
             // SSE anyway, keep using the streaming parser instead of buffering forever.
-            var isEventStream = string.Equals(
-                response.Content.Headers.ContentType?.MediaType,
-                "text/event-stream",
-                StringComparison.OrdinalIgnoreCase);
-            if (hasImages && !isEventStream)
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            var isEventStream = string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase);
+            if (!isEventStream && (hasImages || LlmApiErrors.IsJson(mediaType)))
             {
                 string body;
                 try { body = await response.Content.ReadAsStringAsync(headerCts.Token).ConfigureAwait(false); }
@@ -93,7 +85,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 }
 
                 var completion = DeepSeekOptimizationPolicy.ValidateCompletion(
-                    ParseCompletion(node, request.Provider.Id), request);
+                    ParseCompletion(node, request.Provider.Id, (int)response.StatusCode), request);
                 if (completion.Thinking.Length > 0) yield return new LlmThinkingDelta(completion.Thinking);
                 foreach (var call in completion.ToolCalls)
                     yield return new LlmToolCallStarted(call.Id, call.Name);
@@ -161,9 +153,8 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                     }
 
                     var type = node?["type"]?.GetValue<string>() ?? sse.Event ?? "";
-                    if (type == "error")
-                        throw new LlmException(
-                            $"{request.Provider.Id} stream error: {node?["error"]?["message"]?.GetValue<string>() ?? "unknown"}");
+                    if (sse.Event == "error" || LlmApiErrors.IsErrorPayload(node))
+                        throw LlmApiErrors.FromPayload($"{request.Provider.Id} stream error", node, (int)response.StatusCode, retryable: true);
 
                     foreach (var evt in acc.Consume(type, node)) yield return evt;
                     if (type == "message_stop")
@@ -185,14 +176,14 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         }
     }
 
-    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId)
+    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, int? status = null)
     {
         // Non-object payloads must not reach the indexer below ("The node must be of
         // type 'JsonObject'."); report them as a clean provider error instead.
         if (root is not JsonObject obj)
             throw new LlmException($"{providerId} returned an invalid non-streaming response.", retryable: false);
-        if (obj["error"] is JsonNode error)
-            throw new LlmException($"{providerId} returned an error: {OpenAiCompatibleClient.ExtractErrorMessage(error.ToJsonString())}", retryable: false);
+        if (LlmApiErrors.IsErrorPayload(obj))
+            throw LlmApiErrors.FromPayload($"{providerId} returned an error", obj, status);
 
         if (obj["content"] is not JsonArray content)
             throw new LlmException($"{providerId} returned no completion content.", retryable: false);
@@ -242,10 +233,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         }
 
         var usage = obj["usage"] as JsonObject;
-        var inputTokens = usage?["input_tokens"]?.GetValue<long>() ?? 0;
-        var outputTokens = usage?["output_tokens"]?.GetValue<long>() ?? 0;
-        var cachedTokens = usage?["cache_read_input_tokens"]?.GetValue<long>() ?? 0;
-        var cacheCreationTokens = usage?["cache_creation_input_tokens"]?.GetValue<long>() ?? 0;
+
         return new LlmCompletion
         {
             Text = text.ToString(),
@@ -253,12 +241,21 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
             ThinkingSignature = thinkingSignature.Length == 0 ? null : thinkingSignature.ToString(),
             ToolCalls = calls,
             FinishReason = obj["stop_reason"]?.GetValue<string>() ?? "",
-            Usage = new TokenUsage(inputTokens, outputTokens)
-            {
-                TotalInputTokens = inputTokens + cachedTokens + cacheCreationTokens,
-                CachedInputTokens = cachedTokens,
-                CacheCreationInputTokens = cacheCreationTokens,
-            },
+            Usage = NormalizeUsage(usage?["input_tokens"]?.GetValue<long>(), usage?["output_tokens"]?.GetValue<long>(),
+                usage?["cache_read_input_tokens"]?.GetValue<long>(), usage?["cache_creation_input_tokens"]?.GetValue<long>()),
+        };
+    }
+
+    private static TokenUsage NormalizeUsage(long? input, long? output, long? cached, long? cacheCreation)
+    {
+        // Anthropic reports uncached, cache-read, and cache-write inputs separately.
+        var total = (input ?? 0) + (cached ?? 0) + (cacheCreation ?? 0);
+        return new(input ?? 0, output ?? 0)
+        {
+            TotalInputTokens = total,
+            CachedInputTokens = cached ?? 0,
+            CacheCreationInputTokens = cacheCreation ?? 0,
+            Reported = new(input.HasValue ? total : null, output, cached, cacheCreation),
         };
     }
 
@@ -421,7 +418,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 : request.System;
         }
 
-        if (optimizeDeepSeek)
+        if (DeepSeekOptimizationPolicy.UsesThinkingWire(request))
         {
             if (DeepSeekOptimizationPolicy.ThinkingWire(request) is { } thinkingWire)
                 body["thinking"] = thinkingWire;
@@ -430,12 +427,14 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
             if (request.Temperature is { } temp)
                 body["temperature"] = temp;
         }
+        else if (ReasoningLevelAdapter.AnthropicAdaptiveEffort(request) is { } effort)
+        {
+            body["thinking"] = new JsonObject { ["type"] = "adaptive" };
+            body["output_config"] = new JsonObject { ["effort"] = effort };
+        }
         else
         {
-            var thinkingBudget = request.EnableThinking
-                && (request.Model.Capabilities.Thinking || request.Model.Capabilities.SupportedReasoningLevels is not null)
-                ? ReasoningLevelAdapter.AnthropicBudget(request)
-                : 0;
+            var thinkingBudget = ReasoningLevelAdapter.AnthropicBudget(request);
             if (thinkingBudget > 0)
                 body["thinking"] = new JsonObject
                 {
@@ -597,10 +596,10 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         private readonly StringBuilder _thinkingSignature = new();
         private readonly Dictionary<int, (string Id, string Name, StringBuilder Args)> _toolBlocks = [];
         private readonly HashSet<string> _usedToolIds = new(StringComparer.Ordinal);
-        private long _inputTokens;
-        private long _cachedInputTokens;
-        private long _cacheCreationInputTokens;
-        private long _outputTokens;
+        private long? _inputTokens;
+        private long? _cachedInputTokens;
+        private long? _cacheCreationInputTokens;
+        private long? _outputTokens;
         private string _finishReason = "";
 
         private string AllocateToolId(int startIndex)
@@ -617,10 +616,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
             {
                 case "message_start":
                 {
-                    var usage = node?["message"]?["usage"];
-                    _inputTokens = usage?["input_tokens"]?.GetValue<long>() ?? 0;
-                    _cachedInputTokens = usage?["cache_read_input_tokens"]?.GetValue<long>() ?? 0;
-                    _cacheCreationInputTokens = usage?["cache_creation_input_tokens"]?.GetValue<long>() ?? 0;
+                    ReadUsage(node?["message"]?["usage"], includeOutput: false);
                     break;
                 }
 
@@ -674,13 +670,18 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 case "message_delta":
                 {
                     _finishReason = node?["delta"]?["stop_reason"]?.GetValue<string>() ?? _finishReason;
-                    var deltaUsage = node?["usage"];
-                    _outputTokens = deltaUsage?["output_tokens"]?.GetValue<long>() ?? _outputTokens;
-                    _cachedInputTokens = deltaUsage?["cache_read_input_tokens"]?.GetValue<long>() ?? _cachedInputTokens;
-                    _cacheCreationInputTokens = deltaUsage?["cache_creation_input_tokens"]?.GetValue<long>() ?? _cacheCreationInputTokens;
+                    ReadUsage(node?["usage"]);
                     break;
                 }
             }
+        }
+
+        private void ReadUsage(JsonNode? usage, bool includeOutput = true)
+        {
+            _inputTokens = usage?["input_tokens"]?.GetValue<long>() ?? _inputTokens;
+            if (includeOutput) _outputTokens = usage?["output_tokens"]?.GetValue<long>() ?? _outputTokens;
+            _cachedInputTokens = usage?["cache_read_input_tokens"]?.GetValue<long>() ?? _cachedInputTokens;
+            _cacheCreationInputTokens = usage?["cache_creation_input_tokens"]?.GetValue<long>() ?? _cacheCreationInputTokens;
         }
 
         public LlmCompletion Build() => new()
@@ -696,13 +697,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                     kv.Value.Name,
                     kv.Value.Args.Length == 0 ? "{}" : kv.Value.Args.ToString()))
                 .ToList(),
-            Usage = new TokenUsage(_inputTokens, _outputTokens)
-            {
-                // Anthropic reports uncached, cache-read and cache-write input separately.
-                TotalInputTokens = _inputTokens + _cachedInputTokens + _cacheCreationInputTokens,
-                CachedInputTokens = _cachedInputTokens,
-                CacheCreationInputTokens = _cacheCreationInputTokens,
-            },
+            Usage = NormalizeUsage(_inputTokens, _outputTokens, _cachedInputTokens, _cacheCreationInputTokens),
             FinishReason = _finishReason,
         };
     }

@@ -28,6 +28,29 @@ public interface IProviderManager
         Func<ModelInfo, bool>? candidateFilter = null,
         ModelInfo? pinnedModel = null);
 
+    /// <summary>Prepares the request against the actual candidate before each attempt.</summary>
+    async IAsyncEnumerable<LlmStreamEvent> StreamPreparedAsync(
+        Func<ModelInfo, CancellationToken, Task<LlmRequest>> prepareRequest,
+        WorkspaceConfig? workspace,
+        [EnumeratorCancellation] CancellationToken ct,
+        Func<ModelInfo, bool>? candidateFilter = null,
+        ModelInfo? pinnedModel = null)
+    {
+        // Existing implementations can use the pinned one-candidate compatibility route.
+        var candidate = pinnedModel ?? (candidateFilter is null
+            ? ResolveActive(workspace)
+            : BuildCandidates(workspace).FirstOrDefault(candidateFilter));
+        if (candidate is null || (pinnedModel is not null && candidateFilter?.Invoke(candidate) == false))
+            throw new LlmException("No compatible models configured.", retryable: false);
+        var request = await prepareRequest(candidate, ct).ConfigureAwait(false);
+        await foreach (var evt in StreamAsync(_ => request, workspace, ct, pinnedModel: candidate).ConfigureAwait(false))
+            yield return evt;
+    }
+
+    /// <summary>Replays a single request on the supplied route.</summary>
+    IAsyncEnumerable<LlmStreamEvent> StreamSingleAsync(ModelInfo model, LlmRequest request, CancellationToken ct) =>
+        StreamAsync(_ => request with { SingleSend = true }, null, ct, pinnedModel: model);
+
     /// <summary>Sends a minimal real completion to verify a model end-to-end.</summary>
     Task<(bool Success, string Detail, double LatencyMs)> TestModelAsync(ModelInfo model, CancellationToken ct = default);
 
@@ -95,12 +118,29 @@ public sealed class ProviderManager(
         return healthy.Count > 0 ? healthy : chain;
     }
 
-    public async IAsyncEnumerable<LlmStreamEvent> StreamAsync(
-        Func<ModelInfo, LlmRequest> requestFactory,
-        WorkspaceConfig? workspace,
-        [EnumeratorCancellation] CancellationToken ct,
-        Func<ModelInfo, bool>? candidateFilter = null,
-        ModelInfo? pinnedModel = null)
+    public IAsyncEnumerable<LlmStreamEvent> StreamAsync(
+        Func<ModelInfo, LlmRequest> requestFactory, WorkspaceConfig? workspace, CancellationToken ct,
+        Func<ModelInfo, bool>? candidateFilter = null, ModelInfo? pinnedModel = null) =>
+        StreamPreparedAsync((model, _) => Task.FromResult(requestFactory(model)), workspace, ct, candidateFilter, pinnedModel);
+
+    public IAsyncEnumerable<LlmStreamEvent> StreamPreparedAsync(
+        Func<ModelInfo, CancellationToken, Task<LlmRequest>> prepareRequest,
+        WorkspaceConfig? workspace, CancellationToken ct,
+        Func<ModelInfo, bool>? candidateFilter = null, ModelInfo? pinnedModel = null) =>
+        StreamCoreAsync(prepareRequest, workspace, candidateFilter, pinnedModel, singleSend: false, ct);
+
+    public IAsyncEnumerable<LlmStreamEvent> StreamSingleAsync(ModelInfo model, LlmRequest request, CancellationToken ct) =>
+        StreamCoreAsync((_, _) => Task.FromResult(request with
+        {
+            Provider = model.Provider,
+            Model = model.Model,
+            SingleSend = true,
+        }), null, null, model, singleSend: true, ct);
+
+    private async IAsyncEnumerable<LlmStreamEvent> StreamCoreAsync(
+        Func<ModelInfo, CancellationToken, Task<LlmRequest>> prepareRequest,
+        WorkspaceConfig? workspace, Func<ModelInfo, bool>? candidateFilter, ModelInfo? pinnedModel,
+        bool singleSend, [EnumeratorCancellation] CancellationToken ct)
     {
         IReadOnlyList<ModelInfo> candidates = pinnedModel is null ? BuildCandidates(workspace) : [pinnedModel];
         if (candidateFilter is not null)
@@ -130,16 +170,19 @@ public sealed class ProviderManager(
                     candidates[candidateIndex - 1].Ref, model.Ref, lastError?.Message ?? "failover"));
 
             var probeAcquired = Breaker.TryBeginHalfOpenProbe(model.Ref);
+            var retriedReasoning = false;
             try
             {
-                for (var attempt = 1; attempt <= Math.Max(1, Retry.MaxAttempts); attempt++)
+                for (var attempt = 1; attempt <= (singleSend ? 1 : Math.Max(1, Retry.MaxAttempts)); attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
 
-                    var stopwatch = Stopwatch.StartNew();
                     var hasOutput = false;
                     LlmCompletion? completion = null;
                     LlmException? failure = null;
+                    var request = await prepareRequest(model, ct).ConfigureAwait(false);
+                    var stopwatch = Stopwatch.StartNew();
+                    var sentReasoning = !singleSend && ReasoningLevelAdapter.HasWireReasoning(request);
                     IAsyncEnumerator<LlmStreamEvent>? stream = null;
 
                     // The finally below disposes the provider stream on every exit path,
@@ -150,7 +193,8 @@ public sealed class ProviderManager(
                     {
                         try
                         {
-                            stream = TryOpenStream(model, requestFactory, ct);
+                            var client = clientFactory.GetClient(model.Provider.Kind);
+                            stream = client.StreamAsync(request, ct).GetAsyncEnumerator(ct);
                         }
                         catch (LlmException ex)
                         {
@@ -172,7 +216,20 @@ public sealed class ProviderManager(
                             }
 
                             hasOutput = true;
-                            if (evt is LlmCompleted done) completion = done.Completion;
+                            if (evt is LlmCompleted done)
+                            {
+                                stopwatch.Stop();
+                                completion = done.Completion;
+                                if (request.MainContext is { } main && completion.CanCaptureContextUsage)
+                                {
+                                    completion = completion with
+                                    {
+                                        ContextUsage = Agents.ContextRequestBudget.CaptureUsage(model.Ref, request,
+                                            main.Estimate, completion.Usage.GetReported(), main.BoundModelRef),
+                                    };
+                                    evt = new LlmCompleted(completion);
+                                }
+                            }
                             yield return evt;
                             // Completion is authoritative. Never read/retry past this boundary:
                             // the caller may now execute the completed tool calls.
@@ -189,27 +246,33 @@ public sealed class ProviderManager(
                     if (failure is null && completion is not null)
                     {
                         Breaker.RecordSuccess(model.Ref);
-                        RecordUsage(model, completion, stopwatch, success: true);
+                        RecordUsage(model, completion, stopwatch, success: true, step: request.MainContext?.Step);
                         yield break;
                     }
 
                     failure ??= new LlmException($"{model.Provider.Id} stream ended without a completed response.");
                     lastError = failure;
+                    RecordUsage(model, null, stopwatch, success: false);
+                    if (failure is LlmContextOverflowException) throw failure;
+                    if (LlmApiErrors.IsContextOverflow(failure))
+                        throw LlmApiErrors.ContextOverflow(model, failure);
                     if (failure.Retryable)
                         Breaker.RecordFailure(model.Ref);
-                    RecordUsage(model, null, stopwatch, success: false);
+                    if (singleSend) throw failure;
 
                     // Only repeat this model invocation, whose tool calls have not been
                     // committed. Earlier tool executions remain in request history.
                     //
-                    // A 400 that names a reasoning parameter means the model does not accept
-                    // it: disable the declaration and retry once before treating it as a
-                    // transport failure (the corrected capability is persisted by Save()).
-                    if (!hasOutput && TryDisableRejectedReasoning(model, failure))
+                    // Remember this observation independently of the user declaration. One retry
+                    // is allowed even when the transport retry budget is exhausted.
+                    if (!hasOutput && !retriedReasoning && sentReasoning
+                        && IsReasoningParameterRejection(failure))
                     {
+                        ModelCapabilityResolver.RecordReasoningRejection(request.Provider, request.Model);
+                        retriedReasoning = true;
                         eventBus.Publish(new StatusEvent(
                             "Model rejected reasoning parameters; retrying without them.", model.Ref));
-                        attempt--; // capability correction, not a transport retry
+                        attempt--;
                         continue;
                     }
 
@@ -285,6 +348,9 @@ public sealed class ProviderManager(
         return new LlmException(builder.ToString(), lastError?.StatusCode, retryable: transient.Count > 0, inner: lastError)
         {
             RetryAfter = transient.Select(error => error.RetryAfter).Max(),
+            ErrorCode = lastError?.ErrorCode,
+            ErrorType = lastError?.ErrorType,
+            ErrorParameter = lastError?.ErrorParameter,
         };
     }
 
@@ -406,9 +472,77 @@ public sealed class ProviderManager(
             DetectedContextWindow = Positive(obj?["context_window"], obj?["context_length"], obj?["max_context_length"], (obj?["limit"] as JsonObject)?["context"]),
             DetectedMaxOutput = Positive(obj?["max_output_tokens"], obj?["max_completion_tokens"], obj?["max_output"], (obj?["limit"] as JsonObject)?["output"], (obj?["top_provider"] as JsonObject)?["max_completion_tokens"]),
         };
-        ModelCapabilityResolver.Apply(provider, model, ReasoningSupportHint(obj));
+        model.CatalogCapabilities = ParseReasoningMetadata(provider, model, obj);
         return model;
     }
+
+    private static ModelCatalogCapabilities? ParseReasoningMetadata(ProviderConfig provider, ModelConfig model, JsonObject? item)
+    {
+        if (item is null) return null;
+        var capabilityMap = item["capabilities"] as JsonObject;
+        var protocol = ModelCapabilityResolver.Protocol(provider);
+        var declaredProtocol = (item["protocol"] as JsonValue)?.TryGetValue<string>(out var advertised) == true
+            ? advertised : null;
+        if (declaredProtocol is not null
+            && !declaredProtocol.Equals(protocol, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var protocolMap = item["protocol_capabilities"] as JsonObject ?? capabilityMap?["protocols"] as JsonObject;
+        var specific = protocolMap?[protocol] as JsonObject;
+        // DeepSeek's catalog uses wire protocol names rather than SeekClaw provider kinds.
+        var deepSeekApi = item["api_capabilities"] as JsonObject;
+        var endpoint = protocol == "anthropic" ? "anthropic_messages" : "openai_chat_completions";
+        specific ??= deepSeekApi?[endpoint] as JsonObject;
+        var reasoning = specific?["reasoning"] as JsonObject ?? capabilityMap?["reasoning"] as JsonObject
+            ?? item["reasoning"] as JsonObject ?? capabilityMap?["thinking"] as JsonObject ?? item["effort"] as JsonObject;
+        List<ReasoningLevel>? levels = null;
+        foreach (var node in new[]
+        {
+            specific?["supported_reasoning_levels"], specific?["reasoning_effort"], reasoning?["supported_levels"],
+            reasoning?["levels"], reasoning?["efforts"], capabilityMap?["supported_reasoning_levels"],
+            item["supported_reasoning_levels"], capabilityMap?["reasoning_efforts"], item["reasoning_efforts"],
+            item["supported_reasoning_efforts"], item["reasoning_effort"],
+        })
+        {
+            if (node is not JsonArray values) continue;
+            levels = values.Select(ReadReasoningLevel).OfType<ReasoningLevel>().Where(level => level.IsOrdinary()).ToList();
+            break;
+        }
+
+        // DeepSeek's effort list enumerates enabled thinking only. Its two wire protocols
+        // turn thinking off through a separate switch.
+        if (levels is { Count: > 0 } && item["effort"] is JsonObject
+            && ModelCapabilityResolver.UsesDeepSeekReasoningProtocol(model))
+            levels.Add(ReasoningLevel.None);
+
+        var defaultLevel = ReadReasoningLevel(specific?["default_reasoning_level"])
+            ?? ReadReasoningLevel(specific?["default_reasoning_effort"])
+            ?? ReadReasoningLevel(reasoning?["default"])
+            ?? ReadReasoningLevel(reasoning?["default_level"])
+            ?? ReadReasoningLevel(capabilityMap?["default_reasoning_level"])
+            ?? ReadReasoningLevel(item["default_reasoning_level"])
+            ?? ReadReasoningLevel(item["default_reasoning_effort"]);
+        var hint = ReadBoolean(specific?["supports_reasoning"]) ?? ReadBoolean(reasoning?["supported"])
+            ?? ReasoningSupportHint(item);
+        return levels is null && defaultLevel is null && hint is null ? null : new ModelCatalogCapabilities
+        {
+            Protocol = protocol,
+            SupportedReasoningLevels = levels,
+            DefaultReasoningLevel = defaultLevel is { } ordinary && ordinary.IsOrdinary() ? ordinary : null,
+            SupportsReasoning = hint,
+        };
+    }
+
+    private static ReasoningLevel? ReadReasoningLevel(JsonNode? node)
+    {
+        if (node is not JsonValue value) return null;
+        if (value.TryGetValue<string>(out var name) && ReasoningLevelExtensions.TryParse(name, out var parsed)) return parsed;
+        return value.TryGetValue<int>(out var number) && Enum.IsDefined((ReasoningLevel)number)
+            ? (ReasoningLevel)number : null;
+    }
+
+    private static bool? ReadBoolean(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<bool>(out var flag) ? flag : null;
 
     /// <summary>
     /// Reads the reasoning signals a model catalogue may expose: OpenRouter lists it in
@@ -418,15 +552,7 @@ public sealed class ProviderManager(
     {
         if (obj is null) return null;
 
-        if (obj["supported_parameters"] is JsonArray supported)
-        {
-            var names = supported.Select(item => item?.GetValue<string>()).Where(name => !string.IsNullOrWhiteSpace(name));
-            if (names.Any(name => name!.Equals("reasoning", StringComparison.OrdinalIgnoreCase)
-                                  || name.Equals("reasoning_effort", StringComparison.OrdinalIgnoreCase)
-                                  || name.Equals("include_reasoning", StringComparison.OrdinalIgnoreCase)))
-                return true;
-        }
-
+        if (ReadBoolean(obj["supports_reasoning"]) is { } explicitSupport) return explicitSupport;
         if (obj["capabilities"] is JsonObject capabilities)
         {
             if (ReadBoolean(capabilities["reasoning"]) is { } reasoning) return reasoning;
@@ -436,22 +562,20 @@ public sealed class ProviderManager(
                 return thinkingSupported;
         }
 
-        return ReadBoolean(obj["supports_reasoning"])
-               ?? ReadBoolean(obj["reasoning"])
-               ?? ReadBoolean(obj["thinking"]);
-
-        static bool? ReadBoolean(JsonNode? node) =>
-            node is JsonValue value && value.TryGetValue<bool>(out var flag) ? flag : null;
+        if ((ReadBoolean(obj["reasoning"]) ?? ReadBoolean(obj["thinking"])) is { } flag) return flag;
+        if (obj["supported_parameters"] is JsonArray supported)
+        {
+            foreach (var item in supported.OfType<JsonValue>())
+                if (item.TryGetValue<string>(out var name) && name is not null
+                    && (name.Equals("reasoning", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("reasoning_effort", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("include_reasoning", StringComparison.OrdinalIgnoreCase)))
+                    return true;
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- helpers
-
-    private IAsyncEnumerator<LlmStreamEvent> TryOpenStream(
-        ModelInfo model, Func<ModelInfo, LlmRequest> requestFactory, CancellationToken ct)
-    {
-        var client = clientFactory.GetClient(model.Provider.Kind);
-        return client.StreamAsync(requestFactory(model), ct).GetAsyncEnumerator(ct);
-    }
 
     private static void ApplyModelListHeaders(HttpRequestMessage request, ProviderConfig provider)
     {
@@ -484,10 +608,12 @@ public sealed class ProviderManager(
         return null;
     }
 
-    private void RecordUsage(ModelInfo model, LlmCompletion? completion, Stopwatch stopwatch, bool success)
+    private void RecordUsage(ModelInfo model, LlmCompletion? completion, Stopwatch stopwatch, bool success, int? step = null)
     {
         stopwatch.Stop();
         var usage = completion?.Usage ?? new TokenUsage(0, 0);
+        var reported = usage.GetReported();
+        var elapsedMs = stopwatch.Elapsed.TotalMilliseconds;
         usageTracker.Record(new UsageEntry
         {
             Provider = model.Provider.Id,
@@ -498,47 +624,34 @@ public sealed class ProviderManager(
             CacheCreationInputTokens = usage.CacheCreationInputTokens,
             OutputTokens = usage.OutputTokens,
             Cost = completion is not null ? ComputeCost(model.Model, usage) : 0,
-            ElapsedMs = stopwatch.Elapsed.TotalMilliseconds,
+            ElapsedMs = elapsedMs,
             Success = success,
+            ContextUsage = completion?.ContextUsage,
+            RequestUsage = completion?.ContextUsage is not null && step is { } mainStep
+                ? new MainRequestUsage(mainStep, reported.TotalInputTokens, reported.OutputTokens,
+                    reported.CachedInputTokens, reported.CacheCreationInputTokens, reported.ReasoningTokens, elapsedMs)
+                : null,
         });
     }
 
     public static decimal ComputeCost(ModelConfig model, TokenUsage usage) =>
         (model.InputPricePerMTok * usage.InputTokens + model.OutputPricePerMTok * usage.OutputTokens) / 1_000_000m;
 
-    /// <summary>
-    /// Some gateways reject reasoning_effort/thinking with a 400. Clearing the declaration and
-    /// retrying keeps the turn alive; the correction is saved so the UI stops advertising levels
-    /// the model refuses.
-    /// </summary>
-    private bool TryDisableRejectedReasoning(ModelInfo model, LlmException failure)
+    private static bool IsReasoningParameterRejection(LlmException failure)
     {
         if (failure.StatusCode is not (400 or 422)) return false;
-        if (!MentionsReasoningParameter(failure.Message)) return false;
-
-        var capabilities = model.Model.Capabilities;
-        if (capabilities.SupportedReasoningLevels is { } supported
-            ? !supported.Any(level => level != ReasoningLevel.None)
-            : !capabilities.Thinking && !capabilities.Reasoning
-                && capabilities.MaxReasoningLevel == ReasoningLevel.None
-                && model.Provider.ReasoningEffortMap is not { Count: > 0 })
-            return false;
-
-        capabilities.Thinking = false;
-        capabilities.Reasoning = false;
-        capabilities.MaxReasoningLevel = ReasoningLevel.None;
-        capabilities.SupportedReasoningLevels = [];
-        capabilities.DefaultReasoningLevel = null;
-        try { configStore.Save(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        return true;
+        var message = failure.Message;
+        return (message.Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("thinking", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("output_config", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("budget_tokens", StringComparison.OrdinalIgnoreCase))
+            && (message.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("unknown", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("unrecognized", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("not allowed", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("extra inputs", StringComparison.OrdinalIgnoreCase));
     }
-
-    private static bool MentionsReasoningParameter(string message) =>
-        message.Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase)
-        || message.Contains("reasoning", StringComparison.OrdinalIgnoreCase)
-        || message.Contains("thinking", StringComparison.OrdinalIgnoreCase)
-        || message.Contains("output_config", StringComparison.OrdinalIgnoreCase);
 
     private TimeSpan BackoffDelay(int attempt, ModelInfo model)
     {

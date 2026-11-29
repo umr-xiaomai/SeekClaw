@@ -13,7 +13,7 @@ const temporary = await mkdtemp(join(temporaryParent, 'seekclaw-browser-native-'
 if (dirname(await realpath(temporary)) !== temporaryParent) throw new Error('Unexpected temporary browser directory')
 try {
   await writeFile(join(temporary, 'package.json'), '{"type":"module"}')
-  for (const name of ['browser-policy', 'browser-page', 'conversation-browser']) {
+  for (const name of ['browser-policy', 'browser-page', 'browser-cursor', 'conversation-browser']) {
     const source = await readFile(join(root, 'src', 'main', `${name}.ts`), 'utf8')
     const { outputText } = ts.transpileModule(source, { compilerOptions: {
       target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,

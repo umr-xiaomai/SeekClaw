@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Presentation;
+using SeekClaw.Runtime.Sessions;
 
 namespace SeekClaw.Runtime.Providers;
 
@@ -21,6 +23,8 @@ public sealed record ChatImageReference(string Id, string Name);
 public sealed class ChatMessage
 {
     public ChatRole Role { get; init; }
+    /// <summary>First user message of a Runtime turn. Used for transcript retention.</summary>
+    public bool StartsTurn { get; init; }
     public string Text { get; set; } = "";
     public IReadOnlyList<ChatImageAttachment>? Images { get; init; }
     public string? Thinking { get; set; }
@@ -56,9 +60,13 @@ public sealed class ChatMessage
         _ => Text,
     };
 
-    public static ChatMessage User(string text, IReadOnlyList<ChatImageAttachment>? images = null) => new()
+    public static ChatMessage User(string text, IReadOnlyList<ChatImageAttachment>? images = null) =>
+        User(text, images, startsTurn: false);
+
+    internal static ChatMessage User(string text, IReadOnlyList<ChatImageAttachment>? images, bool startsTurn) => new()
     {
         Role = ChatRole.User,
+        StartsTurn = startsTurn,
         Text = text,
         Images = images is { Count: > 0 } ? images : null,
     };
@@ -109,6 +117,8 @@ public sealed record LlmRequest
     public bool OptimizeDeepSeek { get; init; }
     /// <summary>Optional transport-level intent tag (e.g. "compaction" or "session-title").</summary>
     public string? Purpose { get; init; }
+    internal bool SingleSend { get; init; }
+    internal (int Step, string BoundModelRef, ContextRequestEstimate Estimate)? MainContext { get; init; }
 }
 
 // ---------------------------------------------------------------- stream events
@@ -137,6 +147,8 @@ public sealed record LlmCompletion
     public TokenUsage Usage { get; init; } = new(0, 0);
     public string FinishReason { get; init; } = "";
     public string? ErrorMessage { get; init; }
+    internal ContextUsage? ContextUsage { get; init; }
+    internal bool CanCaptureContextUsage => ErrorMessage is null && FinishReason is not ("error" or "cancelled" or "incomplete");
 }
 
 public sealed record TokenUsage(long InputTokens, long OutputTokens)
@@ -151,14 +163,44 @@ public sealed record TokenUsage(long InputTokens, long OutputTokens)
     /// <summary>Input tokens written to a provider cache, when reported by the provider.</summary>
     public long CacheCreationInputTokens { get; init; }
     public long Total => TotalInputTokens + OutputTokens;
+
+    /// <summary>Normalized provider counters with explicit field presence. Null supports older client implementations.</summary>
+    public ReportedTokenUsage? Reported { get; init; }
+
+    internal ReportedTokenUsage GetReported() => Reported ?? new(
+        TotalInputTokens > 0 ? TotalInputTokens : null,
+        OutputTokens > 0 ? OutputTokens : null,
+        CachedInputTokens > 0 ? CachedInputTokens : null,
+        CacheCreationInputTokens > 0 ? CacheCreationInputTokens : null);
 }
 
+public sealed record ReportedTokenUsage(long? TotalInputTokens = null, long? OutputTokens = null,
+    long? CachedInputTokens = null, long? CacheCreationInputTokens = null, long? ReasoningTokens = null);
+
 /// <summary>Thrown by LLM clients for transport / API errors, carrying retryability info.</summary>
-public sealed class LlmException(string message, int? statusCode = null, bool retryable = true, Exception? inner = null)
+public class LlmException(string message, int? statusCode = null, bool retryable = true, Exception? inner = null)
     : Exception(message, inner)
 {
     public int? StatusCode { get; } = statusCode;
     public bool Retryable { get; } = retryable;
     public TimeSpan? RetryAfter { get; init; }
     public string? ErrorCode { get; init; }
+    public string? ErrorType { get; init; }
+    public string? ErrorParameter { get; init; }
+}
+
+/// <summary>A confirmed context overflow on a specific provider/model request.</summary>
+public sealed class LlmContextOverflowException : LlmException
+{
+    public LlmContextOverflowException(ModelInfo candidate, LlmException providerError)
+        : base(providerError.Message, providerError.StatusCode, retryable: false, inner: providerError)
+    {
+        Candidate = candidate;
+        ErrorCode = providerError.ErrorCode;
+        ErrorType = providerError.ErrorType;
+        ErrorParameter = providerError.ErrorParameter;
+        RetryAfter = providerError.RetryAfter;
+    }
+
+    public ModelInfo Candidate { get; }
 }

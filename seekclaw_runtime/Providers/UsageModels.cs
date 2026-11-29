@@ -1,3 +1,6 @@
+using System.Text.Json.Serialization;
+using SeekClaw.Runtime.Sessions;
+
 namespace SeekClaw.Runtime.Providers;
 
 /// <summary>One LLM invocation, appended to ~/.seekclaw/usage.jsonl.</summary>
@@ -14,7 +17,17 @@ public sealed class UsageEntry
     public decimal Cost { get; set; }
     public double ElapsedMs { get; set; }
     public bool Success { get; set; }
+
+    // Event-only metadata. The existing global usage log continues storing aggregate source counters.
+    [JsonIgnore]
+    internal ContextUsage? ContextUsage { get; init; }
+    [JsonIgnore]
+    internal MainRequestUsage? RequestUsage { get; init; }
 }
+
+/// <summary>Metrics for one successful main-model request, correlated by the enclosing turn event.</summary>
+public sealed record MainRequestUsage(int Step, long? TotalInputTokens, long? OutputTokens, long? CachedInputTokens,
+    long? CacheCreationInputTokens, long? ReasoningTokens, double ElapsedMs);
 
 /// <summary>Aggregated statistics for a provider/model pair.</summary>
 public sealed class UsageAggregate

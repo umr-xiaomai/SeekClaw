@@ -9,6 +9,9 @@ using System.Threading.Tasks;
 public interface IScreenCapture
 {
     Task<ScreenCapture?> CaptureScreenAsync(int monitorIndex, CancellationToken ct);
+    // Optional live metrics for validating that an observed desktop has not changed.
+    bool SupportsLiveCaptureGeometry => false;
+    ScreenMetrics? GetLiveCaptureGeometry() => null;
     ScreenMetrics GetScreenMetrics() => ScreenMetrics.Default;
     ScreenCapture? LastCapture => null;
 }

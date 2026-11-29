@@ -33,7 +33,7 @@ public sealed class ComputerUseExtension : IRuntimeExtension
         _activeDriver = null;
         if (previous is not null)
         {
-            previous.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            ComputerUseSession.For(previous).CloseAsync().GetAwaiter().GetResult();
         }
         _activeDriver = ComputerDriverFactory.CreateDriver(config);
     }
@@ -54,7 +54,7 @@ public sealed class ComputerUseExtension : IRuntimeExtension
         {
             var driver = _activeDriver;
             _activeDriver = null;
-            await driver.DisposeAsync().ConfigureAwait(false);
+            await ComputerUseSession.For(driver).CloseAsync().ConfigureAwait(false);
         }
     }
 

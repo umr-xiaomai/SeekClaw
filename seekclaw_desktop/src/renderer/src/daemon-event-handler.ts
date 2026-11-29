@@ -5,9 +5,11 @@ import { finalizeAssistantBubbles } from './conversation-state'
 import { makeId, phaseLabel } from './app-helpers'
 import { parseConversationWidgets } from './conversation-widgets'
 import { countDiffLines } from './diff-parser'
+import { accumulateTurnUsage, readContextUsage, readTurnUsage } from './context-window'
 import { applySubAgentEvent, messageSubAgents } from './subagent-activity'
 
 const PROVIDER_RETRY_PHASE_PREFIX = '连接中断，正在重试（'
+const CONTEXT_COMPACTION_RETRY_PHASE = '正在压缩并重试'
 
 export interface SubAgentStatusSnapshot {
   status: SubAgentActivity['status']
@@ -32,14 +34,17 @@ export interface DaemonEventContext {
 
 function assistantStepHasOutput(message: ChatMessage): boolean {
   return Boolean(message.content || message.thinking || message.errorMessage || message.tools?.length
-    || message.viewedImages?.length || message.subAgentEvents?.length || message.subAgents?.length)
+    || message.images?.length || message.files?.length || message.viewedImages?.length
+    || message.subAgentEvents?.length || message.subAgents?.length)
 }
 
-function appendAssistantStep(thread: ThreadItem, previous: ChatMessage,
-  nextMetadata: Pick<ChatMessage, 'modelRef' | 'contextCompacted'> = {}): void {
-  previous.state = 'done'
-  previous.thinkingActive = false
-  previous.preparingTool = undefined
+function appendAssistantStep(thread: ThreadItem, previous: ChatMessage | undefined,
+  nextMetadata: Pick<ChatMessage, 'modelRef' | 'contextCompacted'> = {}): ChatMessage {
+  if (previous) {
+    previous.state = 'done'
+    previous.thinkingActive = false
+    previous.preparingTool = undefined
+  }
   const next: ChatMessage = {
     id: makeId(),
     role: 'assistant',
@@ -53,6 +58,7 @@ function appendAssistantStep(thread: ThreadItem, previous: ChatMessage,
   }
   thread.messages.push(next)
   thread.assistantId = next.id
+  return thread.messages.at(-1)!
 }
 
 export function createDaemonEventHandler(context: DaemonEventContext): (event: DaemonMessage) => void {
@@ -147,11 +153,13 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
     // chat turn's terminal state.
     if (event.requestMethod === 'agent.steer') return
     if (!isChatRequest && !event.sessionId) return
+    const eventName: string = event.event
+    const telemetryEvent = eventName === 'usage' || eventName === 'context_usage'
     const thread = (event.sessionId
       ? threads.value.find((item) => item.sessionId === event.sessionId)
       : undefined)
-      ?? threads.value.find((item) => item.requestId === event.id)
-      ?? (!event.sessionId && activeThreadId.value && threads.value.find((item) => item.id === activeThreadId.value)?.running
+      ?? (!telemetryEvent || !event.sessionId ? threads.value.find((item) => item.requestId === event.id) : undefined)
+      ?? (!telemetryEvent && !event.sessionId && activeThreadId.value && threads.value.find((item) => item.id === activeThreadId.value)?.running
         ? threads.value.find((item) => item.id === activeThreadId.value)
         : undefined)
     if (!thread) return
@@ -202,12 +210,51 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
       return
     }
     if (isChatRequest && thread.requestId !== undefined && thread.requestId !== event.id) return
+    if (telemetryEvent) {
+      if (!thread.running || (thread.requestId !== undefined && thread.requestId !== event.id)
+        || (!isChatRequest && thread.requestId !== event.id)) return
+      thread.requestId ??= event.id
+      const snapshot = readContextUsage(
+        event.details?.contextUsage ?? (eventName === 'context_usage' ? event.details : undefined), thread.modelRef
+      )
+      if (snapshot) {
+        thread.contextUsage = snapshot
+        thread.hasStarted = true
+      }
+      if (eventName === 'usage') {
+        if (!event.details) return
+        accumulateTurnUsage(thread, event.id, event.details)
+        const usage = readTurnUsage(event.details)
+        if (!usage) return
+        thread.stats ??= {}
+        thread.stats.inputTokens = (thread.stats.inputTokens ?? 0) + (usage.inputTokens ?? 0)
+        thread.stats.outputTokens = (thread.stats.outputTokens ?? 0) + (usage.outputTokens ?? 0)
+        thread.stats.totalInputTokens = (thread.stats.totalInputTokens ?? 0) + (usage.totalInputTokens ?? usage.inputTokens ?? 0)
+        thread.stats.cachedInputTokens = (thread.stats.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0)
+        thread.stats.outputElapsedMs = (thread.stats.outputElapsedMs ?? 0) + (usage.elapsedMs ?? 0)
+      }
+      return
+    }
     // Steering acknowledgements have their own request id and must never replace
     // the id of the active chat turn (used by cancellation and stale-event checks).
     if (isChatRequest) thread.requestId ??= event.id
-    const message = thread.messages.find((item) => item.id === thread.assistantId)
+    if (event.event === 'status' && event.data.toLowerCase() === 'context budget') {
+      const detail = event.details?.detail
+      if (typeof detail === 'string' && detail.trim()) thread.contextBudgetNotice = detail.trim()
+      return
+    }
+    let message = thread.messages.find((item) => item.id === thread.assistantId)
     const terminalEvent = event.event === 'done' || event.event === 'cancelled' || event.event === 'error'
-    if (!message && !terminalEvent) return
+    const compactionReset = event.event === 'stream_reset' && event.details?.contextCompactionRetry === true
+    const retryingCompaction = thread.phase === CONTEXT_COMPACTION_RETRY_PHASE
+    const modelResumed = (event.event === 'thinking' || event.event === 'delta') && Boolean(event.data)
+    if (retryingCompaction && (modelResumed || event.event === 'tool_start')) {
+      message ??= appendAssistantStep(thread, undefined)
+      thread.phase = undefined
+    } else if (modelResumed && thread.phase?.startsWith(PROVIDER_RETRY_PHASE_PREFIX)) {
+      thread.phase = undefined
+    }
+    if (!message && !terminalEvent && !compactionReset) return
     const isBackgroundThread = thread.id !== activeThreadId.value
     const eventCallId = typeof event.details?.callId === 'string' ? event.details.callId : undefined
     const findTool = () => {
@@ -224,16 +271,12 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
         ?? thread.messages.findLast((m) => m.role === 'assistant')?.tools?.findLast((tool) => tool.state === 'running')
     }
 
-    // Resume the live progress indicator as soon as a retry yields new output.
-    if ((event.event === 'thinking' || event.event === 'delta') && thread.phase?.startsWith(PROVIDER_RETRY_PHASE_PREFIX)) {
-      thread.phase = undefined
-    }
-
     switch (event.event) {
       case 'provider_retry':
-        thread.phase = `${PROVIDER_RETRY_PHASE_PREFIX}${Number(event.details?.attempt) || 1}）`
+        if (!retryingCompaction) thread.phase = `${PROVIDER_RETRY_PHASE_PREFIX}${Number(event.details?.attempt) || 1}）`
         break
       case 'stream_reset': {
+        if (compactionReset) thread.phase = CONTEXT_COMPACTION_RETRY_PHASE
         if (!message) break
         const textLength = Math.max(0, Number(event.details?.textLength) || 0)
         const thinkingLength = Math.max(0, Number(event.details?.thinkingLength) || 0)
@@ -274,7 +317,7 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
             if (assistantStepHasOutput(message)) appendAssistantStep(thread, message, { contextCompacted: true })
             else message.contextCompacted = true
           }
-          thread.phase = undefined
+          if (!retryingCompaction) thread.phase = undefined
           break
         }
         if (lower.includes('preparing tool call')) {
@@ -289,7 +332,8 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
         } else if (message && lower.includes('thinking') && message.state !== 'streaming') {
           message.state = 'thinking'
         }
-        thread.phase = phaseLabel(event.data)
+        // Compaction and model-start statuses can arrive before the retry yields output.
+        if (!retryingCompaction) thread.phase = phaseLabel(event.data)
         break
       }
       case 'warning': {
@@ -362,21 +406,9 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
         const step = Number(event.details?.step) || 0
         const modelRef = event.data || (event.details?.provider && event.details?.model ? `${event.details.provider}/${event.details.model}` : undefined)
         if (message && modelRef && !message.modelRef) message.modelRef = modelRef
-        if (message && step > 1 && assistantStepHasOutput(message)) appendAssistantStep(thread, message, { modelRef })
-        break
-      }
-      case 'usage': {
-        thread.stats ??= {}
-        const inputTokens = Number(event.details?.inputTokens) || 0
-        const outputTokens = Number(event.details?.outputTokens) || 0
-        const totalInputTokens = Number(event.details?.totalInputTokens) || inputTokens
-        const cachedInputTokens = Number(event.details?.cachedInputTokens) || 0
-        const elapsedMs = Number(event.details?.elapsedMs) || 0
-        thread.stats.inputTokens = (thread.stats.inputTokens ?? 0) + inputTokens
-        thread.stats.outputTokens = (thread.stats.outputTokens ?? 0) + outputTokens
-        thread.stats.totalInputTokens = (thread.stats.totalInputTokens ?? 0) + totalInputTokens
-        thread.stats.cachedInputTokens = (thread.stats.cachedInputTokens ?? 0) + cachedInputTokens
-        thread.stats.outputElapsedMs = (thread.stats.outputElapsedMs ?? 0) + elapsedMs
+        if (message && step > 1 && !retryingCompaction && assistantStepHasOutput(message)) {
+          appendAssistantStep(thread, message, { modelRef })
+        }
         break
       }
       case 'workflow': {
@@ -427,7 +459,14 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
       case 'cancelled':
         if (message) {
           message.state = 'done'
-          if (!message.content && event.data) message.content = event.data
+          if (!message.content && event.data && !(retryingCompaction && event.event === 'cancelled')) {
+            message.content = event.data
+          }
+          if (retryingCompaction && !message.contextCompacted && !assistantStepHasOutput(message)) {
+            const index = thread.messages.indexOf(message)
+            if (index >= 0) thread.messages.splice(index, 1)
+            thread.assistantId = undefined
+          }
         }
         finalizeAssistantBubbles(thread.messages, 'done')
         if (isChatRequest) rememberFinishedRequest(thread, event.id)

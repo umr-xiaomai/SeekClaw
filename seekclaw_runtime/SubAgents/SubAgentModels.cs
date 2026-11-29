@@ -1,7 +1,13 @@
+using SeekClaw.Runtime.Providers;
+
 namespace SeekClaw.Runtime.SubAgents;
 
 /// <summary>Sub-agent scope identifier attached to DI during turn execution.</summary>
-public sealed record SubAgentScope(int Depth = 0, string? SubAgentId = null, string? Role = null);
+public sealed record SubAgentScope(int Depth = 0, string? SubAgentId = null, string? Role = null)
+{
+    internal ModelInfo? PinnedModel { get; init; }
+    internal string? PrimaryModelRef { get; init; }
+}
 
 /// <summary>Role configuration defining the sub-agent's permissions, prompts, and tool access.</summary>
 public sealed record SubAgentDefinition(
@@ -28,4 +34,7 @@ public sealed record SubAgentTaskResult(
     bool Success,
     string Output,
     string? Error = null,
-    TimeSpan Elapsed = default);
+    TimeSpan Elapsed = default)
+{
+    public string? ModelRef { get; init; }
+}

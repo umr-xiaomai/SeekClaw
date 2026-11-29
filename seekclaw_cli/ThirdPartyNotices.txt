@@ -1,6 +1,8 @@
 SeekClaw CLI rendering draws on the open source OpenAI Codex CLI
 (codex-rs/tui and codex-rs/mermaid, revision af81d2770f). The display conventions
-have been adapted for SeekClaw and implemented in C#.
+have been adapted for SeekClaw and implemented in C#. The inline viewport,
+frame diff, history insertion and activity routing are C# adaptations of
+custom_terminal.rs, insert_history.rs, tui.rs and chatwidget.rs in Codex.
 OpenAI Codex
 Copyright 2025 OpenAI
 

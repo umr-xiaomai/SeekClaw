@@ -7,29 +7,103 @@ namespace SeekClaw.Cli.Tests;
 public sealed class TerminalRendererTests
 {
     [Fact]
+    public void SubAgentProgress_IdenticalEventsNeverRepaintOrEnterHistory()
+    {
+        var bus = new EventBus();
+        using var screen = new TerminalTestScreen(new TerminalSize(90, 24));
+        using var renderer = new TerminalRenderer(bus, new LiveRegion(screen), () => screen.Size);
+        bus.Publish(new TurnStartedEvent("session", "prompt"));
+        bus.Publish(new SubAgentStartedEvent("research-id", "researcher", "Find the relevant code"));
+        bus.Publish(new SubAgentStartedEvent("review-id", "reviewer", "Review the relevant code"));
+        bus.Publish(new SubAgentProgressEvent("review-id", "reviewer", "Thinking"));
+        var responding = new SubAgentProgressEvent("research-id", "researcher", "Responding");
+        var preparing = new SubAgentProgressEvent("research-id", "researcher", "Preparing tool call", "read_file");
+        bus.Publish(responding);
+        renderer.Flush();
+        Assert.Single(Regex.Matches(screen.Transcript, "researcher\\] Responding"));
+        var firstFrame = screen.LastFrame;
+        for (var i = 0; i < 40; i++) bus.Publish(responding);
+        renderer.Flush();
+        Assert.Same(firstFrame, screen.LastFrame); // no terminal write for a duplicate snapshot
+        for (var i = 0; i < 12; i++) bus.Publish(preparing);
+        renderer.Flush();
+        Assert.Single(Regex.Matches(screen.Transcript, "Preparing tool call"));
+        Assert.Contains("reviewer] Thinking", screen.Transcript);
+        Assert.DoesNotContain("Responding", screen.Transcript);
+        Assert.DoesNotContain("\x1b[2K", screen.LastFrame);
+
+        bus.Publish(new SubAgentCompletedEvent("research-id", "researcher", true, "Research completed", TimeSpan.Zero));
+        bus.Publish(new SubAgentCompletedEvent("review-id", "reviewer", true, "Review completed", TimeSpan.Zero));
+        bus.Publish(new TurnCompletedEvent("session", false, null));
+        renderer.Flush();
+        Assert.Single(Regex.Matches(screen.Transcript, "Research completed"));
+        Assert.Single(Regex.Matches(screen.Transcript, "Review completed"));
+        Assert.DoesNotContain("Preparing tool call", screen.Transcript);
+        Assert.DoesNotContain("reviewer] Thinking", screen.Transcript);
+    }
+
+    [Fact]
+    public void LiveRegion_ChangesOnlyTheDirtyCellsInsideAStyledRow()
+    {
+        using var screen = new TerminalTestScreen(new TerminalSize(80, 12));
+        var region = new LiveRegion(screen);
+        const string composer = "› editing";
+        const string footer = "Edit • model";
+        region.Update(null, ["progress: 1 of 9".Style(Ansi.Bold), composer, footer], screen.Size);
+        region.Update(null, ["progress: 2 of 9".Style(Ansi.Bold), composer, footer], screen.Size);
+        Assert.Equal("progress: 2 of 9", screen.Viewport[0]);
+        Assert.DoesNotContain("progress:", screen.LastFrame);
+        Assert.DoesNotContain("of 9", screen.LastFrame);
+        Assert.DoesNotContain(composer, screen.LastFrame);
+        Assert.DoesNotContain(footer, screen.LastFrame);
+        Assert.DoesNotContain("\x1b[2K", screen.LastFrame);
+    }
+
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(true, 9)]
+    [InlineData(false, 2)]
+    [InlineData(false, 9)]
+    public void LiveRegion_InsertsHistoryInOrderAcrossBothTerminalModes(bool fullScreenScroll, int historyCount)
+    {
+        using var screen = new TerminalTestScreen(new TerminalSize(60, 7));
+        var region = new LiveRegion(screen, 0, () => screen.Cursor.Row, fullScreenScroll);
+        string[] composer = ["› editing", "footer"];
+        region.Update(["shell history", "previous answer", "previous prompt", "previous tool", "previous result"], composer, screen.Size, 1, 4);
+        var history = Enumerable.Range(1, historyCount).Select(i => $"committed {i}").ToArray();
+        region.Update(history, composer, screen.Size, 1, 4);
+
+        Assert.Equal(new[] { "shell history", "previous answer", "previous prompt", "previous tool", "previous result" }
+            .Concat(history).Concat(composer), screen.Scrollback.Concat(screen.Viewport));
+        Assert.Equal((5, 4), screen.Cursor);
+        if (historyCount == 2)
+        {
+            Assert.DoesNotContain("› editing", screen.LastFrame);
+            Assert.DoesNotContain("footer", screen.LastFrame);
+        }
+    }
+
+    [Fact]
     public void LiveRegion_FitsCjkToPhysicalRowsAndUpdatesOnlyTheChangedLine()
     {
-        var output = new StringWriter();
-        var region = new LiveRegion(output);
         var size = new TerminalSize(20, 12);
+        using var screen = new TerminalTestScreen(size);
+        var region = new LiveRegion(screen);
         var cjk = new string('你', 18).Style(Ansi.Cyan) + "\x1b[2J";
 
         region.Update(null, [cjk, "waiting"], size, cursorRowsBelow: 1, cursorColumn: 4);
 
-        var firstFrame = output.ToString();
-        var textRow = firstFrame.Split("\r\n")[0];
-        Assert.Equal(new string('你', 9) + "…", Ansi.StripStyles(textRow));
-        Assert.Equal(19, Ansi.VisibleLength(textRow));
-        Assert.DoesNotContain("\x1b[2J", firstFrame);
+        Assert.Equal(new string('你', 9) + "…", screen.Viewport[0]);
+        Assert.Equal(19, Ansi.VisibleLength(screen.Viewport[0]));
+        Assert.DoesNotContain("\x1b[2J", screen.LastFrame);
+        Assert.Equal("waiting", screen.Viewport[1]);
 
-        output.GetStringBuilder().Clear();
         region.Update(null, [cjk, "working"], size, cursorRowsBelow: 1, cursorColumn: 4);
 
-        var update = output.ToString();
-        Assert.DoesNotContain('你', update);
-        Assert.DoesNotContain("\x1b[0J", update);
-        Assert.Contains("\x1b[1B\x1b[2Kworking", update);
-        Assert.EndsWith("\x1b[1A\x1b[4C", update);
+        Assert.DoesNotContain('你', screen.LastFrame);
+        Assert.Equal(new string('你', 9) + "…", screen.Viewport[0]);
+        Assert.Equal("working", screen.Viewport[1]);
+        Assert.Equal((0, 4), screen.Cursor);
     }
 
     [Fact]
@@ -53,21 +127,23 @@ public sealed class TerminalRendererTests
     }
 
     [Fact]
-    public void LiveRegion_ClearsRowsReflowedByConPtyOnResize()
+    public void LiveRegion_ResizeRemovesTheOldRowsAndLeavesTheCursorOnTheInput()
     {
-        if (!OperatingSystem.IsWindows()) return;
+        using var screen = new TerminalTestScreen(new TerminalSize(50, 20));
+        var region = new LiveRegion(screen, 0, () => screen.Cursor.Row, fullScreenScroll: true);
+        region.Update(null, ["", new string('你', 20), "old status", "› edit", "old footer"], screen.Size,
+            cursorRowsBelow: 1, cursorColumn: 6);
 
-        var output = new StringWriter();
-        var region = new LiveRegion(output);
-        region.Update(null, ["", new string('你', 20), "status"], new TerminalSize(50, 20));
+        screen.Resize(new TerminalSize(20, 10));
+        region.Update(null, ["new layout", "› edit", "new footer"], screen.Size,
+            cursorRowsBelow: 1, cursorColumn: 6);
 
-        output.GetStringBuilder().Clear();
-        region.Update(null, ["new layout", "status"], new TerminalSize(20, 20));
-        var update = output.ToString();
-        // ConPTY wraps the 40-column row into two rows. The old blank row
-        // therefore starts three rows above the cursor on the old status line.
-        Assert.StartsWith("\x1b[?2026h\r\x1b[3A\x1b[2K", update);
-        Assert.Contains("new layout", update);
+        Assert.Contains("new layout", screen.Viewport);
+        Assert.DoesNotContain('你', screen.Transcript);
+        Assert.DoesNotContain("old", screen.Transcript);
+        Assert.Equal("› edit", screen.Viewport[screen.Cursor.Row]);
+        Assert.Equal(6, screen.Cursor.Column);
+        Assert.Equal("new footer", screen.Viewport[screen.Cursor.Row + 1]);
     }
 
     [Fact]
@@ -88,7 +164,8 @@ public sealed class TerminalRendererTests
         output.GetStringBuilder().Clear();
 
         region.Update(null, [prefix + " e\u0301"], size);
-        Assert.Contains("\x1b[2K" + prefix + " e\u0301", output.ToString());
+        Assert.Contains("e\u0301", output.ToString());
+        Assert.DoesNotContain("Answer", output.ToString());
     }
 
     [Fact]
@@ -102,8 +179,8 @@ public sealed class TerminalRendererTests
     public void ParallelToolProgress_StaysWithTheToolThatProducedIt()
     {
         var bus = new EventBus();
-        var output = new StringWriter();
-        using (var renderer = new TerminalRenderer(bus, output))
+        using var screen = new TerminalTestScreen(new TerminalSize(80, 24));
+        using (var renderer = new TerminalRenderer(bus, new LiveRegion(screen), () => screen.Size))
         {
             bus.Publish(new TurnStartedEvent("session", "hello"));
             bus.Publish(new ToolCallStartedEvent("a", "first tool", ""));
@@ -117,9 +194,9 @@ public sealed class TerminalRendererTests
             renderer.Flush();
         }
 
-        var rendered = Ansi.StripStyles(output.ToString());
-        Assert.Contains("• Ran first tool\r\n  └ first output", rendered);
-        Assert.Contains("• Ran second tool\r\n  └ second output continued", rendered);
+        var rendered = screen.Transcript;
+        Assert.Contains("• Ran first tool\n  └ first output", rendered);
+        Assert.Contains("• Ran second tool\n  └ second output continued", rendered);
     }
 
     [Fact]
@@ -155,8 +232,8 @@ public sealed class TerminalRendererTests
     public void ConsecutiveReadCalls_FormASingleExplorationGroup()
     {
         var bus = new EventBus();
-        var output = new StringWriter();
-        using (var renderer = new TerminalRenderer(bus, output))
+        using var screen = new TerminalTestScreen(new TerminalSize(80, 24));
+        using (var renderer = new TerminalRenderer(bus, new LiveRegion(screen), () => screen.Size))
         {
             bus.Publish(new TurnStartedEvent("session", "prompt"));
             bus.Publish(new ToolCallStartedEvent("a", "read_file", "") { ArgumentsJson = """{"path":"first.cs"}""" });
@@ -168,8 +245,8 @@ public sealed class TerminalRendererTests
             bus.Publish(new TurnCompletedEvent("session", false, null));
         }
 
-        var rendered = Ansi.StripStyles(output.ToString());
-        Assert.Contains("• Explored\r\n  └ Read first.cs, second.cs", rendered);
+        var rendered = screen.Transcript;
+        Assert.Contains("• Explored\n  └ Read first.cs, second.cs", rendered);
         Assert.DoesNotContain("file contents", rendered);
     }
 
@@ -245,41 +322,126 @@ public sealed class TerminalRendererTests
     }
 
     [Fact]
-    public void LongStream_EntersHistoryBeforeCompletionWithoutReplayingThePrefix()
+    public void LongStream_CanReviewEarlierPagesAndCommitsEveryRepeatedAndWrappedRowInOrder()
     {
-        var history = new TerminalHistory();
-        var source = string.Join("\n\n", Enumerable.Range(1, 35).Select(i => $"Paragraph {i:00}"));
-        var rows = AssistantCell.Render(source, 40);
+        var bus = new EventBus();
+        using var screen = new TerminalTestScreen(new TerminalSize(24, 7));
+        using var renderer = new TerminalRenderer(bus, new LiveRegion(screen), () => screen.Size);
+        renderer.WriteLine("prior transcript");
+        renderer.SetInputFrame(new LineEditorFrame(["› editing", "footer"], 1, 9));
+        bus.Publish(new TurnStartedEvent("session", "prompt"));
+        const string repeated = "Shared paragraph";
+        var head = $"{repeated}\n\n{repeated}\n\n";
+        const string middleStart = "流水长句起点";
+        var middle = middleStart + string.Concat(Enumerable.Repeat("甲乙丙丁戊己庚辛壬癸", 18));
+        bus.Publish(new AssistantTextDeltaEvent(head + middle));
+        renderer.Flush();
+        var previousHistory = screen.Scrollback.ToArray();
+        var previousCursor = screen.Cursor;
 
-        var emitted = history.ShowDraft(rows, availableRows: 9, spillableRows: rows.Count);
-        Assert.Contains(history.TakeDraw(40).Rows, row => row.EndsWith("Paragraph 01", StringComparison.Ordinal));
-        Assert.Equal(9, rows.Count - emitted);
+        const string ending = "接下来是最后一段";
+        bus.Publish(new AssistantTextDeltaEvent(ending));
+        renderer.Flush();
+        Assert.Contains(ending, JoinAnswerRows(screen.Viewport));
+        Assert.Contains("› editing", screen.Viewport);
+        Assert.Contains("footer", screen.Viewport);
+        Assert.Equal(previousCursor, screen.Cursor);
+        Assert.Equal(previousHistory, screen.Scrollback);
 
-        history.CompleteAssistant(source, rows);
-        var completion = history.TakeDraw(40);
-        Assert.False(completion.Replay);
-        Assert.Equal(rows.Skip(emitted), completion.Rows);
+        renderer.ScrollStreamPreview(-100);
+        renderer.Flush();
+        var firstPage = screen.Viewport;
+        Assert.Equal(2, firstPage.Count(row => row.EndsWith(repeated, StringComparison.Ordinal)));
+        Assert.DoesNotContain(ending, JoinAnswerRows(firstPage));
+        Assert.Equal(previousCursor, screen.Cursor);
+
+        renderer.ScrollStreamPreview(1);
+        renderer.Flush();
+        Assert.Contains(middleStart, JoinAnswerRows(screen.Viewport));
+        Assert.Equal(previousHistory, screen.Scrollback);
+        renderer.ScrollStreamPreview(0);
+        renderer.Flush();
+        Assert.Contains(ending, JoinAnswerRows(screen.Viewport));
+
+        renderer.ScrollStreamPreview(-100);
+        renderer.Flush();
+        bus.Publish(new AssistantMessageCompletedEvent(head + middle + ending));
+        bus.Publish(new TurnCompletedEvent("session", false, null));
+        renderer.Flush();
+        Assert.Equal(2, Regex.Matches(screen.Transcript, repeated).Count);
+        var rows = screen.Scrollback.Concat(screen.Viewport).ToArray();
+        var prior = Array.IndexOf(rows, "prior transcript");
+        Assert.True(prior >= 0);
+        Assert.Equal(repeated + repeated + middle + ending,
+            JoinAnswerRows(rows.Skip(prior + 1).TakeWhile(row => row != "› editing")));
+        Assert.Contains(screen.Scrollback, row => row.Contains("流水长句起点", StringComparison.Ordinal));
+        Assert.DoesNotContain("› editing", screen.Scrollback);
+        Assert.DoesNotContain("footer", screen.Scrollback);
+        Assert.Equal("› editing", screen.Viewport[screen.Cursor.Row]);
     }
 
     [Fact]
-    public void RepairedHistory_ReflowsCommittedMarkdownAndRemovesOnlyTheDiscardedDraft()
+    public void StreamRetry_AndResizePreserveCommittedHistoryAndDiscardOnlyTheFailedAttempt()
     {
-        var history = new TerminalHistory();
-        const string prior = "A previously committed answer with a long line.";
-        history.Add("prior prompt");
-        history.CompleteAssistant(prior, AssistantCell.Render(prior, 60));
-        var draft = AssistantCell.Render("discarded first paragraph\n\ndiscarded second paragraph", 60);
-        history.ShowDraft(draft, availableRows: 1, spillableRows: draft.Count);
-        history.TakeDraw(60);
+        var bus = new EventBus();
+        using var screen = new TerminalTestScreen(new TerminalSize(38, 8));
+        using var renderer = new TerminalRenderer(bus, new LiveRegion(screen), () => screen.Size);
+        renderer.SubmitInput("old prompt");
+        bus.Publish(new TurnStartedEvent("prior", "old prompt"));
+        bus.Publish(new AssistantMessageCompletedEvent("old answer"));
+        bus.Publish(new TurnCompletedEvent("prior", false, null));
+        renderer.Flush();
+        foreach (var row in Enumerable.Range(1, 8)) renderer.WriteLine($"old notice {row}");
+        renderer.Flush();
+        Assert.Contains(screen.Scrollback, row => row.Contains("old answer", StringComparison.Ordinal));
+        var committed = screen.Scrollback.ToArray();
 
-        history.DiscardDraft();
-        history.Add("retrying");
-        var repair = history.TakeDraw(20);
+        renderer.SetInputFrame(new LineEditorFrame(["› editing", "footer"], 1, 9));
+        bus.Publish(new TurnStartedEvent("session", "new prompt"));
+        var abandoned = "abandoned head\n\n" + string.Concat(Enumerable.Repeat("abandoned line\n\n", 12));
+        bus.Publish(new AssistantTextDeltaEvent(abandoned));
+        renderer.Flush();
+        Assert.Contains("abandoned line", string.Join('\n', screen.Viewport));
+        Assert.DoesNotContain(screen.Scrollback, row => row.Contains("abandoned", StringComparison.Ordinal));
+        renderer.ScrollStreamPreview(-100);
+        renderer.Flush();
+        Assert.Contains(screen.Viewport, row => row.EndsWith("abandoned head", StringComparison.Ordinal));
+        Assert.Equal("› editing", screen.Viewport[screen.Cursor.Row]);
 
-        Assert.True(repair.Replay);
-        Assert.Equal(["prior prompt", .. AssistantCell.Render(prior, 20), "retrying"], repair.Rows);
-        Assert.Empty(history.TakeDraw(20).Rows);
+        bus.Publish(new ProviderRetryEvent("test/model", 1, "response ended", TimeSpan.Zero));
+        renderer.Flush();
+        Assert.DoesNotContain("abandoned", screen.Transcript);
+        Assert.Contains("retry #1", string.Join('\n', screen.Viewport));
+        bus.Publish(new AssistantStreamResetEvent("test/model", 15, 21));
+        const string replacement = "replacement ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        bus.Publish(new AssistantTextDeltaEvent(replacement));
+        renderer.Flush();
+        Assert.Single(screen.Viewport, row => row.Contains("ABCDEFG", StringComparison.Ordinal));
+
+        screen.Resize(new TerminalSize(16, 8));
+        renderer.RequestResize();
+        renderer.Flush();
+        Assert.Contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", JoinAnswerRows(screen.Viewport));
+        Assert.DoesNotContain(screen.Viewport, row => row.Contains("ABCDEFGHIJKLMN", StringComparison.Ordinal));
+        Assert.Equal("› editing", screen.Viewport[screen.Cursor.Row]);
+        Assert.Equal(9, screen.Cursor.Column);
+        Assert.Equal(committed, screen.Scrollback.Take(committed.Length));
+
+        bus.Publish(new AssistantMessageCompletedEvent(replacement));
+        bus.Publish(new TurnCompletedEvent("session", false, null));
+        renderer.Flush();
+        Assert.Single(Regex.Matches(screen.Transcript, "old prompt"));
+        Assert.Single(Regex.Matches(screen.Transcript, "old answer"));
+        Assert.Single(Regex.Matches(screen.Transcript, "replacement"));
+        Assert.DoesNotContain("abandoned", screen.Transcript);
+        Assert.Single(Regex.Matches(screen.Transcript, "retry #1"));
+        Assert.True(screen.Transcript.IndexOf("retry #1", StringComparison.Ordinal) <
+                    screen.Transcript.IndexOf("replacement", StringComparison.Ordinal));
+        Assert.DoesNotContain("› editing", screen.Scrollback);
     }
+
+    private static string JoinAnswerRows(IEnumerable<string> rows) =>
+        string.Concat(rows.Select(row => row.TrimStart(' ', '•', '›').TrimStart()));
 
     [Fact]
     public void LiveRegion_PromotesOnlyTheMatchingPrefixAndLeavesUnchangedInputAlone()

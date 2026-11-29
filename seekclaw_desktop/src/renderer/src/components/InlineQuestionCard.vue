@@ -60,14 +60,15 @@ function submitCustom(): void {
   display: grid;
   gap: 12px;
   min-width: 0;
-  max-height: 55vh;
+  max-height: 55dvh;
+  overscroll-behavior: contain;
   overflow: auto;
   box-sizing: border-box;
   padding: 14px 12px 12px;
   border: 1px solid var(--border);
   box-shadow: var(--composer-shadow);
-  border-radius: var(--radius-dialog, 16px);
-  background: var(--surface-raised);
+  border-radius: 17px;
+  background: var(--chat-card-bg);
   color: var(--text);
 }
 
@@ -169,6 +170,22 @@ function submitCustom(): void {
   font: inherit;
 }
 
+.question-custom input:focus-visible {
+  outline: none;
+}
+
+.question-custom:has(> input:focus-visible) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+@media (forced-colors: active) {
+  .question-custom:has(> input:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
 .question-send {
   padding: 5px 10px;
   border: 1px solid var(--border);
@@ -185,7 +202,7 @@ function submitCustom(): void {
   opacity: .55;
 }
 
-.question-card :is(button, input):focus-visible {
+.question-card button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

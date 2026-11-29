@@ -20,7 +20,8 @@ public sealed class SubAgentRunner(
     CircuitBreaker circuitBreaker,
     ILlmClientFactory? clientFactory = null,
     RuntimeTaskServices? taskServices = null,
-    IConfigStore? configStore = null)
+    IConfigStore? configStore = null,
+    IProviderManager? providerManager = null)
 {
     public async Task<SubAgentTaskResult> ExecuteSubTaskAsync(
         SubAgentTaskRequest request,
@@ -51,7 +52,10 @@ public sealed class SubAgentRunner(
             }
             stopwatch.Stop();
             return new SubAgentTaskResult(task["status"]?.GetValue<string>() == "completed",
-                task["output"]?.GetValue<string>() ?? "", task["error"]?.GetValue<string>(), stopwatch.Elapsed);
+                task["output"]?.GetValue<string>() ?? "", task["error"]?.GetValue<string>(), stopwatch.Elapsed)
+            {
+                ModelRef = task["model"]?.GetValue<string>(),
+            };
         }
         return await RunSessionAsync(request, context, null, null, synchronous: true, ct).ConfigureAwait(false);
     }
@@ -66,8 +70,10 @@ public sealed class SubAgentRunner(
     {
         if (taskServices is null) throw new InvalidOperationException("Persistent sub-agent services are unavailable.");
         if (context.SubAgentDepth >= 1) throw new InvalidOperationException("Sub-agents cannot delegate further tasks.");
-        if (registry.Resolve(request.Role) is null) throw new ArgumentException("Unknown sub-agent role.");
+        var definition = registry.Resolve(request.Role) ?? throw new ArgumentException("Unknown sub-agent role.");
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Task);
+        var ultra = context.ReasoningSelection == ReasoningLevel.Ultra;
+        var route = ResolveRoute(context, request.ModelOverride ?? (ultra ? null : definition.DefaultModelOverride), ultra);
         var sessions = new SessionStore(taskServices.Database);
         var storageWorkspace = context.SessionWorkspace ?? context.Workspace;
         var session = sessions.Create(storageWorkspace, networkEnabled: context.NetworkEnabled && context.Agent.NetworkEnabled,
@@ -86,15 +92,19 @@ public sealed class SubAgentRunner(
                 ["id"] = id, ["sessionId"] = session.Header.Id, ["workspace"] = storageWorkspace.Root,
                 ["sessionWorkspace"] = storageWorkspace.Root, ["sessionGlobal"] = storageWorkspace.IsGlobal,
                 ["executionWorkspace"] = context.Workspace.Root,
-                ["role"] = request.Role, ["name"] = request.Name, ["model"] = request.ModelOverride,
+                ["role"] = request.Role, ["name"] = request.Name, ["model"] = route.Model.Ref,
+                ["ultra"] = ultra, ["pinnedModel"] = route.PinModel,
                 ["mode"] = context.Workspace.Config?.Mode ?? context.Agent.Mode,
                 ["networkEnabled"] = context.NetworkEnabled && context.Agent.NetworkEnabled,
             };
             // Capture the small immutable permission/configuration context; no child depends on its parent's DI lifetime.
             return await taskServices.SubAgents.StartAsync(Parent(context), record, async (steering, token) =>
             {
-                var result = await RunSessionAsync(request, context, session, id, synchronous, token, steering).ConfigureAwait(false);
-                return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error);
+                var result = await RunSessionAsync(request, context, session, id, synchronous, token, steering, route).ConfigureAwait(false);
+                return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
+                {
+                    InvokedModelRef = result.ModelRef,
+                };
             }, ct).ConfigureAwait(false);
         }
         catch
@@ -104,7 +114,8 @@ public sealed class SubAgentRunner(
         }
     }
 
-    public async Task<System.Text.Json.Nodes.JsonObject> SendAsync(string id, string instruction, ToolContext context, CancellationToken ct)
+    public async Task<System.Text.Json.Nodes.JsonObject> SendAsync(string id, string instruction, ToolContext context,
+        CancellationToken ct, string? modelOverride = null)
     {
         if (taskServices is null) throw new InvalidOperationException("Persistent sub-agent services are unavailable.");
         if (context.SubAgentDepth >= 1) throw new InvalidOperationException("Sub-agents cannot control sibling tasks.");
@@ -121,15 +132,37 @@ public sealed class SubAgentRunner(
         // Keep that scope readable instead of duplicating or moving their history.
         if (legacy && SeekClawDatabase.PathKey(storedRoot) != SeekClawDatabase.PathKey(storageWorkspace.Root))
             storageWorkspace = context.Workspace;
-        var queued = await taskServices.SubAgents.TrySteerAsync(Parent(context), id, instruction, ct).ConfigureAwait(false);
-        if (queued is not null) return queued;
-        record = taskServices.SubAgents.Get(Parent(context), id);
+        var parent = Parent(context);
+        SubAgentModelRouting.Route route;
+        bool ultra;
+        while (true)
+        {
+            record = taskServices.SubAgents.Get(parent, id);
+            ultra = context.ReasoningSelection == ReasoningLevel.Ultra || record["ultra"]?.GetValue<bool>() == true;
+            var currentModel = record["model"]?.GetValue<string>();
+            route = ResolveRoute(context, modelOverride ?? currentModel, ultra);
+            if (record["status"]?.GetValue<string>() != "running") break;
+
+            // Guidance cannot change a live route. Finish its current work before starting a
+            // re-routed continuation, including when Ultra requires pinning a previously unpinned child.
+            var sameModel = string.Equals(currentModel, route.Model.Ref, StringComparison.OrdinalIgnoreCase);
+            var legacySteering = currentModel is null && modelOverride is null && !ultra;
+            if (legacySteering || (sameModel && (!route.PinModel || record["pinnedModel"]?.GetValue<bool>() == true)))
+            {
+                var queued = await taskServices.SubAgents.TrySteerAsync(parent, id, instruction, ct).ConfigureAwait(false);
+                if (queued is not null) return queued;
+            }
+            else
+            {
+                await taskServices.SubAgents.WaitForCurrentRunAsync(parent, id, ct).ConfigureAwait(false);
+            }
+        }
         var session = new SessionStore(taskServices.Database).Load(storageWorkspace, record["sessionId"]!.GetValue<string>())
             ?? throw new InvalidOperationException("Sub-agent session is missing.");
         var request = new SubAgentTaskRequest(
             record["role"]!.GetValue<string>(),
             instruction,
-            record["model"]?.GetValue<string>(),
+            route.Model.Ref,
             Name: record["name"]?.GetValue<string>());
         // Preserve the original ceiling if the parent has gained broader permissions since spawning.
         var mode = AgentModeExtensions.Parse(record["mode"]?.GetValue<string>());
@@ -148,17 +181,46 @@ public sealed class SubAgentRunner(
         var limitedContext = new ToolContext { Workspace = workspace, Events = context.Events, Agent = context.Agent,
             SessionId = context.SessionId, Owner = context.Owner, Coordinator = context.Coordinator,
             SessionWorkspace = storageWorkspace, NetworkEnabled = context.NetworkEnabled && (record["networkEnabled"]?.GetValue<bool>() ?? false),
-            ApprovalGate = context.ApprovalGate, SubAgentDepth = context.SubAgentDepth };
+            ApprovalGate = context.ApprovalGate, SubAgentDepth = context.SubAgentDepth,
+            InvokedModel = context.InvokedModel, ReasoningSelection = context.ReasoningSelection };
         session.Header.NetworkEnabled &= record["networkEnabled"]?.GetValue<bool>() ?? false;
-        return await taskServices.SubAgents.StartAsync(Parent(context), record, async (steering, token) =>
+        record["model"] = route.Model.Ref;
+        record["ultra"] = ultra;
+        record["pinnedModel"] = route.PinModel;
+        return await taskServices.SubAgents.StartAsync(parent, record, async (steering, token) =>
         {
-            var result = await RunSessionAsync(request, limitedContext, session, id, synchronous: false, token, steering).ConfigureAwait(false);
-            return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error);
+            var result = await RunSessionAsync(request, limitedContext, session, id, synchronous: false, token, steering, route).ConfigureAwait(false);
+            return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
+            {
+                InvokedModelRef = result.ModelRef,
+            };
         }, ct).ConfigureAwait(false);
     }
 
+    private SubAgentModelRouting.Route ResolveRoute(ToolContext context, string? requested, bool ultra)
+    {
+        var settings = configStore ?? new ConfigStore();
+        var models = new ModelRegistry(settings);
+        var primary = context.InvokedModel ?? providerManager?.ResolveActive(context.Workspace.Config);
+        if (primary is null)
+        {
+            var workspace = context.Workspace.Config;
+            var providerId = workspace?.Provider ?? settings.Config.Provider;
+            var modelId = workspace?.Model ?? settings.Config.Model;
+            var reference = modelId is not null && !string.IsNullOrWhiteSpace(providerId)
+                && !modelId.StartsWith(providerId + "/", StringComparison.OrdinalIgnoreCase)
+                    ? $"{providerId}/{modelId}" : modelId;
+            primary = reference is not null && models.Resolve(reference) is { Provider.Enabled: true } configured
+                ? configured
+                : models.All().FirstOrDefault();
+        }
+        if (primary is null) throw new InvalidOperationException("No active model is available for the sub-agent.");
+        return SubAgentModelRouting.Resolve(models, primary, requested, ultra, circuitBreaker);
+    }
+
     private async Task<SubAgentTaskResult> RunSessionAsync(SubAgentTaskRequest request, ToolContext context,
-        AgentSession? savedSession, string? persistentId, bool synchronous, CancellationToken ct, AgentSteeringQueue? steering = null)
+        AgentSession? savedSession, string? persistentId, bool synchronous, CancellationToken ct,
+        AgentSteeringQueue? steering = null, SubAgentModelRouting.Route? route = null)
     {
         if (context.SubAgentDepth >= 1)
         {
@@ -174,21 +236,21 @@ public sealed class SubAgentRunner(
 
         var subAgentId = persistentId ?? Guid.NewGuid().ToString("N")[..8];
         var childOwner = $"{context.Owner}/subagent-{subAgentId}";
-        var childScope = new SubAgentScope(context.SubAgentDepth + 1, subAgentId, def.Role);
         var coordinator = context.Coordinator ?? fileLocks;
-
-        context.Events.Publish(new SubAgentStartedEvent(
-            subAgentId,
-            def.Role,
-            request.Task,
-            request.ModelOverride ?? def.DefaultModelOverride,
-            savedSession?.Header.Id,
-            request.Name));
-
         var stopwatch = Stopwatch.StartNew();
+        string? invokedModelRef = null;
 
         try
         {
+            var ultra = context.ReasoningSelection == ReasoningLevel.Ultra;
+            route ??= ResolveRoute(context, request.ModelOverride ?? (ultra ? null : def.DefaultModelOverride), ultra);
+            var childScope = new SubAgentScope(context.SubAgentDepth + 1, subAgentId, def.Role)
+            {
+                PinnedModel = route.PinModel ? route.Model : null,
+                PrimaryModelRef = route.PrimaryModelRef,
+            };
+            context.Events.Publish(new SubAgentStartedEvent(
+                subAgentId, def.Role, request.Task, route.Model.Ref, savedSession?.Header.Id, request.Name));
             await using var isolatedRuntime = SeekClawRuntime.CreateIsolated(
                 context.Workspace,
                 coordinator,
@@ -243,20 +305,10 @@ public sealed class SubAgentRunner(
                 ProjectKinds = context.Workspace.ProjectKinds, Config = childConfig, IsGlobal = context.Workspace.IsGlobal,
                 ConfigurationRoot = context.Workspace.ConfigurationRoot, ProjectStateDirectory = context.Workspace.ProjectStateDirectory };
 
-            // 3. Optional model override
-            var modelToUse = request.ModelOverride ?? def.DefaultModelOverride;
-            if (!string.IsNullOrWhiteSpace(modelToUse))
-            {
-                var resolved = isolatedRuntime.Models.Resolve(modelToUse);
-                if (resolved is null) throw new ArgumentException($"Unknown sub-agent model: {modelToUse}");
-                else
-                {
-                    isolatedRuntime.ConfigStore.Config.Provider = resolved.Provider.Id;
-                    isolatedRuntime.ConfigStore.Config.Model = resolved.Model.Id;
-                    childConfig.Provider = resolved.Provider.Id;
-                    childConfig.Model = resolved.Model.Id;
-                }
-            }
+            isolatedRuntime.ConfigStore.Config.Provider = route.Model.Provider.Id;
+            isolatedRuntime.ConfigStore.Config.Model = route.Model.Ref;
+            childConfig.Provider = route.Model.Provider.Id;
+            childConfig.Model = route.Model.Ref;
 
             var session = savedSession ?? isolatedRuntime.Sessions.Create(
                 childWorkspace,
@@ -338,6 +390,7 @@ public sealed class SubAgentRunner(
                     steering: steering,
                     turnRequestId: synchronous ? context.TurnRequestId : null,
                     sessionStorageWorkspace: context.SessionWorkspace ?? context.Workspace).ConfigureAwait(false);
+                invokedModelRef = turnResult.InvokedModelRef;
                 if (turnResult.Maintenance is { } maintenance) await maintenance.ConfigureAwait(false);
             }
             finally
@@ -369,14 +422,14 @@ public sealed class SubAgentRunner(
             {
                 context.Events.Publish(new SubAgentCompletedEvent(
                     subAgentId, def.Role, false, "Sub-agent was cancelled", stopwatch.Elapsed, request.Name));
-                return new SubAgentTaskResult(false, "", "Sub-agent execution was cancelled.", stopwatch.Elapsed);
+                return new SubAgentTaskResult(false, "", "Sub-agent execution was cancelled.", stopwatch.Elapsed) { ModelRef = invokedModelRef };
             }
 
             if (turnResult.Error is not null)
             {
                 context.Events.Publish(new SubAgentCompletedEvent(
                     subAgentId, def.Role, false, turnResult.Error, stopwatch.Elapsed, request.Name));
-                return new SubAgentTaskResult(false, "", turnResult.Error, stopwatch.Elapsed);
+                return new SubAgentTaskResult(false, "", turnResult.Error, stopwatch.Elapsed) { ModelRef = invokedModelRef };
             }
 
             var output = string.IsNullOrWhiteSpace(turnResult.Text)
@@ -386,21 +439,21 @@ public sealed class SubAgentRunner(
             context.Events.Publish(new SubAgentCompletedEvent(
                 subAgentId, def.Role, true, $"Completed in {stopwatch.Elapsed.TotalSeconds:0.1}s", stopwatch.Elapsed, request.Name));
 
-            return new SubAgentTaskResult(true, output, null, stopwatch.Elapsed);
+            return new SubAgentTaskResult(true, output, null, stopwatch.Elapsed) { ModelRef = invokedModelRef };
         }
         catch (OperationCanceledException)
         {
             stopwatch.Stop();
             context.Events.Publish(new SubAgentCompletedEvent(
                 subAgentId, def.Role, false, "Sub-agent was cancelled", stopwatch.Elapsed, request.Name));
-            return new SubAgentTaskResult(false, "", "Sub-agent execution was cancelled.", stopwatch.Elapsed);
+            return new SubAgentTaskResult(false, "", "Sub-agent execution was cancelled.", stopwatch.Elapsed) { ModelRef = invokedModelRef };
         }
         catch (Exception ex)
         {
             stopwatch.Stop();
             context.Events.Publish(new SubAgentCompletedEvent(
                 subAgentId, def.Role, false, ex.Message, stopwatch.Elapsed, request.Name));
-            return new SubAgentTaskResult(false, "", $"Sub-agent error: {ex.Message}", stopwatch.Elapsed);
+            return new SubAgentTaskResult(false, "", $"Sub-agent error: {ex.Message}", stopwatch.Elapsed) { ModelRef = invokedModelRef };
         }
         finally
         {

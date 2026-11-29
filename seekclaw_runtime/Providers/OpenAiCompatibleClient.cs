@@ -18,7 +18,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
     public async IAsyncEnumerable<LlmStreamEvent> StreamAsync(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
-        var http = httpFactory.GetClient(request.Provider);
+        var http = request.SingleSend ? httpFactory.GetSingleSendClient(request.Provider) : httpFactory.GetClient(request.Provider);
         var url = LlmUrl.Join(request.Provider.BaseUrl, "chat/completions");
         var hasImages = request.Messages.Any(message => message.Images is { Count: > 0 });
 
@@ -27,6 +27,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             Content = new StringContent(BuildBody(request).ToJsonString(), Encoding.UTF8, "application/json"),
         };
         ApplyHeaders(message, request);
+        if (request.SingleSend) message.Headers.ConnectionClose = true;
 
         using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         headerCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, request.Provider.TimeoutSeconds)));
@@ -57,11 +58,9 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             // A few compatible gateways ignore stream=false and still return SSE. In that
             // case use the normal streaming parser instead of waiting for the event stream
             // to close and then trying to parse the whole payload as JSON.
-            var isEventStream = string.Equals(
-                response.Content.Headers.ContentType?.MediaType,
-                "text/event-stream",
-                StringComparison.OrdinalIgnoreCase);
-            if (hasImages && !isEventStream)
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            var isEventStream = string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase);
+            if (!isEventStream && (hasImages || LlmApiErrors.IsJson(mediaType)))
             {
                 string body;
                 try { body = await response.Content.ReadAsStringAsync(headerCts.Token).ConfigureAwait(false); }
@@ -84,7 +83,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                 }
 
                 var completion = DeepSeekOptimizationPolicy.ValidateCompletion(
-                    ParseCompletion(node, request.Provider.Id, request), request);
+                    ParseCompletion(node, request.Provider.Id, request, (int)response.StatusCode), request);
                 if (completion.Thinking.Length > 0) yield return new LlmThinkingDelta(completion.Thinking);
                 foreach (var call in completion.ToolCalls)
                     yield return new LlmToolCallStarted(call.Id, call.Name);
@@ -164,6 +163,8 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                             inner: ex);
                     }
 
+                    if (sse.Event == "error" || LlmApiErrors.IsErrorPayload(node))
+                        throw LlmApiErrors.FromPayload($"{request.Provider.Id} stream error", node, (int)response.StatusCode, retryable: true);
                     foreach (var evt in acc.Consume(node)) yield return evt;
                     if (acc.SawFinishReason) sawTerminalFrame = true;
                 }
@@ -180,14 +181,14 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         }
     }
 
-    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, LlmRequest? request = null)
+    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, LlmRequest? request = null, int? status = null)
     {
         // Some gateways answer with a JSON array or scalar (e.g. a raw error body); the
         // indexer below would otherwise throw "The node must be of type 'JsonObject'.".
         if (root is not JsonObject obj)
             throw new LlmException($"{providerId} returned an invalid non-streaming response.", retryable: false);
-        if (obj["error"] is JsonNode error)
-            throw new LlmException($"{providerId} returned an error: {ExtractErrorMessage(error.ToJsonString())}", retryable: false);
+        if (LlmApiErrors.IsErrorPayload(obj))
+            throw LlmApiErrors.FromPayload($"{providerId} returned an error", obj, status);
 
         var choice = obj["choices"]?.AsArray().FirstOrDefault();
         var message = choice?["message"];
@@ -228,16 +229,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             }
         }
 
-        var usage = root?["usage"] as JsonObject;
-        var inputTokens = usage?["prompt_tokens"]?.GetValue<long>() ?? 0;
-        var outputTokens = usage?["completion_tokens"]?.GetValue<long>() ?? 0;
-        var cachedTokens = usage?["prompt_cache_hit_tokens"]?.GetValue<long>()
-                           ?? usage?["cached_tokens"]?.GetValue<long>()
-                           ?? (usage?["prompt_tokens_details"] as JsonObject)?["cached_tokens"]?.GetValue<long>()
-                           ?? 0;
-        var disjointInputTokens = request is not null
-            ? DeepSeekOptimizationPolicy.DisjointInputTokens(inputTokens, cachedTokens, request)
-            : inputTokens;
+        var usage = ReadReportedUsage(root?["usage"] as JsonObject);
 
         return new LlmCompletion
         {
@@ -245,11 +237,31 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             Thinking = thinking,
             ToolCalls = calls,
             FinishReason = choice?["finish_reason"]?.GetValue<string>() ?? "",
-            Usage = new TokenUsage(disjointInputTokens, outputTokens)
-            {
-                TotalInputTokens = inputTokens,
-                CachedInputTokens = cachedTokens,
-            },
+            Usage = NormalizeUsage(usage, request),
+        };
+    }
+
+    private static ReportedTokenUsage ReadReportedUsage(JsonObject? usage, ReportedTokenUsage? previous = null) => new(
+        usage?["prompt_tokens"]?.GetValue<long>() ?? previous?.TotalInputTokens,
+        usage?["completion_tokens"]?.GetValue<long>() ?? previous?.OutputTokens,
+        usage?["prompt_cache_hit_tokens"]?.GetValue<long>()
+            ?? usage?["cached_tokens"]?.GetValue<long>()
+            ?? (usage?["prompt_tokens_details"] as JsonObject)?["cached_tokens"]?.GetValue<long>()
+            ?? previous?.CachedInputTokens,
+        ReasoningTokens: (usage?["completion_tokens_details"] as JsonObject)?["reasoning_tokens"]?.GetValue<long>()
+            ?? previous?.ReasoningTokens);
+
+    private static TokenUsage NormalizeUsage(ReportedTokenUsage reported, LlmRequest? request)
+    {
+        var input = reported.TotalInputTokens ?? 0;
+        var cached = reported.CachedInputTokens ?? 0;
+        var disjointInput = request is not null ? DeepSeekOptimizationPolicy.DisjointInputTokens(input, cached, request) : input;
+        // OpenAI-compatible usage.prompt_tokens already includes cached tokens.
+        return new(disjointInput, reported.OutputTokens ?? 0)
+        {
+            TotalInputTokens = input,
+            CachedInputTokens = cached,
+            Reported = reported,
         };
     }
 
@@ -375,14 +387,13 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         // Reasoning models count thinking toward the completion budget; the modern
         // max_completion_tokens parameter covers it (max_tokens is rejected by OpenAI
         // reasoning endpoints). DeepSeek and other compatible gateways keep max_tokens.
-        var useMaxCompletionTokens = (request.Model.Capabilities.Reasoning
-                || request.Model.Capabilities.SupportedReasoningLevels?.Any(level => level != ReasoningLevel.None) == true)
-            && !ReasoningLevelAdapter.IsDeepSeek(request.Provider, request.Model)
-            && ModelCapabilityResolver.PrefersMaxCompletionTokens(request.Provider, request.Model);
+        var useMaxCompletionTokens = ModelCapabilityResolver.HasCompletionTokenBudget(request.Provider, request.Model);
         if (request.MaxTokens is { } maxTokens)
             body[useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
-        if (request.Temperature is { } temperature) body["temperature"] = temperature;
-        if (ReasoningLevelAdapter.OpenAiEffort(request) is { } effort)
+        var effort = ReasoningLevelAdapter.OpenAiEffort(request);
+        if (request.Temperature is { } temperature && ModelCapabilityResolver.AllowsOpenAiTemperature(request.Model, effort))
+            body["temperature"] = temperature;
+        if (effort is not null)
             body["reasoning_effort"] = effort;
 
         if (request.Model.Capabilities.ToolCalling && request.Tools.Count > 0)
@@ -432,13 +443,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         try { body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false); }
         catch { /* body unavailable */ }
 
-        var detail = ExtractErrorMessage(body);
-        var retryable = status is 408 or 409 or 429 or >= 500;
-        return new LlmException($"{providerId} returned HTTP {status}: {detail}", status, retryable)
-        {
-            RetryAfter = DeepSeekOptimizationPolicy.ExtractRetryAfter(response),
-            ErrorCode = DeepSeekOptimizationPolicy.ClassifyErrorCode(status, detail),
-        };
+        return LlmApiErrors.FromBody(providerId, status, body, DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
     }
 
     internal static string ExtractErrorMessage(string body)
@@ -495,9 +500,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         private readonly Dictionary<int, int> _activeSlotAliases = [];
         private int _nextTextRepetitionCheck = 512;
         private int _nextThinkingRepetitionCheck = 512;
-        private long _inputTokens;
-        private long _cachedInputTokens;
-        private long _outputTokens;
+        private ReportedTokenUsage _usage = new();
         private string _finishReason = "";
 
         public bool SawFinishReason => _finishReason.Length > 0;
@@ -507,19 +510,8 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             // Non-object SSE payloads (arrays, scalars, blank lines) are not valid
             // chat.completion.chunk frames; skip them instead of throwing.
             if (chunk is not JsonObject frame) yield break;
-            if (frame["error"] is JsonNode errNode)
-                throw new LlmException(
-                    $"Stream error: {ExtractErrorMessage(errNode.ToJsonString())}",
-                    retryable: true);
             if (frame["usage"] is JsonObject usage)
-            {
-                _inputTokens = usage["prompt_tokens"]?.GetValue<long>() ?? _inputTokens;
-                _outputTokens = usage["completion_tokens"]?.GetValue<long>() ?? _outputTokens;
-                _cachedInputTokens = usage["prompt_cache_hit_tokens"]?.GetValue<long>()
-                    ?? usage["cached_tokens"]?.GetValue<long>()
-                    ?? (usage["prompt_tokens_details"] as JsonObject)?["cached_tokens"]?.GetValue<long>()
-                    ?? _cachedInputTokens;
-            }
+                _usage = ReadReportedUsage(usage, _usage);
 
             if (frame["choices"] is not JsonArray { Count: > 0 } choices) yield break;
             var choice = choices[0];
@@ -676,9 +668,6 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
 
         public LlmCompletion Build(LlmRequest? request = null)
         {
-            var disjointInputTokens = request is not null
-                ? DeepSeekOptimizationPolicy.DisjointInputTokens(_inputTokens, _cachedInputTokens, request)
-                : _inputTokens;
 
             var usedIds = new HashSet<string>(
                 _toolCalls.Values.Select(v => v.Id).Where(s => !string.IsNullOrWhiteSpace(s)),
@@ -708,12 +697,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                 Text = _text.ToString(),
                 Thinking = _thinking.ToString(),
                 ToolCalls = toolCallList,
-                Usage = new TokenUsage(disjointInputTokens, _outputTokens)
-                {
-                    // OpenAI-compatible usage.prompt_tokens already includes cached tokens.
-                    TotalInputTokens = _inputTokens,
-                    CachedInputTokens = _cachedInputTokens,
-                },
+                Usage = NormalizeUsage(_usage, request),
                 FinishReason = _finishReason,
             };
         }

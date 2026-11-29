@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { ChevronRight, Images } from '@lucide/vue'
-import { ref } from 'vue'
+import { requestImagePreview } from '../image-preview'
 import type { ImageReference } from '../types'
-import ImagePreviewDialog from './ImagePreviewDialog.vue'
 
 const props = defineProps<{
   images: readonly ImageReference[]
@@ -10,12 +9,6 @@ const props = defineProps<{
   expanded: boolean
 }>()
 const emit = defineEmits<{ 'update:expanded': [expanded: boolean] }>()
-const preview = ref<{ src: string; name: string } | null>(null)
-
-function openPreview(image: ImageReference): void {
-  const src = props.imageSources[image.id]
-  if (src) preview.value = { src, name: image.name }
-}
 
 function onToggle(event: Event): void {
   if (event.target !== event.currentTarget) return
@@ -33,13 +26,12 @@ function onToggle(event: Event): void {
     </summary>
     <div v-if="expanded" class="image-activity-thumbnails">
       <button v-for="image in images" :key="image.id" type="button" :disabled="!imageSources[image.id]"
-        :title="image.name" @click="openPreview(image)">
+        :title="image.name" @click="requestImagePreview(imageSources[image.id], image.name, $event)">
         <img v-if="imageSources[image.id]" :src="imageSources[image.id]" :alt="image.name" loading="lazy">
         <span v-else>{{ image.name }}</span>
       </button>
     </div>
   </details>
-  <ImagePreviewDialog :src="preview?.src" :name="preview?.name" @close="preview = null" />
 </template>
 
 <style scoped>

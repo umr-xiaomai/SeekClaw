@@ -2,6 +2,7 @@ using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Mcp;
 using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
+using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Tools;
 using SeekClaw.Runtime.Workspaces;
 
@@ -16,21 +17,9 @@ public sealed partial class Agent
     {
         var memory = workspaceManager.LoadMemory(workspace);
         var agentsMd = workspaceManager.LoadAgentInstructions(workspace);
-        var rawMode = workspace.Config?.Mode ?? configStore.Config.Agent.Mode;
-        var mode = AgentModeExtensions.Parse(rawMode);
-        var modeName = mode.ToModeString();
-        var personality = workspace.Config?.Personality ?? configStore.Config.Agent.Personality;
-        if (string.IsNullOrWhiteSpace(personality)) personality = "pragmatic";
         var autoVerify = ShouldVerify(workspace, configStore.Config.Agent);
-        var variables = PromptVariables.Build(
-            workspace,
-            model,
-            tools.Select(t => t.Name).ToList(),
-            memory is null ? "" : ContextPlanner.FitInjectedText(memory),
-            modeName,
-            networkEnabled,
-            autoVerify,
-            personality);
+        var variables = BuildSystemPromptVariables(workspace, model, tools, configStore.Config.Agent,
+            networkEnabled, autoVerify, memory);
         if (!string.IsNullOrWhiteSpace(agentsMd))
             variables["agents_md"] = ContextPlanner.FitInjectedText(agentsMd);
         if (configStore.Config.Agent.EnableCrossSessionMemory)
@@ -54,15 +43,58 @@ public sealed partial class Agent
         return basePrompt;
     }
 
-    private IReadOnlyList<ITool> ActiveTools(WorkspaceInfo workspace, ModelInfo model, bool networkEnabled, string sessionId)
+    internal static Dictionary<string, string> BuildSystemPromptVariables(WorkspaceInfo workspace, ModelInfo model,
+        IReadOnlyList<ITool> tools, AgentConfig config, bool networkEnabled, bool autoVerify, string? memory = null)
     {
-        var rawMode = workspace.Config?.Mode ?? configStore.Config.Agent.Mode;
+        var mode = AgentModeExtensions.Parse(workspace.Config?.Mode ?? config.Mode);
+        var personality = workspace.Config?.Personality ?? config.Personality;
+        return PromptVariables.Build(workspace, model, tools.Select(t => t.Name).ToList(),
+            memory is null ? "" : ContextPlanner.FitInjectedText(memory), mode.ToModeString(), networkEnabled,
+            autoVerify, string.IsNullOrWhiteSpace(personality) ? "pragmatic" : personality);
+    }
+
+    private string AddUltraCommanderInstructions(string systemPrompt, ModelInfo model, IReadOnlyList<ITool> tools)
+    {
+        const string instructions = """
+            # Commander mode
+            Break complex tasks into independent, bounded assignments. Prioritize delegating bulk file reading,
+            code search, and other independent exploration to preserve the main conversation's context.
+            When delegation tools are available, run independent assignments in parallel within existing tool
+            permissions and concurrency limits. Give each child a focused task and ask for concise findings.
+            Coordinate dependencies and verify and integrate the results yourself.
+            """;
+        var prompt = systemPrompt + "\n\n" + instructions;
+        if (SubAgentModelRouting.CanDisplayRef(model.Ref))
+            prompt += $"\nThe model serving this request is {model.Ref}.";
+        if (!tools.Any(tool => tool.Name is "invoke_subagent" or "subagent")) return prompt;
+
+        var alternatives = SubAgentModelRouting.Alternatives(modelRegistry, model, circuitBreaker);
+        if (alternatives.Count == 0) return prompt;
+        var lines = alternatives.Select(candidate =>
+        {
+            var alias = candidate.Model.Alias;
+            // Aliases are optional labels. Keep each entry to one short line.
+            return !string.IsNullOrWhiteSpace(alias) && alias.Length <= 48 && !alias.Any(char.IsControl)
+                ? $"- {candidate.Ref} ({alias})"
+                : $"- {candidate.Ref}";
+        });
+        return prompt + "\n\nOptional child model IDs on the current provider (omit the model to use the current model):\n"
+            + string.Join("\n", lines);
+    }
+
+    private IReadOnlyList<ITool> ActiveTools(WorkspaceInfo workspace, ModelInfo model, bool networkEnabled, string sessionId) =>
+        FilterActiveTools(toolRegistry.All, configStore.Config.Agent, workspace, model, networkEnabled, sessionId);
+
+    internal static IReadOnlyList<ITool> FilterActiveTools(IReadOnlyList<ITool> tools, AgentConfig config,
+        WorkspaceInfo workspace, ModelInfo model, bool networkEnabled, string sessionId)
+    {
+        var rawMode = workspace.Config?.Mode ?? config.Mode;
         var mode = AgentModeExtensions.Parse(rawMode);
 
         var disabled = workspace.Config?.DisabledTools;
         var available = disabled is not { Count: > 0 }
-            ? toolRegistry.All
-            : toolRegistry.All.Where(t => !IsToolDisabled(t, disabled)).ToList();
+            ? tools
+            : tools.Where(t => !IsToolDisabled(t, disabled)).ToList();
 
         // The per-session "联网" toggle controls every network tool together
         // (web_search + web_fetch); when off the model never sees them.

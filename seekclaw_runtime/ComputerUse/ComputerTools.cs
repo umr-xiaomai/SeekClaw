@@ -25,16 +25,25 @@ public sealed class ComputerInspectTool(
     public override JsonObject ParameterSchema => ToolSchema.Object(
         ("take_screenshot", ToolSchema.Boolean("Whether to also take and attach a screenshot along with UI elements"), false));
 
-    public override async Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
+    private readonly ComputerUseSession _session = ComputerUseSession.For(driver);
+
+    public override Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct) =>
+        _session.ExecuteAsync(token => InspectAsync(arguments, context, token), ct);
+
+    private async Task<ToolResult> InspectAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
     {
         var takeScreenshot = GetBool(arguments, "take_screenshot");
+        var inspectedTarget = takeScreenshot && driver.WindowManager.SupportsForegroundIdentity
+            ? await driver.WindowManager.GetActiveWindowIdentityAsync(ct).ConfigureAwait(false)
+            : null;
         var hierarchy = await driver.GetVisualElementsAsync(ct).ConfigureAwait(false);
-
-        ScreenCapture? capture = null;
-        if (takeScreenshot)
-        {
-            capture = await driver.CaptureScreenAsync(0, ct).ConfigureAwait(false);
-        }
+        var observation = takeScreenshot
+            ? await _session.CaptureAsync(ComputerUseSession.GetOwner(context), ct).ConfigureAwait(false)
+            : default;
+        var capture = observation.Capture;
+        if (inspectedTarget is not null && observation.Frame is { } frame && inspectedTarget != frame.ForegroundIdentity)
+            hierarchy = UiHierarchyResult.Failed("The foreground changed between inspection and capture. The screenshot is current, but the inspected bounds were discarded.");
+        ct.ThrowIfCancellationRequested();
 
         var sb = new StringBuilder();
         var metrics = driver.ScreenCapture.GetScreenMetrics();
@@ -42,7 +51,7 @@ public sealed class ComputerInspectTool(
         sb.AppendLine($"[Active Window]: {hierarchy.ActiveWindowTitle ?? "(None/Desktop)"}");
         if (hierarchy.Success)
         {
-            sb.AppendLine($"[Interactive Elements Found]: {hierarchy.Elements.Count}");
+            sb.AppendLine($"[Interactive Elements Found]: {hierarchy.Elements.Count} (use coordinate_space: screen for these bounds)");
             foreach (var el in hierarchy.Elements.Take(40))
             {
                 var label = string.IsNullOrWhiteSpace(el.Name) ? "(unnamed)" : el.Name;
@@ -76,19 +85,29 @@ public sealed class ComputerInspectTool(
                     Data: base64,
                     SizeBytes: capture.Bytes.Length)
             ];
-            sb.AppendLine("\n[Screenshot attached for visual confirmation]");
+            sb.AppendLine().AppendLine(observation.Frame!.Describe());
         }
 
+        if (observation.Error is not null) sb.AppendLine($"[Screenshot warning]: {observation.Error}");
+        // Keep hierarchy-only inspection and vision fallback compatible with existing callers.
+        var success = !takeScreenshot || capture is not null;
         context.Events.Publish(new ComputerActionEvent(
             Action: "inspect",
             X: null,
             Y: null,
             Target: hierarchy.ActiveWindowTitle,
-            Success: hierarchy.Success,
-            Error: hierarchy.Error,
+            Success: success && (hierarchy.Success || capture is not null),
+            Error: observation.Error ?? (capture is null ? hierarchy.Error : null),
             Base64Screenshot: base64));
 
-        return ToolResult.Ok(sb.ToString(), attachments, $"Inspected UI: {hierarchy.ActiveWindowTitle ?? "Desktop"}");
+        return new ToolResult
+        {
+            Success = success,
+            Output = sb.ToString(),
+            Images = attachments,
+            Summary = $"Inspected UI: {hierarchy.ActiveWindowTitle ?? "Desktop"}",
+            StructuredContent = observation.Frame?.ToJson()
+        };
     }
 }
 
@@ -157,9 +176,16 @@ public sealed class ComputerTool(
         ("text", ToolSchema.String("Text to type, key combo to press, or window title/id to focus"), false),
         ("delta_x", ToolSchema.Integer("Horizontal scroll delta"), false),
         ("delta_y", ToolSchema.Integer("Vertical scroll delta"), false),
+        ("observation_id", ToolSchema.String("Screenshot reference from this conversation; required to name a specific frame"), false),
+        ("coordinate_space", ToolSchema.String("'screen' for absolute desktop or UI inspection coordinates, 'screenshot' to require a frame, or omit to use the latest screenshot when available"), false),
         ("auto_screenshot", ToolSchema.Boolean("Whether to capture and return screenshot after the action (default false)"), false));
 
-    public override async Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
+    private readonly ComputerUseSession _session = ComputerUseSession.For(driver);
+
+    public override Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct) =>
+        _session.ExecuteAsync(token => ExecuteActionAsync(arguments, context, token), ct);
+
+    private async Task<ToolResult> ExecuteActionAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
     {
         var rawAction = GetString(arguments, "action")?.Trim().ToLowerInvariant();
         if (string.IsNullOrWhiteSpace(rawAction))
@@ -173,56 +199,81 @@ public sealed class ComputerTool(
         var deltaY = ReadIntNode(arguments["delta_y"]) ?? 0;
         var autoScreenshot = arguments.ContainsKey("auto_screenshot") && GetBool(arguments, "auto_screenshot");
 
-        var metrics = driver.ScreenCapture.GetScreenMetrics();
-        var lastCapture = driver.ScreenCapture.LastCapture;
+        var owner = ComputerUseSession.GetOwner(context);
+        var (known, frame) = _session.GetObservation(owner);
+        var observationId = GetString(arguments, "observation_id");
+        var space = GetString(arguments, "coordinate_space");
+        var pointerAction = rawAction is "left_click" or "click" or "right_click" or "middle_click" or "double_click"
+            or "mouse_move" or "move" or "scroll";
+        var inputAction = pointerAction || rawAction is "type" or "key";
+        if (arguments["observation_id"] is not null && string.IsNullOrWhiteSpace(observationId))
+            return ToolResult.Fail("observation_id must be a non-empty screenshot reference.");
+        if ((arguments["coordinate_space"] is not null && space is null) || space is not (null or "screen" or "screenshot"))
+            return ToolResult.Fail("coordinate_space must be 'screen' or 'screenshot'.");
+        if (observationId is not null && (frame is null || frame.Id != observationId || space == "screen"))
+            return ToolResult.Fail("The observation_id is stale, belongs to another conversation, or conflicts with coordinate_space. Take another screenshot.");
+        if (inputAction && space != "screen" && frame is null && (known || space == "screenshot"))
+            return ToolResult.Fail("The screenshot reference is unavailable. Take another screenshot or specify coordinate_space: screen for absolute coordinates.");
 
-        if (x.HasValue && y.HasValue)
+        var reference = inputAction && space != "screen" ? frame : null;
+        if (reference is not null && await _session.ValidateAsync(reference, ct).ConfigureAwait(false) is { } bindingError)
         {
-            var (physX, physY) = ScreenCoordinateTransformer.ToPhysicalCoordinates(x.Value, y.Value, lastCapture, metrics);
-            x = physX;
-            y = physY;
+            _session.InvalidateObservation(owner);
+            return ToolResult.Fail(bindingError);
+        }
+        if (pointerAction && x.HasValue && y.HasValue && reference is not null)
+        {
+            if (!reference.TryMap(x.Value, y.Value, out var point))
+                return ToolResult.Fail("Coordinates are outside the referenced screenshot. Use a point inside the image.");
+            (x, y) = point;
+        }
+        else if (pointerAction && x.HasValue && y.HasValue && space is null)
+        {
+            (x, y) = ScreenCoordinateTransformer.ToPhysicalCoordinates(x.Value, y.Value, null, driver.GetScreenMetrics());
         }
 
+        if (pointerAction && (x.HasValue != y.HasValue || (!x.HasValue && (rawAction != "scroll"
+                || arguments.ContainsKey("coordinate") || arguments.ContainsKey("x") || arguments.ContainsKey("y")))))
+            return ToolResult.Fail("This action requires a valid coordinate pair [x, y].");
+        if ((rawAction == "type" && text.Length == 0)
+            || ((rawAction is "key" or "focus_window") && string.IsNullOrWhiteSpace(text)))
+            return ToolResult.Fail($"The '{rawAction}' action requires non-empty 'text'.");
+
+        ct.ThrowIfCancellationRequested();
+        if (inputAction || rawAction == "focus_window") _session.InvalidateOtherObservations(owner);
         ActionResult result;
         switch (rawAction)
         {
             case "screenshot":
                 autoScreenshot = true;
-                result = ActionResult.Ok($"Screenshot captured ({metrics.PhysicalWidth}x{metrics.PhysicalHeight}, Scale: {metrics.ScaleFactor * 100:0}%)", "screenshot");
+                result = ActionResult.Ok("Screenshot captured", "screenshot");
                 break;
 
             case "left_click" or "click":
-                if (!x.HasValue || !y.HasValue) return ToolResult.Fail("Click action requires coordinates [x, y].");
-                result = await driver.ClickAsync(x.Value, y.Value, MouseButton.Left, 1, ct).ConfigureAwait(false);
+                result = await driver.ClickAsync(x.GetValueOrDefault(), y.GetValueOrDefault(), MouseButton.Left, 1, ct).ConfigureAwait(false);
                 break;
 
             case "right_click":
-                if (!x.HasValue || !y.HasValue) return ToolResult.Fail("Right click requires coordinates [x, y].");
-                result = await driver.ClickAsync(x.Value, y.Value, MouseButton.Right, 1, ct).ConfigureAwait(false);
+                result = await driver.ClickAsync(x.GetValueOrDefault(), y.GetValueOrDefault(), MouseButton.Right, 1, ct).ConfigureAwait(false);
                 break;
 
             case "middle_click":
-                if (!x.HasValue || !y.HasValue) return ToolResult.Fail("Middle click requires coordinates [x, y].");
-                result = await driver.ClickAsync(x.Value, y.Value, MouseButton.Middle, 1, ct).ConfigureAwait(false);
+                result = await driver.ClickAsync(x.GetValueOrDefault(), y.GetValueOrDefault(), MouseButton.Middle, 1, ct).ConfigureAwait(false);
                 break;
 
             case "double_click":
-                if (!x.HasValue || !y.HasValue) return ToolResult.Fail("Double click requires coordinates [x, y].");
-                result = await driver.ClickAsync(x.Value, y.Value, MouseButton.Left, 2, ct).ConfigureAwait(false);
+                result = await driver.ClickAsync(x.GetValueOrDefault(), y.GetValueOrDefault(), MouseButton.Left, 2, ct).ConfigureAwait(false);
                 break;
 
             case "mouse_move" or "move":
-                if (!x.HasValue || !y.HasValue) return ToolResult.Fail("Mouse move requires coordinates [x, y].");
-                result = await driver.MoveMouseAsync(x.Value, y.Value, ct).ConfigureAwait(false);
+                result = await driver.MoveMouseAsync(x.GetValueOrDefault(), y.GetValueOrDefault(), ct).ConfigureAwait(false);
                 break;
 
             case "type":
-                if (string.IsNullOrEmpty(text)) return ToolResult.Fail("Type action requires non-empty 'text'.");
                 result = await driver.TypeTextAsync(text, ct).ConfigureAwait(false);
                 break;
 
             case "key":
-                if (string.IsNullOrEmpty(text)) return ToolResult.Fail("Key action requires non-empty 'text' specifying key combo.");
                 result = await driver.SendKeyAsync(text, ct).ConfigureAwait(false);
                 break;
 
@@ -231,7 +282,6 @@ public sealed class ComputerTool(
                 break;
 
             case "focus_window":
-                if (string.IsNullOrWhiteSpace(text)) return ToolResult.Fail("Focus window action requires non-empty 'text' specifying window title or ID.");
                 var focused = await driver.WindowManager.FocusWindowAsync(text, ct).ConfigureAwait(false);
                 result = focused 
                     ? ActionResult.Ok($"Focused window matching '{text}'", "focus_window", target: text)
@@ -258,11 +308,11 @@ public sealed class ComputerTool(
             await Task.Delay(config.ActionDelayMs, ct).ConfigureAwait(false);
         }
 
-        ScreenCapture? postCapture = null;
-        if (autoScreenshot)
-        {
-            postCapture = await driver.CaptureScreenAsync(0, ct).ConfigureAwait(false);
-        }
+        var observation = autoScreenshot ? await _session.CaptureAsync(owner, ct).ConfigureAwait(false) : default;
+        var postCapture = observation.Capture;
+        ct.ThrowIfCancellationRequested();
+        if (rawAction == "screenshot" && observation.Error is { } screenshotError)
+            result = ActionResult.Failed(screenshotError, rawAction);
 
         List<ChatImageAttachment>? images = null;
         string? base64 = null;
@@ -285,29 +335,35 @@ public sealed class ComputerTool(
             Action: rawAction,
             X: x,
             Y: y,
-            Target: !string.IsNullOrEmpty(text) ? text : null,
+            Target: rawAction == "type" || string.IsNullOrEmpty(text) ? null : text,
             Success: result.Success,
             Error: result.Success ? null : result.Message,
             Base64Screenshot: base64));
 
-        if (!result.Success)
+        var message = result.Success ? result.Message ?? $"Executed {rawAction}"
+            : $"Computer action '{rawAction}' failed: {result.Message}";
+        if (observation.Frame is { } captured)
+            message += "\n" + captured.Describe();
+        else if (rawAction != "screenshot" && observation.Error is { } captureError)
+            message += $"\nPost-action screenshot unavailable: {captureError}";
+
+        return new ToolResult
         {
-            return new ToolResult
+            Success = result.Success,
+            Output = message,
+            Images = images,
+            Summary = result.Success ? $"Computer: {rawAction}" : $"Computer {rawAction} failed",
+            StructuredContent = new JsonObject
             {
-                Success = false,
-                Output = $"Computer action '{rawAction}' failed: {result.Message}",
-                Summary = $"Computer {rawAction} failed",
-                Images = images
-            };
-        }
-
-        var message = result.Message ?? $"Executed {rawAction}";
-        if (images is not null)
-        {
-            message += "\n(Latest screen state captured and attached)";
-        }
-
-        return ToolResult.Ok(message, images, $"Computer: {rawAction}");
+                ["action"] = rawAction,
+                ["success"] = result.Success,
+                ["screen_x"] = x,
+                ["screen_y"] = y,
+                ["error"] = result.Success ? null : result.Message,
+                ["screenshot"] = observation.Frame?.ToJson(),
+                ["screenshot_error"] = observation.Error
+            }
+        };
     }
 
     private static (int? x, int? y) ResolveCoordinates(JsonObject args)
@@ -332,8 +388,8 @@ public sealed class ComputerTool(
             if (node is JsonValue val)
             {
                 if (val.TryGetValue<int>(out var i)) return i;
-                if (val.TryGetValue<double>(out var d)) return (int)d;
-                if (val.TryGetValue<long>(out var l)) return (int)l;
+                if (val.TryGetValue<double>(out var d) && double.IsFinite(d) && d is >= int.MinValue and <= int.MaxValue) return (int)d;
+                if (val.TryGetValue<long>(out var l) && l is >= int.MinValue and <= int.MaxValue) return (int)l;
                 if (int.TryParse(val.ToString(), out var parsed)) return parsed;
             }
         }

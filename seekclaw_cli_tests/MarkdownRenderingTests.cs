@@ -226,7 +226,7 @@ public sealed class MarkdownRenderingTests
         Assert.DoesNotContain(destination, output.ToString());
 
         output.GetStringBuilder().Clear();
-        region.Update([row], [], size, replaceHistory: true);
+        region.Update([row], [], size);
         Assert.Contains(row, output.ToString());
     }
 
@@ -252,7 +252,7 @@ public sealed class MarkdownRenderingTests
         var history = new TerminalHistory();
         history.Add(notice);
 
-        Assert.Equal(["warning".Style(Ansi.Yellow)], history.TakeDraw(80).Rows);
+        Assert.Equal(["warning".Style(Ansi.Yellow)], history.TakePending());
         Assert.Equal("warning", Ansi.StripControls(notice));
     }
 

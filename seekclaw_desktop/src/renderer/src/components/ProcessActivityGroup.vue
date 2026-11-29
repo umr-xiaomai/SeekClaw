@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { ChevronRight, CircleAlert, FileCode, Globe2, Image, Layers, List, MessageSquareText, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
+import { ChevronRight, CircleAlert, FileCode, Globe2, Image, Layers, MessageSquareText, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
 import { computed, ref } from 'vue'
+import type { ToolDiffPreview } from '../conversation-diffs'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import ToolCallRow from './ToolCallRow.vue'
-import { toolDiffStats, toolDisplayState, toolKind, toolLabel, toolTarget } from './tool-presentation'
+import { toolDiffStats, toolDisplayState, toolKind, toolLabel, toolTarget, type DisplayToolActivity } from './tool-presentation'
 
 const props = defineProps<{
-  tools: readonly ToolActivity[]
+  tools: readonly DisplayToolActivity[]
   reasoning?: readonly string[]
   expanded: boolean
   activityDisclosures: ReadonlySet<string>
@@ -15,6 +16,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   openDiff: [path: string, diff: string]
+  openDiffPreview: [preview: ToolDiffPreview, trigger: HTMLButtonElement]
   openBrowserResult: [tool: ToolActivity]
   openSubAgent: [activity: SubAgentActivity]
   'update:expanded': [expanded: boolean]
@@ -94,8 +96,9 @@ const summary = computed(() => {
     const target = (toolTarget(current) || (kind === 'other' ? current.name : '')).replace(/\s+/g, ' ')
     return {
       label: target ? `${label} ${target}` : label,
-      icon: approval ? ShieldAlert : List,
+      icon: approval ? ShieldAlert : icons[kind],
       active: true,
+      shimmer: !approval && kind === 'shell',
       ...badges
     }
   }
@@ -113,6 +116,7 @@ const summary = computed(() => {
     label: parts.join('，') || '思考记录',
     icon: primaryKind ? icons[primaryKind] : interrupted ? CircleAlert : MessageSquareText,
     active: false,
+    shimmer: false,
     ...badges
   }
 })
@@ -122,7 +126,7 @@ const summary = computed(() => {
   <details class="tool-group" :open="expanded" @toggle="onToggle">
     <summary class="group-summary" :class="{ 'is-active': summary.active }" :title="summary.label">
       <component :is="summary.icon" :size="14" class="group-icon" aria-hidden="true" />
-      <span class="group-label">{{ summary.label }}</span>
+      <span class="group-label" :class="{ 'thinking-shimmer': summary.shimmer && !expanded }">{{ summary.label }}</span>
       <span v-if="summary.addedLines > 0 || summary.removedLines > 0" class="tool-group-diff-stats"
         :aria-label="`新增 ${summary.addedLines} 行，删除 ${summary.removedLines} 行`">
         <span v-if="summary.addedLines > 0" class="stat-add" aria-hidden="true">+{{ summary.addedLines }}</span>
@@ -134,6 +138,7 @@ const summary = computed(() => {
       <ToolCallRow v-for="tool in tools" :key="tool.id" :tool="tool" :expanded="activityDisclosures.has(`tool:${tool.id}`)"
         :awaiting-approval="awaitsApproval(tool)" @update:expanded="emit('setActivityDisclosure', `tool:${tool.id}`, $event)"
         @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
+        @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
         @open-sub-agent="emit('openSubAgent', $event)" />
       <details v-if="hasReasoning && tools.length" class="group-reasoning" :open="reasoningExpanded"
         @toggle="reasoningExpanded = ($event.currentTarget as HTMLDetailsElement).open">
@@ -151,11 +156,12 @@ const summary = computed(() => {
 
 <style scoped>
 .tool-group { min-width: 0; color: var(--text-muted); font-size: 13px; line-height: 1.45; }
-.group-summary { display: flex; align-items: center; gap: 8px; min-height: 27px; width: fit-content; max-width: 100%; padding: 2px 0; border-radius: 5px; list-style: none; cursor: pointer; }
+.group-summary { display: flex; align-items: center; gap: 6px; min-height: 26px; width: fit-content; max-width: 100%; padding: 3px 5px; margin-inline-start: -5px; border-radius: 6px; list-style: none; cursor: pointer; }
 .tool-group > .group-summary.is-active { width: 100%; }
 .group-summary.is-active .group-chevron { margin-left: auto; }
 .group-summary::-webkit-details-marker { display: none; }
 .group-summary:hover, .group-summary:focus-visible, details[open] > .group-summary:not(.is-active) { color: var(--text); }
+.group-summary:hover { background: var(--chat-control-hover); }
 .group-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .group-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-icon, .group-chevron { flex: none; }
@@ -165,7 +171,7 @@ const summary = computed(() => {
 .group-chevron { transition: transform 160ms ease; }
 details[open] > .group-summary .group-chevron { transform: rotate(90deg); }
 .tool-group-items { display: grid; gap: 2px; min-width: 0; padding-left: 12px; margin: 2px 0 2px 7px; border-left: 1px solid var(--border); }
-.group-reasoning-text { padding: 2px 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.group-reasoning-text { padding: 3px 0 7px; color: var(--text-secondary); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .group-reasoning > .group-reasoning-text { margin-left: 21px; }
 @media (prefers-reduced-motion: reduce) {
   .group-chevron { transition: none; }

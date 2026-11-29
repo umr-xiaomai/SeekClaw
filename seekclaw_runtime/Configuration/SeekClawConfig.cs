@@ -10,6 +10,20 @@ public sealed class SeekClawConfig
     public string? Model { get; set; }
     public double? Temperature { get; set; }
 
+    private Dictionary<string, ReasoningLevel> _reasoningPreferences = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>New-session reasoning preferences keyed by canonical provider/model reference.</summary>
+    public Dictionary<string, ReasoningLevel> ReasoningPreferences
+    {
+        get => _reasoningPreferences;
+        set
+        {
+            _reasoningPreferences = new(StringComparer.OrdinalIgnoreCase);
+            if (value is not null)
+                foreach (var (modelRef, level) in value)
+                    _reasoningPreferences[modelRef] = level;
+        }
+    }
+
     public List<ProviderConfig> Providers { get; set; } = [];
     public RoutingConfig Routing { get; set; } = new();
     public AgentConfig Agent { get; set; } = new();
@@ -53,31 +67,67 @@ public sealed class ProviderConfig
     public string? ResolveApiKey() => ApiKey;
 }
 
-public sealed class ModelConfig
+public sealed class ModelConfig : IJsonOnDeserialized
 {
     public string Id { get; set; } = "";
     public string? Alias { get; set; }
-    public const int DefaultContextWindow = 1_000_000;
-    public const int DefaultMaxOutput = 128_000;
-    // Persist both the selected mode and provider metadata. Existing numeric configs stay manual.
-    public int ContextWindow { get; set; } = DefaultContextWindow;
-    public int MaxOutput { get; set; } = DefaultMaxOutput;
-    public bool ContextWindowAuto { get; set; }
-    public bool MaxOutputAuto { get; set; }
+    public const int DefaultContextWindow = 128_000;
+    public const int DefaultMaxOutput = 8_192;
+    private const int LegacyContextWindow = 1_000_000;
+    private const int LegacyMaxOutput = 128_000;
+
+    private int? _contextWindow;
+    private int? _maxOutput;
+    private bool? _contextWindowAuto;
+    private bool? _maxOutputAuto;
+
+    public int ContextWindow { get => _contextWindow ?? DefaultContextWindow; set => _contextWindow = value; }
+    public int MaxOutput { get => _maxOutput ?? DefaultMaxOutput; set => _maxOutput = value; }
+
+    public bool ContextWindowAuto
+    {
+        get => _contextWindow is not > 0 || _contextWindowAuto == true;
+        set => _contextWindowAuto = value;
+    }
+
+    public bool MaxOutputAuto
+    {
+        get => _maxOutput is not > 0 || _maxOutputAuto == true;
+        set => _maxOutputAuto = value;
+    }
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        // Only persisted values without a mode can be legacy defaults. Check after
+        // reading all fields so explicit modes win regardless of JSON property order.
+        if (_contextWindow == LegacyContextWindow) _contextWindowAuto ??= true;
+        if (_maxOutput == LegacyMaxOutput) _maxOutputAuto ??= true;
+    }
+
     public int? DetectedContextWindow { get; set; }
     public int? DetectedMaxOutput { get; set; }
     [JsonIgnore]
-    public int EffectiveContextWindow => ContextWindowAuto
-        ? DetectedContextWindow is > 0 ? DetectedContextWindow.Value : DefaultContextWindow : ContextWindow;
+    public int EffectiveContextWindow => ModelCapabilityResolver.ResolveCapacity(this).ContextWindow;
     [JsonIgnore]
-    public int EffectiveMaxOutput => MaxOutputAuto
-        ? DetectedMaxOutput is > 0 ? DetectedMaxOutput.Value : DefaultMaxOutput : MaxOutput;
+    public int EffectiveMaxOutput => ModelCapabilityResolver.ResolveCapacity(this).MaxOutput;
     public ModelCapabilities Capabilities { get; set; } = new();
+    /// <summary>Provider-supplied observations; refreshes must keep manual Capabilities intact.</summary>
+    public ModelCatalogCapabilities? CatalogCapabilities { get; set; }
+    /// <summary>True opts in to Ultra delegation; false disables delegation; null has unknown provenance.</summary>
+    public bool? SubAgentEnabled { get; set; }
     /// <summary>USD per 1M tokens.</summary>
     public decimal InputPricePerMTok { get; set; }
     public decimal OutputPricePerMTok { get; set; }
     /// <summary>Free-form routing tags: fast, quality, cheap, offline…</summary>
     public List<string>? Tags { get; set; }
+}
+
+public sealed class ModelCatalogCapabilities
+{
+    public string? Protocol { get; set; }
+    public bool? SupportsReasoning { get; set; }
+    public List<ReasoningLevel>? SupportedReasoningLevels { get; set; }
+    public ReasoningLevel? DefaultReasoningLevel { get; set; }
 }
 
 /// <summary>
@@ -94,9 +144,9 @@ public sealed class ModelCapabilities
     public bool ToolCalling { get; set; } = true;
     public bool JsonMode { get; set; }
     public bool Reasoning { get; set; }
-    /// <summary>Highest neutral reasoning level when no exact set is configured.</summary>
+    /// <summary>Legacy coarse capability retained for config round-tripping. Resolve exact levels through ModelCapabilityResolver.</summary>
     public ReasoningLevel MaxReasoningLevel { get; set; } = ReasoningLevel.Max;
-    /// <summary>Exact supported levels. Null uses legacy or inferred capabilities, and an empty list disables reasoning.</summary>
+    /// <summary>Manual exact supported levels. Null delegates resolution to the catalog and built-ins; an empty list disables ordinary levels.</summary>
     public List<ReasoningLevel>? SupportedReasoningLevels { get; set; }
     /// <summary>Initial reasoning level for new sessions. Null uses the session fallback.</summary>
     public ReasoningLevel? DefaultReasoningLevel { get; set; }

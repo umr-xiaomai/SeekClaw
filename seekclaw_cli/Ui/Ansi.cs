@@ -23,16 +23,10 @@ public static partial class Ansi
     public static string Style(this string text, string style) => style.Length == 0 ? text : style + text + Reset;
 
     [GeneratedRegex(@"\x1b(?:\[[0-9;]*m|\]8;;[^\x00-\x1f\x7f-\x9f]*\x1b\\)")]
-    private static partial Regex DecorationSequences();
+    internal static partial Regex DecorationSequences();
 
     public static string StripStyles(string text) =>
         text.Contains('\x1b') ? DecorationSequences().Replace(text, "") : text;
-
-    [GeneratedRegex(@"\x1b\[[0-9;]*m")]
-    private static partial Regex GraphicRendition();
-
-    internal static string StripSgr(string text) =>
-        text.Contains('\x1b') ? GraphicRendition().Replace(text, "") : text;
 
     [GeneratedRegex(@"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]
     private static partial Regex ControlSequences();
@@ -55,6 +49,33 @@ public static partial class Ansi
     public static string Rgb(int r, int g, int b) => $"\x1b[38;2;{r};{g};{b}m";
 
     internal static string BackgroundRgb(int r, int g, int b) => $"\x1b[48;2;{r};{g};{b}m";
+
+    /// <summary>Pre-wraps history into physical rows while carrying styles and OSC 8 links.</summary>
+    internal static IEnumerable<string> WrapHistoryRows(string text, int width)
+    {
+        text = KeepStyles(text).Replace("\r\n", "\n").Replace('\r', '\n').Replace("\t", "    ");
+        if (!text.Contains('\n') && VisibleLength(text) <= width)
+            return [text];
+
+        // Separate decoration from text before measuring, so a style boundary within
+        // a combining sequence or an emoji cannot introduce a physical wrap point.
+        var runs = new List<MarkdownLayout.Run>();
+        var style = "";
+        string? link = null;
+        var start = 0;
+        foreach (var match in DecorationSequences().EnumerateMatches(text))
+        {
+            if (match.Index > start) runs.Add(new(text[start..match.Index], style, link));
+            var decoration = text.Substring(match.Index, match.Length);
+            if (decoration.StartsWith(MarkdownLinks.OpenPrefix, StringComparison.Ordinal))
+                link = decoration == MarkdownLinks.Close ? null : decoration[MarkdownLinks.OpenPrefix.Length..^MarkdownLinks.Terminator.Length];
+            else
+                style = decoration is Reset or "\x1b[m" ? "" : style + decoration;
+            start = match.Index + match.Length;
+        }
+        if (start < text.Length) runs.Add(new(text[start..], style, link));
+        return MarkdownLayout.Wrap(runs, width, literal: true).Select(row => TruncateVisible(row, width));
+    }
 
     /// <summary>Truncates a styled line to a visible width, closing styles and links before the ellipsis.</summary>
     public static string TruncateVisible(string text, int maxWidth)

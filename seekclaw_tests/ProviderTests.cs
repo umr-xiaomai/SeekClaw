@@ -91,8 +91,8 @@ public sealed class ProviderTests : IDisposable
         foreach (var model in models.Where(m => m.Id != "rich"))
         {
             Assert.Null(model.DetectedContextWindow);
-            Assert.Equal(1_000_000, model.EffectiveContextWindow);
-            Assert.Equal(128_000, model.EffectiveMaxOutput);
+            Assert.Equal(128_000, model.EffectiveContextWindow);
+            Assert.Equal(8_192, model.EffectiveMaxOutput);
         }
         Assert.Equal(2, _store.Config.Providers[0].Models.Count); // Discovery never imports or saves.
     }
@@ -775,7 +775,7 @@ public sealed class ProviderTests : IDisposable
     [Theory]
     [InlineData(ReasoningLevel.XHigh)]
     [InlineData(ReasoningLevel.Ultra)]
-    public void DeepSeek_ExtendedReasoning_MapsToMax(ReasoningLevel requested)
+    public void DeepSeek_LegacyXHighAndUltra_MapToMax(ReasoningLevel requested)
     {
         var request = new LlmRequest
         {
@@ -787,28 +787,28 @@ public sealed class ProviderTests : IDisposable
             },
             Model = new ModelConfig
             {
-                Id = "deepseek-reasoner",
-                Capabilities = new ModelCapabilities
-                {
-                    MaxReasoningLevel = ReasoningLevel.Ultra,
-                },
+                Id = "deepseek-v4-pro",
             },
             Messages = [ChatMessage.User("think")],
             ReasoningLevel = requested,
+            EnableThinking = true,
         };
 
+        var ordinary = ModelCapabilityResolver.ResolveReasoning(request.Provider, request.Model).OrdinaryLevels;
+        Assert.Equal([ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.High, ReasoningLevel.Max], ordinary);
         Assert.Equal(ReasoningLevel.Max,
             ReasoningLevelAdapter.Normalize(request.Provider, request.Model, requested));
         Assert.Equal("max",
-            OpenAiCompatibleClient.BuildBody(request)["reasoning_effort"]!.GetValue<string>());
+            OpenAiCompatibleClient.BuildBody(request)["reasoning_effort"]?.GetValue<string>());
     }
 
     [Theory]
-    [InlineData(ReasoningLevel.None, ReasoningLevel.None)]
+    [InlineData(ReasoningLevel.None, ReasoningLevel.Auto)]
     [InlineData(ReasoningLevel.Low, ReasoningLevel.Low)]
     [InlineData(ReasoningLevel.Medium, ReasoningLevel.Low)]
     [InlineData(ReasoningLevel.Max, ReasoningLevel.High)]
-    [InlineData(ReasoningLevel.XHigh, ReasoningLevel.Ultra)]
+    [InlineData(ReasoningLevel.XHigh, ReasoningLevel.High)]
+    [InlineData(ReasoningLevel.Ultra, ReasoningLevel.High)]
     public void ReasoningNormalization_UsesNearestLevelInExactSet(ReasoningLevel requested, ReasoningLevel expected)
     {
         var provider = new ProviderConfig { Id = "gateway" };
@@ -821,7 +821,7 @@ public sealed class ProviderTests : IDisposable
             },
         };
 
-        ModelCapabilityResolver.Apply(provider, model, metadataSupportsReasoning: false);
+        model.CatalogCapabilities = new() { SupportsReasoning = false };
         Assert.Equal(new[] { ReasoningLevel.Ultra, ReasoningLevel.High, ReasoningLevel.Low },
             model.Capabilities.SupportedReasoningLevels);
         Assert.Equal(expected, ReasoningLevelAdapter.Normalize(provider, model, requested));
@@ -858,14 +858,13 @@ public sealed class ProviderTests : IDisposable
 
         provider.ReasoningEffortMap = new() { ["max"] = "max" };
         model.Capabilities.SupportedReasoningLevels = [];
-        ModelCapabilityResolver.Apply(provider, model);
         Assert.Empty(model.Capabilities.SupportedReasoningLevels);
         openAi = OpenAiCompatibleClient.BuildBody(request);
         Assert.False(openAi.ContainsKey("reasoning_effort"));
-        Assert.Equal("disabled", openAi["thinking"]!["type"]!.GetValue<string>());
+        Assert.False(openAi.ContainsKey("thinking"));
         var anthropic = AnthropicClient.BuildBody(request);
         Assert.False(anthropic.ContainsKey("output_config"));
-        Assert.Equal("disabled", anthropic["thinking"]!["type"]!.GetValue<string>());
+        Assert.False(anthropic.ContainsKey("thinking"));
     }
 
     [Fact]
@@ -878,22 +877,21 @@ public sealed class ProviderTests : IDisposable
                 Id = "custom",
                 Kind = "openai",
                 BaseUrl = "https://example.test/v1",
-                ReasoningEffortMap = new Dictionary<string, string> { ["ultra"] = "xhigh" },
+                ReasoningEffortMap = new Dictionary<string, string> { ["max"] = "provider-extreme", ["ultra"] = "invalid" },
             },
             Model = new ModelConfig
             {
                 Id = "reasoner",
                 Capabilities = new ModelCapabilities
                 {
-                    Reasoning = true,
-                    MaxReasoningLevel = ReasoningLevel.Ultra,
+                    SupportedReasoningLevels = [ReasoningLevel.XHigh, ReasoningLevel.Max],
                 },
             },
             Messages = [ChatMessage.User("think")],
             ReasoningLevel = ReasoningLevel.Ultra,
         };
 
-        Assert.Equal("xhigh",
+        Assert.Equal("provider-extreme",
             OpenAiCompatibleClient.BuildBody(request)["reasoning_effort"]!.GetValue<string>());
     }
 
@@ -909,8 +907,7 @@ public sealed class ProviderTests : IDisposable
                 MaxOutput = 64_000,
                 Capabilities = new ModelCapabilities
                 {
-                    Thinking = true,
-                    MaxReasoningLevel = ReasoningLevel.Ultra,
+                    SupportedReasoningLevels = [ReasoningLevel.High, ReasoningLevel.Max],
                 },
             },
             Messages = [ChatMessage.User("think")],
@@ -930,90 +927,50 @@ public sealed class ProviderTests : IDisposable
         var anthropic = new ProviderConfig { Id = "anthropic", Kind = "anthropic", BaseUrl = "https://api.anthropic.com" };
         var deepseek = new ProviderConfig { Id = "deepseek", Kind = "openai", BaseUrl = "https://api.deepseek.com" };
 
-        var gpt5 = new ModelConfig { Id = "gpt-5.1" };
-        ModelCapabilityResolver.Apply(gateway, gpt5);
-        Assert.True(gpt5.Capabilities.Reasoning);
-        Assert.True(gpt5.Capabilities.Thinking);
-        Assert.Equal(ReasoningLevel.High, gpt5.Capabilities.MaxReasoningLevel);
+        Assert.Equal([ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.Medium, ReasoningLevel.High],
+            Resolve(gateway, "gpt-5.1"));
+        Assert.Equal([ReasoningLevel.Low, ReasoningLevel.Medium, ReasoningLevel.High],
+            Resolve(gateway, "o3"));
+        Assert.Contains(ReasoningLevel.Max, Resolve(anthropic, "claude-sonnet-4-5"));
+        Assert.Empty(Resolve(gateway, "claude-sonnet-4-5"));
+        Assert.Equal([ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.High, ReasoningLevel.Max],
+            Resolve(deepseek, "deepseek-v4-pro"));
+        Assert.Equal([ReasoningLevel.Minimal, ReasoningLevel.Low, ReasoningLevel.Medium, ReasoningLevel.High],
+            Resolve(gateway, "gemini-2.5-pro"));
+        Assert.Empty(Resolve(gateway, "gpt-5-unverified"));
+        Assert.Empty(Resolve(gateway, "mystery-model"));
 
-        var o3 = new ModelConfig { Id = "o3-mini" };
-        ModelCapabilityResolver.Apply(gateway, o3);
-        Assert.Equal(ReasoningLevel.High, o3.Capabilities.MaxReasoningLevel);
-
-        var claude = new ModelConfig { Id = "claude-sonnet-4-5" };
-        ModelCapabilityResolver.Apply(anthropic, claude);
-        Assert.True(claude.Capabilities.Thinking);
-        Assert.Equal(ReasoningLevel.Max, claude.Capabilities.MaxReasoningLevel);
-
-        var ds = new ModelConfig { Id = "deepseek-v3.2" };
-        ModelCapabilityResolver.Apply(deepseek, ds);
-        Assert.Equal(ReasoningLevel.Max, ds.Capabilities.MaxReasoningLevel);
-
-        var gemini = new ModelConfig { Id = "gemini-2.5-pro" };
-        ModelCapabilityResolver.Apply(gateway, gemini);
-        Assert.Equal(ReasoningLevel.High, gemini.Capabilities.MaxReasoningLevel);
-
-        var unknown = new ModelConfig { Id = "mystery-model" };
-        ModelCapabilityResolver.Apply(gateway, unknown);
-        Assert.False(unknown.Capabilities.Thinking);
-        Assert.False(unknown.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.None, unknown.Capabilities.MaxReasoningLevel);
+        static IReadOnlyList<ReasoningLevel> Resolve(ProviderConfig provider, string id) =>
+            ModelCapabilityResolver.ResolveReasoning(provider, new ModelConfig { Id = id }).OrdinaryLevels;
     }
 
     [Fact]
-    public void CapabilityResolver_PreservesManualDeclaration()
+    public async Task FetchModelDetails_PersistsCatalogDeclarationsSeparately()
     {
-        var gateway = new ProviderConfig { Id = "gw", Kind = "openai", BaseUrl = "https://gw.test/v1" };
-        var model = new ModelConfig
-        {
-            Id = "mystery-model",
-            Capabilities = new ModelCapabilities
-            {
-                Reasoning = true,
-                MaxReasoningLevel = ReasoningLevel.Ultra,
-            },
-        };
+        var models = await NewManager(new StubHttpFactory("""
+            {"data":[{"id":"gpt-5.2"},{"id":"vendor-model","supported_parameters":["tools",{},"reasoning"]},
+               {"id":"deepseek-v4-pro","effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
+               {"id":"custom","capabilities":{"reasoning":{"supported_levels":["max","high","xhigh","ultra"],"default":"high"}}},
+               {"id":"plain-model"}]}
+            """)).FetchModelDetailsAsync(_store.Config.Providers[0]);
 
-        ModelCapabilityResolver.Apply(gateway, model);
-
-        Assert.True(model.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.Ultra, model.Capabilities.MaxReasoningLevel);
-    }
-
-    [Fact]
-    public void CapabilityResolver_UsesMetadataHintsAndHonoursExplicitDenial()
-    {
-        var gateway = new ProviderConfig { Id = "gw", Kind = "openai", BaseUrl = "https://gw.test/v1" };
-
-        var vendor = new ModelConfig { Id = "vendor-model" };
-        ModelCapabilityResolver.Apply(gateway, vendor, metadataSupportsReasoning: true);
-        Assert.True(vendor.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.High, vendor.Capabilities.MaxReasoningLevel);
-
-        var denied = new ModelConfig { Id = "gpt-5.1" };
-        ModelCapabilityResolver.Apply(gateway, denied, metadataSupportsReasoning: false);
-        Assert.False(denied.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.None, denied.Capabilities.MaxReasoningLevel);
-    }
-
-    [Fact]
-    public async Task FetchModelDetails_InfersReasoningCapabilitiesFromCatalogMetadata()
-    {
-        var models = await NewManager(new StubHttpFactory(
-                """{"data":[{"id":"gpt-5.2"},{"id":"vendor-model","supported_parameters":["tools","reasoning"]},{"id":"plain-model"}]}"""))
-            .FetchModelDetailsAsync(_store.Config.Providers[0]);
-
+        var provider = _store.Config.Providers[0];
         var gpt = models.Single(model => model.Id == "gpt-5.2");
-        Assert.True(gpt.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.High, gpt.Capabilities.MaxReasoningLevel);
-
+        Assert.Contains(ReasoningLevel.XHigh, ModelCapabilityResolver.ResolveReasoning(provider, gpt).OrdinaryLevels);
         var vendor = models.Single(model => model.Id == "vendor-model");
-        Assert.True(vendor.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.High, vendor.Capabilities.MaxReasoningLevel);
-
-        var plain = models.Single(model => model.Id == "plain-model");
-        Assert.False(plain.Capabilities.Reasoning);
-        Assert.Equal(ReasoningLevel.None, plain.Capabilities.MaxReasoningLevel);
+        Assert.True(vendor.CatalogCapabilities!.SupportsReasoning);
+        Assert.Empty(ModelCapabilityResolver.ResolveReasoning(provider, vendor).OrdinaryLevels);
+        Assert.Null(vendor.SubAgentEnabled);
+        var deepSeek = models.Single(model => model.Id == "deepseek-v4-pro");
+        Assert.Equal([ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.High, ReasoningLevel.Max],
+            ModelCapabilityResolver.ResolveReasoning(provider, deepSeek).OrdinaryLevels);
+        Assert.Equal(ReasoningLevel.High, ModelCapabilityResolver.ResolveChildDefault(provider, deepSeek));
+        var custom = models.Single(model => model.Id == "custom");
+        Assert.Null(custom.Capabilities.SupportedReasoningLevels);
+        Assert.Equal([ReasoningLevel.High, ReasoningLevel.XHigh, ReasoningLevel.Max],
+            ModelCapabilityResolver.ResolveReasoning(provider, custom).OrdinaryLevels);
+        Assert.Equal(ReasoningLevel.High, ModelCapabilityResolver.ResolveChildDefault(provider, custom));
+        Assert.Null(models.Single(model => model.Id == "plain-model").CatalogCapabilities);
     }
 
     [Fact]
@@ -1022,7 +979,6 @@ public sealed class ProviderTests : IDisposable
         var provider = new ProviderConfig { Id = "gw", Kind = "openai", BaseUrl = "https://gw.test/v1" };
 
         var gpt = new ModelConfig { Id = "gpt-5.1" };
-        ModelCapabilityResolver.Apply(provider, gpt);
         var reasoningBody = OpenAiCompatibleClient.BuildBody(new LlmRequest
         {
             Provider = provider,
@@ -1033,7 +989,6 @@ public sealed class ProviderTests : IDisposable
         Assert.Equal("high", reasoningBody["reasoning_effort"]!.GetValue<string>());
 
         var unknown = new ModelConfig { Id = "mystery-model" };
-        ModelCapabilityResolver.Apply(provider, unknown);
         var plainBody = OpenAiCompatibleClient.BuildBody(new LlmRequest
         {
             Provider = provider,
@@ -1048,25 +1003,22 @@ public sealed class ProviderTests : IDisposable
     public void OpenAiBody_XaiGrok_UsesBinaryEffortLadder()
     {
         var provider = new ProviderConfig { Id = "xai", Kind = "openai", BaseUrl = "https://api.x.ai/v1" };
-        var model = new ModelConfig { Id = "grok-4" };
-        ModelCapabilityResolver.Apply(provider, model);
-        Assert.Equal(ReasoningLevel.High, model.Capabilities.MaxReasoningLevel);
-        Assert.True(ModelCapabilityResolver.TryWireEffort(provider, model, ReasoningLevel.Medium, out var wire));
-        Assert.Equal("high", wire);
+        var model = new ModelConfig { Id = "grok-3-mini" };
+        Assert.Equal([ReasoningLevel.Low, ReasoningLevel.High], ModelCapabilityResolver.ResolveReasoning(provider, model).OrdinaryLevels);
 
         var body = OpenAiCompatibleClient.BuildBody(new LlmRequest
         {
             Provider = provider,
             Model = model,
             Messages = [ChatMessage.User("hi")],
-            ReasoningLevel = ReasoningLevel.Medium,
+            ReasoningLevel = ReasoningLevel.Ultra,
         });
 
         Assert.Equal("high", body["reasoning_effort"]!.GetValue<string>());
     }
 
     [Fact]
-    public void OpenAiBody_ExplicitProviderMap_OptsInUnknownModels()
+    public void OpenAiBody_ExplicitProviderMap_RequiresAConfirmedModelCapability()
     {
         var provider = new ProviderConfig
         {
@@ -1076,9 +1028,6 @@ public sealed class ProviderTests : IDisposable
             ReasoningEffortMap = new Dictionary<string, string> { ["high"] = "high" },
         };
         var model = new ModelConfig { Id = "mystery-model" };
-        ModelCapabilityResolver.Apply(provider, model);
-        Assert.Equal(ReasoningLevel.None, model.Capabilities.MaxReasoningLevel);
-
         var body = OpenAiCompatibleClient.BuildBody(new LlmRequest
         {
             Provider = provider,
@@ -1086,7 +1035,7 @@ public sealed class ProviderTests : IDisposable
             Messages = [ChatMessage.User("hi")],
             ReasoningLevel = ReasoningLevel.High,
         });
-        Assert.Equal("high", body["reasoning_effort"]!.GetValue<string>());
+        Assert.False(body.ContainsKey("reasoning_effort"));
     }
 
     [Fact]
@@ -1101,8 +1050,7 @@ public sealed class ProviderTests : IDisposable
                 MaxOutput = 64_000,
                 Capabilities = new ModelCapabilities
                 {
-                    Thinking = true,
-                    MaxReasoningLevel = ReasoningLevel.Ultra,
+                    SupportedReasoningLevels = [ReasoningLevel.High, ReasoningLevel.Max],
                 },
             },
             Messages = [ChatMessage.User("think")],
@@ -1129,8 +1077,7 @@ public sealed class ProviderTests : IDisposable
                 MaxOutput = 8_192,
                 Capabilities = new ModelCapabilities
                 {
-                    Thinking = true,
-                    MaxReasoningLevel = ReasoningLevel.Max,
+                    SupportedReasoningLevels = [ReasoningLevel.High],
                 },
             },
             Messages = [ChatMessage.User("think")],
@@ -1251,13 +1198,16 @@ public sealed class ProviderTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task StreamAsync_ReasoningParameterRejection_DisablesCapabilityAndRetries(bool exactLevels)
+    public async Task StreamAsync_ReasoningParameterRejection_RetriesAndDoesNotRewriteConfiguration(bool exactLevels)
     {
         var store = _store;
         store.Config.Routing.Retry.MaxAttempts = 1;
         store.Config.Provider = "alpha";
         store.Config.Model = "big";
         var model = store.Config.Providers[0].Models[0];
+        store.Config.Providers[0].BaseUrl = $"https://{Guid.NewGuid():N}.test/v1";
+        model.Id = "gpt-5.1"; // A verified rule must be used for the coarse legacy declaration.
+        store.Config.Model = model.Id;
         model.Capabilities = exactLevels
             ? new ModelCapabilities
             {
@@ -1273,6 +1223,7 @@ public sealed class ProviderTests : IDisposable
                 JsonMode = true,
             };
 
+        store.Save();
         var client = new RejectReasoningOnceClient();
         var manager = NewManagerWithClients(store, _registry, Path.Combine(_dir, "usage-reasoning.jsonl"), client);
         var request = new LlmRequest
@@ -1293,14 +1244,26 @@ public sealed class ProviderTests : IDisposable
         Assert.Null(ex);
         Assert.Equal("ok", text);
         Assert.Equal(2, client.Calls);
-        Assert.False(model.Capabilities.Reasoning);
-        Assert.False(model.Capabilities.Thinking);
-        Assert.Equal(ReasoningLevel.None, model.Capabilities.MaxReasoningLevel);
+        Assert.Equal(ReasoningCapabilitySource.Rejected, ModelCapabilityResolver.ResolveReasoning(request.Provider, model).Source);
         store.Reload();
-        var persisted = store.Config.FindProvider("alpha")!.Models[0].Capabilities;
-        Assert.Empty(persisted.SupportedReasoningLevels!);
-        Assert.Null(persisted.DefaultReasoningLevel);
+        var reloadedProvider = store.Config.FindProvider("alpha")!;
+        var reloadedModel = reloadedProvider.Models[0];
+        var persisted = reloadedModel.Capabilities;
+        Assert.Equal(model.Capabilities.SupportedReasoningLevels, persisted.SupportedReasoningLevels);
+        Assert.Equal(model.Capabilities.DefaultReasoningLevel, persisted.DefaultReasoningLevel);
+        Assert.Equal(model.Capabilities.Reasoning, persisted.Reasoning);
+        Assert.Equal(model.Capabilities.Thinking, persisted.Thinking);
         Assert.True(persisted.JsonMode);
+        var isolatedManager = NewManagerWithClients(store, new ModelRegistry(store), Path.Combine(_dir, "usage-isolated.jsonl"), client);
+        await foreach (var _ in isolatedManager.StreamAsync(candidate => request with
+            { Provider = candidate.Provider, Model = candidate.Model }, null, CancellationToken.None)) { }
+        Assert.Equal(3, client.Calls);
+        Assert.Equal(ReasoningCapabilitySource.BuiltIn,
+            ModelCapabilityResolver.ResolveReasoning(reloadedProvider, new ModelConfig { Id = "gpt-5.2" }).Source);
+        var differentEndpoint = new ProviderConfig { Id = reloadedProvider.Id, BaseUrl = "https://another.test/v1" };
+        Assert.NotEqual(ReasoningCapabilitySource.Rejected, ModelCapabilityResolver.ResolveReasoning(differentEndpoint, reloadedModel).Source);
+        ModelCapabilityResolver.ClearReasoningRejections(reloadedProvider, reloadedModel.Id);
+        Assert.Equal("high", ReasoningLevelAdapter.OpenAiEffort(request with { Provider = reloadedProvider, Model = reloadedModel }));
     }
 
     [Fact]
@@ -1459,6 +1422,201 @@ public sealed class ProviderTests : IDisposable
 
         var single = Assert.Single(candidates);
         Assert.Equal("alpha/big", single.Ref);
+    }
+
+    [Theory]
+    [InlineData("openai", 400, "application/json", false)]
+    [InlineData("anthropic", 400, "application/json", false)]
+    [InlineData("openai", 200, "application/json", false)]
+    [InlineData("anthropic", 200, "application/json", false)]
+    [InlineData("openai", 200, "text/event-stream", true)]
+    [InlineData("anthropic", 200, "text/event-stream", true)]
+    public async Task StreamPreparedAsync_SurfacesStructuredOverflowBeforeAnyRetryOrFailover(
+        string protocol, int status, string mediaType, bool sse)
+    {
+        var active = _store.Config.Providers[0];
+        active.Kind = protocol;
+        var fallback = _store.Config.Providers[1];
+        fallback.Kind = protocol == "openai" ? "anthropic" : "openai";
+        _store.Config.Provider = active.Id;
+        _store.Config.Model = "big";
+        _store.Config.Routing.Fallback = ["beta/tiny"];
+        _store.Config.Routing.Retry.MaxAttempts = 3;
+        var payload = """
+            {"type":"error","error":{"code":"context_length_exceeded","type":"invalid_request_error","param":"messages","message":"A provider-specific diagnostic."}}
+            """;
+        using var http = new CountingResponseFactory(status, mediaType, sse ? $"event: error\ndata: {payload}\n\n" : payload);
+        ILlmClient adapter = protocol == "openai" ? new OpenAiCompatibleClient(http) : new AnthropicClient(http);
+        var other = new StubLlmClient(fallback.Kind, null, new LlmCompleted(new LlmCompletion { Text = "unexpected" }));
+        var manager = NewManagerWithClients(_store, _registry, Path.Combine(_dir, "overflow.jsonl"), adapter, other);
+        var prepared = new List<string>();
+        var ex = await Assert.ThrowsAsync<LlmContextOverflowException>(async () =>
+        {
+            await foreach (var _ in manager.StreamPreparedAsync(async (candidate, ct) =>
+            {
+                await Task.Yield();
+                ct.ThrowIfCancellationRequested();
+                prepared.Add(candidate.Ref);
+                return TestRequest(candidate);
+            }, null, CancellationToken.None)) { }
+        });
+
+        Assert.Equal("alpha/big", ex.Candidate.Ref);
+        Assert.Equal("context_length_exceeded", ex.ErrorCode);
+        Assert.Equal("invalid_request_error", ex.ErrorType);
+        Assert.Equal("messages", ex.ErrorParameter);
+        Assert.Equal(status, ex.StatusCode);
+        Assert.False(ex.Retryable);
+        Assert.Equal(["alpha/big"], prepared);
+        Assert.Equal(1, http.Calls);
+        Assert.Equal(0, other.Calls);
+    }
+
+    [Theory]
+    [InlineData("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 201000 tokens > 200000 maximum\"}}", true)]
+    [InlineData("{\"error\":{\"message\":\"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.\"}}", true)]
+    [InlineData("{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"Option 'context window' is unavailable.\"}}", false)]
+    [InlineData("{\"error\":{\"message\":\"Too many tokens per minute.\"}}", false)]
+    [InlineData("{\"error\":{\"message\":\"Request body is too large.\"}}", false)]
+    public void ContextOverflowClassification_UsesSpecificLimitEvidence(string body, bool expected)
+    {
+        var error = LlmApiErrors.FromBody("test", 400, body, null);
+        Assert.Equal(expected, LlmApiErrors.IsContextOverflow(error));
+    }
+
+    [Fact]
+    public async Task StreamPreparedAsync_PreparesActualFallbackCandidateAndPropagatesItsOverflow()
+    {
+        _store.Config.Provider = "alpha";
+        _store.Config.Model = "big";
+        _store.Config.Routing.Fallback = ["beta/tiny"];
+        _store.Config.Routing.Retry.MaxAttempts = 1;
+        var alpha = new StubLlmClient("openai", new LlmException("transport unavailable"));
+        var beta = new StubLlmClient("anthropic", new LlmException("overflow", 400) { ErrorCode = "context_length_exceeded" });
+        var manager = NewManagerWithClients(_store, _registry, Path.Combine(_dir, "fallback.jsonl"), alpha, beta);
+        var prepared = new List<(string Ref, int Window)>();
+        var ex = await Assert.ThrowsAsync<LlmContextOverflowException>(async () =>
+        {
+            await foreach (var _ in manager.StreamPreparedAsync(async (candidate, ct) =>
+            {
+                await Task.Yield();
+                prepared.Add((candidate.Ref, candidate.Capacity.ContextWindow));
+                return TestRequest(candidate);
+            }, null, CancellationToken.None)) { }
+        });
+        Assert.Equal([("alpha/big", 200_000), ("beta/tiny", 128_000)], prepared);
+        Assert.Equal("beta/tiny", ex.Candidate.Ref);
+        Assert.Equal(1, alpha.Calls);
+        Assert.Equal(1, beta.Calls);
+    }
+
+    [Theory]
+    [InlineData(400, "Unsupported parameter: reasoning_effort")]
+    [InlineData(503, "retryable transport error")]
+    public async Task StreamSingleAsync_UsesPinnedSingleSendWithoutCorrectionOrRetry(int status, string message)
+    {
+        var provider = _store.Config.Providers[0];
+        provider.BaseUrl = $"https://{Guid.NewGuid():N}.test/v1";
+        var model = provider.Models[0];
+        model.Capabilities.SupportedReasoningLevels = [ReasoningLevel.High];
+        var pinned = new ModelInfo(provider, model);
+        _store.Config.Routing.Fallback = ["beta/tiny"];
+        _store.Config.Routing.Retry.MaxAttempts = 3;
+        using var http = new CountingResponseFactory(status, "application/json", new JsonObject
+        {
+            ["error"] = new JsonObject { ["message"] = message },
+        }.ToJsonString());
+        var fallback = new StubLlmClient("anthropic");
+        var manager = NewManagerWithClients(_store, _registry, Path.Combine(_dir, "single.jsonl"), new OpenAiCompatibleClient(http), fallback);
+        var error = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in manager.StreamSingleAsync(pinned, TestRequest(pinned), CancellationToken.None)) { }
+        });
+        Assert.Equal(status, error.StatusCode);
+        Assert.Equal(1, http.Calls);
+        Assert.Equal(1, http.SingleSendClients);
+        Assert.True(http.ConnectionClose);
+        Assert.Equal(0, fallback.Calls);
+        Assert.Equal(ReasoningCapabilitySource.Manual, ModelCapabilityResolver.ResolveReasoning(provider, model).Source);
+    }
+
+    [Theory]
+    [InlineData("openai")]
+    [InlineData("anthropic")]
+    public async Task StreamSingleAsync_DoesNotFollowRedirectsOnTheWire(string protocol)
+    {
+        using var server = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var port = ((IPEndPoint)server.LocalEndpoint).Port;
+        var provider = _store.Config.Providers[0];
+        provider.Kind = protocol;
+        provider.BaseUrl = $"http://127.0.0.1:{port}/v1";
+        var pinned = new ModelInfo(provider, provider.Models[0]);
+        using var http = new LlmHttpFactory();
+        ILlmClient adapter = protocol == "openai" ? new OpenAiCompatibleClient(http) : new AnthropicClient(http);
+        var manager = NewManagerWithClients(_store, _registry, Path.Combine(_dir, "redirect.jsonl"), adapter);
+        var reply = RespondAsync();
+        var error = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in manager.StreamSingleAsync(pinned, TestRequest(pinned), timeout.Token)) { }
+        });
+        Assert.Equal(307, error.StatusCode);
+        await reply;
+        Assert.False(server.Pending());
+
+        async Task RespondAsync()
+        {
+            using var socket = await server.AcceptTcpClientAsync(timeout.Token);
+            using var stream = socket.GetStream();
+            using var reader = new StreamReader(stream, Encoding.UTF8, false, leaveOpen: true);
+            Assert.StartsWith("POST /v1/", await reader.ReadLineAsync(timeout.Token));
+            var contentLength = 0;
+            while (await reader.ReadLineAsync(timeout.Token) is { Length: > 0 } header)
+                if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                    contentLength = int.Parse(header.AsSpan("Content-Length:".Length));
+            var body = new char[contentLength];
+            Assert.Equal(contentLength, await reader.ReadBlockAsync(body, timeout.Token));
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /second-send\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), timeout.Token);
+        }
+    }
+
+    private static LlmRequest TestRequest(ModelInfo candidate) => new()
+    {
+        Provider = candidate.Provider, Model = candidate.Model, Messages = [ChatMessage.User("test")],
+        ReasoningLevel = ReasoningLevel.High,
+    };
+
+    private sealed class CountingResponseFactory(int status, string mediaType, string body) : ILlmHttpFactory, IDisposable
+    {
+        private readonly ResponseHandler _handler = new(status, mediaType, body);
+        public int Calls => _handler.Calls;
+        public bool? ConnectionClose => _handler.ConnectionClose;
+        public int SingleSendClients { get; private set; }
+        public HttpClient GetClient(ProviderConfig provider) => new(_handler, disposeHandler: false);
+        public HttpClient GetSingleSendClient(ProviderConfig provider)
+        {
+            SingleSendClients++;
+            return GetClient(provider);
+        }
+
+        public void Dispose() => _handler.Dispose();
+
+        private sealed class ResponseHandler(int status, string mediaType, string body) : HttpMessageHandler
+        {
+            public int Calls { get; private set; }
+            public bool? ConnectionClose { get; private set; }
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                Calls++;
+                ConnectionClose = request.Headers.ConnectionClose;
+                return Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, mediaType),
+                });
+            }
+        }
     }
 
     private static ProviderManager NewManagerWithClients(
@@ -1748,7 +1906,7 @@ public sealed class ProviderTests : IDisposable
             Kind = "anthropic",
             BaseUrl = "https://api.deepseek.com/anthropic",
         };
-        var model = new ModelConfig { Id = "deepseek-v4" };
+        var model = new ModelConfig { Id = "deepseek-v4-pro" };
 
         var request = new LlmRequest
         {
@@ -1767,7 +1925,7 @@ public sealed class ProviderTests : IDisposable
                     Text = "turn 1",
                     Thinking = "step 1",
                     ThinkingSignature = null,
-                    ModelRef = "deepseek-anthropic/deepseek-v4",
+                    ModelRef = "deepseek-anthropic/deepseek-v4-pro",
                 },
                 ChatMessage.User("next"),
                 new ChatMessage
@@ -1785,7 +1943,7 @@ public sealed class ProviderTests : IDisposable
                     Text = "turn 3",
                     Thinking = "step 3",
                     ThinkingSignature = "sig_ok",
-                    ModelRef = "deepseek-anthropic/deepseek-v4",
+                    ModelRef = "deepseek-anthropic/deepseek-v4-pro",
                 },
                 ChatMessage.User("finish"),
             ],
@@ -1903,7 +2061,7 @@ public sealed class ProviderTests : IDisposable
     public void DeepSeekOptimization_ApplyHeaders_SetsCompactionHeaderOnlyForCompactionPurpose()
     {
         var provider = new ProviderConfig { Id = "deepseek", Kind = "anthropic", BaseUrl = "https://api.deepseek.com/anthropic" };
-        var model = new ModelConfig { Id = "deepseek-v4" };
+        var model = new ModelConfig { Id = "deepseek-v4-pro" };
 
         using var compactReq = new HttpRequestMessage(HttpMethod.Post, "https://api.deepseek.com/anthropic/v1/messages");
         DeepSeekOptimizationPolicy.ApplyHeaders(compactReq, new LlmRequest

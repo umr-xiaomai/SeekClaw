@@ -29,6 +29,8 @@ namespace SeekClaw.Runtime.Configuration;
 [JsonSerializable(typeof(SshConnectionProfile))]
 [JsonSerializable(typeof(List<SshConnectionProfile>))]
 [JsonSerializable(typeof(UsageEntry))]
+[JsonSerializable(typeof(ContextUsage))]
+[JsonSerializable(typeof(MainRequestUsage))]
 [JsonSerializable(typeof(McpConfig))]
 [JsonSerializable(typeof(McpOAuthConfig))]
 [JsonSerializable(typeof(List<SessionHeader>))]

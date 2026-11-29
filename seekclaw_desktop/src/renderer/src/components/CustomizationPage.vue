@@ -48,6 +48,7 @@ import TwoPaneLayout from './TwoPaneLayout.vue'
 
 const props = withDefaults(defineProps<{
   open: boolean
+  backLabel?: string
   initialTab?: 'plugins' | 'skills'
   daemonConnected?: boolean
   workspacePath?: string
@@ -687,18 +688,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open" class="customization-workbench embedded-page" role="region" aria-labelledby="customization-title">
-    <TwoPaneLayout storage-key="seekclaw-customization-sidebar-width" :default-width="240" :min-width="190"
+  <div v-if="open" class="customization-workbench embedded-page workspace-destination" role="region" aria-labelledby="customization-title">
+    <TwoPaneLayout storage-key="seekclaw-customization-sidebar-width" :default-width="275" :min-width="190"
       :max-width="360" aria-label="自定义功能导航">
+      <template #back>
+        <div class="customization-nav-header workspace-page-back-control">
+          <button class="page-back-button" type="button" :title="backLabel ?? '返回'" :aria-label="backLabel ?? '返回'" @click="emit('close')">
+            <ArrowLeft :size="16" />
+            <span>{{ backLabel ?? '返回' }}</span>
+          </button>
+        </div>
+      </template>
+
       <template #sidebar>
         <nav class="customization-nav">
-          <div class="customization-nav-header">
-            <button class="page-back-button" title="返回" @click="emit('close')">
-              <ArrowLeft :size="16" />
-              <span>返回</span>
-            </button>
-          </div>
-
           <div class="customization-title-row">
             <h2 id="customization-title" class="customization-title">自定义</h2>
           </div>
@@ -737,6 +740,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </nav>
+      </template>
+
+      <template #heading>
+        <h2 class="workspace-page-title">{{ activeTab === 'plugins' ? '插件' : '技能' }}</h2>
       </template>
 
       <!-- Main Content Area -->
@@ -1723,7 +1730,7 @@ onBeforeUnmount(() => {
 }
 
 .cmd-text {
-  font-family: monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
   max-width: 320px;
@@ -1942,8 +1949,8 @@ onBeforeUnmount(() => {
 }
 
 .dir-code {
-  font-family: monospace;
-  font-size: 11.5px;
+  font-family: inherit;
+  font-size: var(--text-xs-plus);
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;

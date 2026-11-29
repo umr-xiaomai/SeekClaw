@@ -19,6 +19,7 @@ import TwoPaneLayout from './TwoPaneLayout.vue'
 
 const props = defineProps<{
   open: boolean
+  backLabel?: string
   projects: ProjectItem[]
   threads?: ThreadItem[]
 }>()
@@ -295,24 +296,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open" class="scheduled-tasks-workbench embedded-page" role="region" aria-label="计划任务">
+  <div v-if="open" class="scheduled-tasks-workbench embedded-page workspace-destination" role="region" aria-label="计划任务">
     <TwoPaneLayout
       storage-key="seekclaw-scheduled-sidebar-width"
-      :default-width="260"
+      :default-width="275"
       :min-width="200"
       :max-width="480"
       :can-collapse="false"
       aria-label="计划任务导航"
     >
+      <template #back>
+        <div class="scheduled-nav-header workspace-page-back-control">
+          <button class="page-back-button" type="button" :title="backLabel ?? '返回应用'" :aria-label="backLabel ?? '返回应用'" @click="emit('close')">
+            <ArrowLeft :size="16" />
+            <span>{{ backLabel ?? '返回应用' }}</span>
+          </button>
+        </div>
+      </template>
+
       <template #sidebar>
         <div class="scheduled-nav">
-          <div class="scheduled-nav-header">
-            <button class="page-back-button" type="button" title="返回应用" aria-label="返回应用" @click="emit('close')">
-              <ArrowLeft :size="16" />
-              <span>返回应用</span>
-            </button>
-          </div>
-
           <div class="scheduled-nav-group-title">
             计划任务
           </div>
@@ -378,19 +381,19 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <div class="scheduled-main">
-        <header class="scheduled-content-header">
-          <div class="scheduled-content-title">
-            <h3>{{ editorOpen ? (editingId ? '编辑计划任务' : '新建计划任务') : '计划任务列表' }}</h3>
-            <span v-if="!editorOpen" class="scheduled-count-tag">{{ filteredTasks.length }} 个任务</span>
-          </div>
+      <template #heading>
+        <h3 class="workspace-page-title">计划任务</h3>
+        <span v-if="!editorOpen" class="scheduled-count-tag">{{ filteredTasks.length }} 个任务</span>
+      </template>
 
+      <div class="scheduled-main">
+        <div v-if="!editorOpen" class="scheduled-content-header">
           <div class="scheduled-header-actions">
-            <button v-if="!editorOpen" class="secondary-button compact" :disabled="loading" @click="newTask">
+            <button class="secondary-button compact" :disabled="loading" @click="newTask">
               <Plus :size="14" /> 新建任务
             </button>
           </div>
-        </header>
+        </div>
 
         <div class="scheduled-main-scroll">
           <div v-if="notice" class="scheduled-tasks-notice" role="status">{{ notice }}</div>

@@ -1,47 +1,15 @@
 <script setup lang="ts">
-import {
-  Blocks,
-  ExternalLink,
-  Folder,
-  GitBranch,
-  Info,
-  LoaderCircle,
-  Power,
-  RefreshCw,
-  Wrench,
-  X
-} from '@lucide/vue'
-import { computed, nextTick, ref, watch } from 'vue'
-import type { GitOverview } from '../../../shared/ipc'
-import type { ProjectItem, ThreadItem } from '../types'
-
-interface McpServerInfo {
-  name: string
-  scope: 'workspace' | 'global'
-  transport: 'stdio' | 'sse' | 'http' | string
-  command?: string
-  args: string[]
-  url?: string
-  envKeys: string[]
-  enabled: boolean
-  connected: boolean
-  toolCount: number
-  error?: string
-}
-
-interface SkillInfo {
-  name: string
-  description?: string
-  version?: string
-  enabled: boolean
-  directory: string
-  scope: 'workspace' | 'global'
-}
+import { Folder, FolderOpen, Globe, LoaderCircle, Monitor, Star, X } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { isSshWorkspacePath } from '../../../shared/ssh'
+import { pathName } from '../app-helpers'
+import type { ProjectItem } from '../types'
+import ProjectContextUsage from './ProjectContextUsage.vue'
 
 const props = defineProps<{
   open: boolean
   project?: ProjectItem
-  threads?: ThreadItem[]
+  model?: string
   saving?: boolean
   saveError?: string
 }>()
@@ -49,760 +17,327 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   saveName: [name: string]
-  openExtensions: [tab: 'mcp' | 'skills']
 }>()
 
-const activeTab = ref<'general' | 'mcp' | 'skills'>('general')
-const gitOverview = ref<GitOverview | null>(null)
-const gitLoading = ref(false)
-const mcpServers = ref<McpServerInfo[]>([])
-const skills = ref<SkillInfo[]>([])
-const loadingData = ref(false)
-const error = ref('')
+const maxNameLength = 80
+const visible = computed(() => props.open && Boolean(props.project))
+const dialog = ref<HTMLElement | null>(null)
 const nameInput = ref<HTMLInputElement | null>(null)
 const projectName = ref('')
-const canSaveName = computed(() => Boolean(projectName.value.trim())
-  && projectName.value.trim() !== props.project?.name && !props.saving)
+const folderError = ref('')
+const openingFolder = ref(false)
+let previousFocus: HTMLElement | null = null
+let workspaceRevision = 0
 
-function saveName(): void {
-  if (canSaveName.value) emit('saveName', projectName.value.trim())
+const workspacePath = computed(() => props.project?.path ?? '')
+const workspaceLocation = computed(() => {
+  if (isSshWorkspacePath(workspacePath.value)) return 'ssh'
+  if (/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(workspacePath.value)) return 'local'
+  return null
+})
+const canOpenFolder = computed(() => workspaceLocation.value === 'local' && typeof window !== 'undefined'
+  && Boolean(window.seekclaw?.openLink))
+const normalizedName = computed(() => projectName.value.trim())
+const nameTooLong = computed(() => projectName.value.length > maxNameLength)
+const canSave = computed(() => visible.value && !props.saving && !nameTooLong.value
+  && Boolean(normalizedName.value) && normalizedName.value !== props.project?.name)
+
+function submit(event: KeyboardEvent | SubmitEvent): void {
+  if ('isComposing' in event && event.isComposing) return
+  event.preventDefault()
+  if (canSave.value) emit('saveName', normalizedName.value)
 }
 
-async function requestJson<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  const response = await window.seekclaw.daemon.request(method, params)
-  return JSON.parse(response.data) as T
-}
-
-async function loadProjectData(): Promise<void> {
-  if (!props.project) return
-  error.value = ''
-  loadingData.value = true
-
+async function openWorkspaceFolder(): Promise<void> {
+  if (!visible.value || props.saving || !canOpenFolder.value || openingFolder.value) return
+  const revision = workspaceRevision
+  folderError.value = ''
+  openingFolder.value = true
   try {
-    const [mcpData, skillsData] = await Promise.all([
-      requestJson<McpServerInfo[]>('mcp.list').catch(() => [] as McpServerInfo[]),
-      requestJson<SkillInfo[]>('skill.list').catch(() => [] as SkillInfo[])
-    ])
-    mcpServers.value = mcpData
-    skills.value = skillsData
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    loadingData.value = false
-  }
-
-  gitLoading.value = true
-  try {
-    gitOverview.value = await window.seekclaw.project.gitOverview(props.project.path)
+    const result = await window.seekclaw.openLink?.('.', workspacePath.value)
+    if (revision === workspaceRevision && result && !result.ok) folderError.value = result.error || '无法打开工作区文件夹。'
   } catch {
-    gitOverview.value = null
+    if (revision === workspaceRevision) folderError.value = '无法打开工作区文件夹。'
   } finally {
-    gitLoading.value = false
+    if (revision === workspaceRevision) openingFolder.value = false
   }
 }
 
-watch(() => [props.open, props.project?.id] as const, ([isOpen, projectId]) => {
-  if (isOpen && projectId) {
-    activeTab.value = 'general'
-    projectName.value = props.project?.name ?? ''
-    void nextTick(() => nameInput.value?.select())
-    void loadProjectData()
+function closeDialog(): void {
+  if (visible.value && !props.saving) emit('close')
+}
+
+function restoreFocus(): void {
+  const target = previousFocus
+  const closingDialog = dialog.value
+  previousFocus = null
+  if (!target) return
+  void nextTick(() => {
+    const focused = document.activeElement
+    if (!previousFocus && target.isConnected
+      && (focused === document.body || !focused?.isConnected || closingDialog?.contains(focused))) {
+      target.focus({ preventScroll: true })
+    }
+  })
+}
+
+function handleDialogKeydown(event: KeyboardEvent): void {
+  if (event.isComposing) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeDialog()
+    return
+  }
+  if (event.key !== 'Tab' || !dialog.value) return
+  const controls = Array.from(dialog.value.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'))
+  const index = controls.indexOf(document.activeElement as HTMLElement)
+  const last = controls.length - 1
+  if (index === -1 || (event.shiftKey ? index === 0 : index === last)) {
+    event.preventDefault()
+    const target = controls[event.shiftKey ? last : 0] ?? dialog.value
+    target.focus()
+  }
+}
+
+function handleUnfocusedKeydown(event: KeyboardEvent): void {
+  if (visible.value && document.activeElement === document.body) handleDialogKeydown(event)
+}
+
+watch(visible, (isVisible, _previous, onCleanup) => {
+  if (typeof document === 'undefined') return
+  if (isVisible) {
+    const focused = document.activeElement
+    previousFocus = focused instanceof HTMLElement && focused !== document.body ? focused : null
+    document.addEventListener('keydown', handleUnfocusedKeydown)
+    onCleanup(() => document.removeEventListener('keydown', handleUnfocusedKeydown))
+  } else {
+    restoreFocus()
   }
 }, { immediate: true })
+onBeforeUnmount(restoreFocus)
 
-const projectMcpServers = computed(() =>
-  mcpServers.value.filter((s) => s.scope === 'workspace')
-)
+watch([visible, () => props.project?.id], ([isVisible], _previous, onCleanup) => {
+  if (!isVisible) return
+  projectName.value = props.project?.name ?? ''
+  let current = true
+  onCleanup(() => { current = false })
+  void nextTick(() => {
+    if (!current) return
+    nameInput.value?.focus({ preventScroll: true })
+    nameInput.value?.select()
+  })
+}, { immediate: true })
 
-const projectSkills = computed(() =>
-  skills.value.filter((s) => s.scope === 'workspace')
-)
-
-const activeTasksCount = computed(() =>
-  (props.threads ?? []).filter((t) => t.projectId === props.project?.id && !t.archived).length
-)
-
-const archivedTasksCount = computed(() =>
-  (props.threads ?? []).filter((t) => t.projectId === props.project?.id && t.archived).length
-)
-
-async function toggleMcp(server: McpServerInfo): Promise<void> {
-  try {
-    mcpServers.value = await requestJson<McpServerInfo[]>('mcp.upsert', {
-      name: server.name,
-      scope: 'workspace',
-      enabled: !server.enabled
-    })
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-async function toggleSkill(skill: SkillInfo): Promise<void> {
-  try {
-    skills.value = await requestJson<SkillInfo[]>('skill.toggle', {
-      name: skill.name,
-      enabled: !skill.enabled
-    })
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-function navigateToExtensions(tab: 'mcp' | 'skills'): void {
-  if (props.saving) return
-  emit('close')
-  emit('openExtensions', tab)
-}
+watch([visible, () => props.project?.id, workspacePath], (_values, _previous, onCleanup) => {
+  folderError.value = ''
+  openingFolder.value = false
+  onCleanup(() => { workspaceRevision++ })
+}, { immediate: true })
 </script>
 
 <template>
   <Transition name="modal-fade">
-    <div v-if="open && project" class="modal-backdrop project-properties-backdrop" @mousedown.self="!saving && emit('close')"
-      @keydown.esc.stop="!saving && emit('close')">
-      <section class="project-properties-dialog" role="dialog" aria-modal="true"
-        aria-labelledby="project-properties-title" :aria-busy="saving || loadingData">
-        <!-- Minimal Header -->
-        <header class="properties-header">
-          <div class="header-title">
-            <span class="project-icon">
-              <Folder :size="20" />
-            </span>
+    <div v-if="visible && project" class="modal-backdrop project-edit-backdrop" @mousedown.self.prevent="closeDialog">
+      <form ref="dialog" class="project-properties-dialog project-edit-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="project-properties-title"
+        :aria-busy="saving || undefined" tabindex="-1" @submit="submit" @keydown="handleDialogKeydown">
+        <header class="project-edit-header">
+          <div>
             <h2 id="project-properties-title">编辑项目</h2>
+            <p>修改名称会保留原工作区和对话。</p>
           </div>
-          <div class="header-actions">
-            <button type="button" class="icon-button" title="刷新数据" aria-label="刷新数据" :disabled="loadingData || saving" @click="loadProjectData">
-              <RefreshCw :size="14" :class="{ spin: loadingData }" />
-            </button>
-            <button type="button" class="icon-button" title="关闭" aria-label="关闭" :disabled="saving" @click="emit('close')">
-              <X :size="16" />
-            </button>
-          </div>
+          <button type="button" class="project-edit-close" aria-label="关闭" :disabled="saving" @click="closeDialog">
+            <X :size="18" aria-hidden="true" />
+          </button>
         </header>
 
-        <!-- Clean Underline Tabs -->
-        <nav class="properties-tabs" aria-label="项目设置分类">
-          <button type="button" class="tab-item" :class="{ active: activeTab === 'general' }" :aria-pressed="activeTab === 'general'"
-            @click="activeTab = 'general'">
-            <Info :size="14" />
-            <span>概览属性</span>
-          </button>
-          <button type="button" class="tab-item" :class="{ active: activeTab === 'mcp' }" :aria-pressed="activeTab === 'mcp'" @click="activeTab = 'mcp'">
-            <Blocks :size="14" />
-            <span>项目MCP</span>
-            <span v-if="projectMcpServers.length > 0" class="tab-badge">{{ projectMcpServers.length }}</span>
-          </button>
-          <button type="button" class="tab-item" :class="{ active: activeTab === 'skills' }" :aria-pressed="activeTab === 'skills'"
-            @click="activeTab = 'skills'">
-            <Wrench :size="14" />
-            <span>项目Skills</span>
-            <span v-if="projectSkills.length > 0" class="tab-badge">{{ projectSkills.length }}</span>
-          </button>
-        </nav>
+        <div class="project-edit-body">
+          <div>
+            <div class="project-edit-row">
+              <label for="project-display-name">项目名称</label>
+              <span id="project-name-count" class="project-edit-count">{{ projectName.length }}/{{ maxNameLength }}</span>
+            </div>
+            <input id="project-display-name" ref="nameInput" v-model="projectName" type="text" class="project-edit-name"
+              :maxlength="maxNameLength" autocomplete="off" :readonly="saving" :aria-invalid="nameTooLong || undefined"
+              :aria-describedby="nameTooLong ? 'project-name-count project-name-error' : 'project-name-count'"
+              @keydown.enter="submit" />
+            <p v-if="nameTooLong" id="project-name-error" class="project-edit-error" role="alert">项目名称最多 {{ maxNameLength }} 字。</p>
+          </div>
 
-        <div v-if="saveError || error" class="properties-error" role="alert">
-          {{ saveError || error }}
+          <section aria-labelledby="project-edit-workspace-title">
+            <div class="project-edit-row project-edit-workspace-heading">
+              <h3 id="project-edit-workspace-title" class="project-edit-workspace-label">
+                工作区 <span v-if="workspacePath" class="project-edit-workspace-count">1</span>
+              </h3>
+              <span v-if="workspaceLocation" class="project-edit-location">
+                <Globe v-if="workspaceLocation === 'ssh'" :size="16" aria-hidden="true" />
+                <Monitor v-else :size="16" aria-hidden="true" />
+                {{ workspaceLocation === 'ssh' ? 'SSH' : '此电脑' }}
+              </span>
+            </div>
+            <div v-if="workspacePath" class="project-edit-workspace">
+              <div class="project-edit-workspace-card">
+                <Folder :size="21" aria-hidden="true" />
+                <div class="project-edit-folder">
+                  <span class="project-edit-folder-name">{{ pathName(workspacePath) }}</span>
+                  <span class="project-edit-folder-path" :title="workspacePath">{{ workspacePath }}</span>
+                </div>
+                <span class="project-edit-primary"><Star :size="13" fill="currentColor" aria-hidden="true" />主要</span>
+              </div>
+            </div>
+            <p v-else class="project-edit-hint">暂无主工作区。</p>
+            <button v-if="canOpenFolder" type="button" class="project-edit-open-folder" :disabled="saving || openingFolder"
+              @click="openWorkspaceFolder">
+              <LoaderCircle v-if="openingFolder" :size="15" class="spin" aria-hidden="true" />
+              <FolderOpen v-else :size="15" aria-hidden="true" />
+              {{ openingFolder ? '正在打开…' : '打开文件夹' }}
+            </button>
+            <p v-if="folderError" class="project-edit-error" role="alert">{{ folderError }}</p>
+          </section>
+
+          <ProjectContextUsage :key="project.path" :project-id="project.id" :model="model" />
         </div>
 
-        <!-- Body Content -->
-        <div class="properties-body">
-          <!-- 1. Minimal Property List -->
-          <div v-if="activeTab === 'general'" class="property-list">
-            <div class="property-row">
-              <label class="row-label" for="project-display-name">项目名称</label>
-              <div class="row-value">
-                <input id="project-display-name" ref="nameInput" v-model="projectName" class="project-name-input"
-                  maxlength="120" placeholder="输入项目名称" autocomplete="off" :disabled="saving"
-                  @keydown.enter.prevent="!$event.isComposing && saveName()">
-              </div>
-            </div>
-            <!-- Row: Path -->
-            <div class="property-row">
-              <span class="row-label">项目路径</span>
-              <div class="row-value">
-                <span class="path-text" :title="project.path">{{ project.path }}</span>
-              </div>
-            </div>
-
-            <!-- Row: Git -->
-            <div class="property-row">
-              <span class="row-label">Git 状态</span>
-              <div class="row-value">
-                <div v-if="gitLoading" class="inline-loading">
-                  <LoaderCircle :size="13" class="spin" /> 检查中…
-                </div>
-                <div v-else-if="gitOverview?.isRepository" class="git-status-inline">
-                  <span class="branch-pill">
-                    <GitBranch :size="12" />
-                    {{ gitOverview.branch }}
-                  </span>
-                  <span :class="gitOverview.status.length > 0 ? 'status-text warning' : 'status-text clean'">
-                    {{ gitOverview.status.length > 0 ? `${gitOverview.status.length} 个未提交更改` : '工作区整洁' }}
-                  </span>
-                </div>
-                <span v-else class="text-muted">未检测到 Git 仓库</span>
-              </div>
-            </div>
-
-            <!-- Row: Tasks -->
-            <div class="property-row">
-              <span class="row-label">关联任务</span>
-              <div class="row-value">
-                <span class="tasks-inline">
-                  <strong>{{ activeTasksCount }}</strong> 个活跃
-                  <span class="dot-sep">·</span>
-                  <span class="text-muted">{{ archivedTasksCount }} 个已归档</span>
-                </span>
-              </div>
-            </div>
-
-          </div>
-
-          <!-- 2. Project MCP Tab -->
-          <div v-else-if="activeTab === 'mcp'" class="tab-content">
-            <div class="tab-toolbar">
-              <span class="tab-desc">仅对当前项目生效的 Model Context Protocol 扩展。</span>
-              <button type="button" class="secondary-button compact" @click="navigateToExtensions('mcp')">
-                <ExternalLink :size="12" /> MCP 管理
-              </button>
-            </div>
-
-            <div v-if="projectMcpServers.length === 0" class="empty-hint">
-              暂无项目专属 MCP 服务，可在项目根目录配置 <code>mcp/servers.json</code>。
-            </div>
-
-            <div v-else class="settings-list">
-              <div v-for="server in projectMcpServers" :key="server.name" class="settings-list-row">
-                <div class="row-main">
-                  <div class="row-title">
-                    <span class="name">{{ server.name }}</span>
-                    <span class="transport-tag">{{ server.transport.toUpperCase() }}</span>
-                    <span class="status-indicator" :class="{
-                      'is-connected': server.connected,
-                      'is-error': Boolean(server.error),
-                      'is-disabled': !server.enabled
-                    }">
-                      <span class="dot" />
-                      {{ !server.enabled ? '已禁用' : server.connected ? '已连接' : server.error ? '连接异常' : '未连接' }}
-                    </span>
-                  </div>
-                  <div class="row-subtitle">
-                    <span v-if="server.command"><code>{{ server.command }} {{ server.args.join(' ') }}</code></span>
-                    <span v-else-if="server.url"><code>{{ server.url }}</code></span>
-                    <span v-if="server.toolCount > 0" class="text-muted">· {{ server.toolCount }} 个工具</span>
-                  </div>
-                  <div v-if="server.error" class="row-error">{{ server.error }}</div>
-                </div>
-
-                <button type="button" class="icon-button" :class="{ 'is-active': server.enabled }"
-                  :title="server.enabled ? '禁用服务' : '启用服务'" @click="toggleMcp(server)">
-                  <Power :size="15" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- 3. Project Skills Tab -->
-          <div v-else-if="activeTab === 'skills'" class="tab-content">
-            <div class="tab-toolbar">
-              <span class="tab-desc">仅对当前项目生效的提示词技能。</span>
-              <button type="button" class="secondary-button compact" @click="navigateToExtensions('skills')">
-                <ExternalLink :size="12" /> 技能管理
-              </button>
-            </div>
-
-            <div v-if="projectSkills.length === 0" class="empty-hint">
-              暂无项目专属技能，可在项目根目录创建 <code>skills/&lt;技能名&gt;/prompt.txt</code>。
-            </div>
-
-            <div v-else class="settings-list">
-              <div v-for="skill in projectSkills" :key="skill.name" class="settings-list-row">
-                <div class="row-main">
-                  <div class="row-title">
-                    <span class="name">{{ skill.name }}</span>
-                    <span v-if="skill.version" class="version-tag">v{{ skill.version }}</span>
-                  </div>
-                  <p v-if="skill.description" class="row-desc">{{ skill.description }}</p>
-                  <span class="row-meta" :title="skill.directory">{{ skill.directory }}</span>
-                </div>
-
-                <button type="button" class="icon-button" :class="{ 'is-active': skill.enabled }"
-                  :title="skill.enabled ? '禁用技能' : '启用技能'" @click="toggleSkill(skill)">
-                  <Power :size="15" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Footer -->
-        <footer class="properties-footer">
-          <button type="button" class="secondary-button" :disabled="saving" @click="emit('close')">
-            取消
-          </button>
-          <button type="button" class="secondary-button primary-action" :disabled="!canSaveName" @click="saveName">
-            <LoaderCircle v-if="saving" :size="14" class="spin" />
-            {{ saving ? '保存中…' : '保存' }}
+        <footer class="project-edit-footer">
+          <p v-if="saveError" class="project-edit-error project-edit-save-error" role="alert">{{ saveError }}</p>
+          <button type="button" class="project-edit-cancel" :disabled="saving" @click="closeDialog">取消</button>
+          <button type="submit" class="project-edit-save" :disabled="!canSave">
+            <LoaderCircle v-if="saving" :size="14" class="spin" aria-hidden="true" />
+            {{ saving ? '保存中…' : '保存更改' }}
           </button>
         </footer>
-      </section>
+      </form>
     </div>
   </Transition>
 </template>
 
 <style scoped>
-.project-properties-backdrop {
-  position: fixed;
-  z-index: 120;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  background: rgb(0 0 0 / 36%);
-  backdrop-filter: blur(3px);
-}
+.project-edit-backdrop { padding: clamp(10px, 3vw, 20px); }
 
-.project-properties-dialog {
-  width: min(100%, 580px);
-  max-height: min(720px, calc(100dvh - 48px));
+.project-edit-dialog {
+  --edit-padding: clamp(16px, 4vw, 24px);
   display: flex;
   flex-direction: column;
-  background: var(--modal-surface);
+  width: min(100%, 640px);
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: var(--radius-dialog, 16px);
-  box-shadow: var(--dialog-shadow, var(--shadow));
-  overflow: hidden;
-}
-
-/* ================= Header ================= */
-.properties-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 20px 24px 16px;
+  border-radius: calc(var(--radius-dialog) + 6px);
   background: var(--surface-raised);
-}
-
-.header-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.project-icon {
-  display: grid;
-  place-items: center;
-  color: var(--text-secondary);
-}
-
-.header-title h2 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
+  box-shadow: var(--dialog-shadow);
   color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-
-/* ================= Tabs ================= */
-.properties-tabs {
-  display: flex;
-  gap: 18px;
-  padding: 0 24px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  flex-shrink: 0;
-  background: var(--surface-raised);
-  border-bottom: 1px solid var(--border);
-}
-
-.tab-item {
-  position: relative;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 2px 10px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  transition: color 140ms ease;
-}
-
-.tab-item:hover {
-  color: var(--text);
-}
-
-.tab-item.active {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.tab-item.active::after {
-  content: '';
-  position: absolute;
-  bottom: -1px;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: var(--text);
-  border-radius: 2px 2px 0 0;
-}
-
-.tab-badge {
-  display: inline-block;
-  padding: 0 5px;
-  font-size: 10px;
-  font-weight: 600;
-  background: var(--surface-hover);
-  color: var(--text-secondary);
-  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
   line-height: 1.4;
 }
 
-/* ================= Body ================= */
-.properties-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px 24px 20px;
-  background: var(--surface-raised);
-}
+.project-edit-header,
+.project-edit-footer,
+.project-edit-row { display: flex; gap: 8px; align-items: center; }
 
-.properties-error {
-  margin: 12px 24px 0;
-  padding: 8px 12px;
-  font-size: 12px;
-  color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-  border-radius: 6px;
-}
-
-/* ================= Minimal Property Rows ================= */
-.property-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.property-row {
-  display: flex;
-  align-items: center;
-  min-height: 48px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.property-row:last-child {
-  border-bottom: none;
-}
-
-.row-label {
-  width: 96px;
+.project-edit-header {
   flex: none;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: var(--edit-padding) var(--edit-padding) 14px;
 }
 
-.row-value {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  font-size: 13px;
-  color: var(--text);
+.project-edit-header h2 { margin: 0; font-size: var(--text-xl); font-weight: var(--font-weight-bold); line-height: 1.25; }
+.project-edit-header p, .project-edit-hint { margin: 5px 0 0; color: var(--text-muted); font-size: var(--text-sm-plus); }
+.project-edit-dialog button { border: 0; font: inherit; }
+.project-edit-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-edit-dialog svg { flex-shrink: 0; }
+
+.project-edit-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin: -4px -4px 0 0;
+  padding: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-muted);
 }
 
-.project-name-input {
+.project-edit-close:hover:not(:disabled), .project-edit-cancel:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+
+.project-edit-body {
+  display: grid;
+  gap: 16px;
+  min-height: 0;
+  padding: 2px var(--edit-padding) 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.project-edit-body > * { min-width: 0; }
+.project-edit-row { justify-content: space-between; margin-bottom: 6px; font-weight: var(--font-weight-medium); }
+.project-edit-count { color: var(--text-muted); font-size: var(--text-sm); font-weight: var(--font-weight-normal); font-variant-numeric: tabular-nums; }
+
+.project-edit-name {
+  display: block;
   width: 100%;
   min-width: 0;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: transparent;
+  padding: 9px 13px;
+  border: 0;
+  border-radius: var(--radius-popover);
+  background: var(--ui-inset);
   color: var(--text);
   font: inherit;
-  outline: none;
+  font-size: var(--text-lg);
 }
 
-.project-name-input:focus-visible {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
-}
+.project-edit-name:focus-visible { outline: 2px solid color-mix(in oklab, var(--accent) 55%, transparent); outline-offset: -2px; }
+.project-edit-name[aria-invalid='true'] { outline: 1px solid var(--danger-text); outline-offset: -1px; }
+.project-edit-error { margin: 7px 0 0; color: var(--danger-text); font-size: var(--text-sm-plus); overflow-wrap: anywhere; }
 
-.path-value {
-  justify-content: space-between;
-  gap: 10px;
-}
+.project-edit-workspace-heading { flex-wrap: wrap; }
+.project-edit-workspace-label, .project-edit-location, .project-edit-primary { display: inline-flex; align-items: center; gap: 6px; }
+.project-edit-workspace-label { margin: 0; font: inherit; }
+.project-edit-workspace-count, .project-edit-location, .project-edit-primary { color: var(--text-secondary); font-size: var(--text-sm-plus); font-weight: var(--font-weight-normal); }
+.project-edit-workspace-count, .project-edit-location { border-radius: 999px; }
+.project-edit-workspace-count { display: grid; place-items: center; min-width: 21px; min-height: 21px; padding: 0 4px; background: var(--surface-active); }
+.project-edit-location { min-width: 0; max-width: 100%; padding: 5px 9px; background: var(--surface-hover); }
 
-.path-text {
-  font-family: var(--font-mono, monospace);
-  font-size: 12.5px;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.project-edit-workspace { padding: 4px; border-radius: calc(var(--radius-popover) + 4px); background: var(--surface-subtle); }
+.project-edit-workspace-card { display: flex; align-items: center; gap: 12px; padding: 9px 11px; border-radius: var(--radius-popover); background: var(--ui-inset); }
+.project-edit-folder { display: grid; flex: 1; gap: 2px; min-width: 0; }
+.project-edit-folder-name { font-weight: var(--font-weight-medium); }
+.project-edit-folder-path, .project-edit-folder-name { overflow-wrap: anywhere; }
+.project-edit-folder-path { color: var(--text-muted); font-size: var(--text-sm-plus); }
+.project-edit-primary { flex: none; }
 
-/* Git inline */
-.git-status-inline {
-  display: flex;
-  align-items: center;
-  gap: 8px 10px;
-  flex-wrap: wrap;
-}
-
-.branch-pill {
+.project-edit-open-folder {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 7px;
-  font-size: 11.5px;
-  font-weight: 550;
-  border-radius: 4px;
-  background: var(--surface-hover);
-  color: var(--text-secondary);
-}
-
-.status-text {
-  font-size: 12.5px;
-}
-
-.status-text.clean {
-  color: var(--success);
-}
-
-.status-text.warning {
-  color: var(--warning);
-}
-
-.inline-loading {
-  display: flex;
-  align-items: center;
   gap: 6px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.text-muted {
-  color: var(--text-muted);
-  font-size: 12.5px;
-}
-
-/* Tasks inline */
-.tasks-inline {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 13px;
-}
-
-.tasks-inline strong {
-  font-weight: 600;
-  color: var(--text);
-}
-
-.dot-sep {
-  margin: 0 4px;
-  color: var(--text-muted);
-}
-
-/* ================= Tab Content (MCP / Skills) ================= */
-.tab-content {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.tab-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.tab-desc {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.empty-hint {
-  padding: 24px 12px;
-  text-align: center;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  min-height: 28px;
+  margin-top: 4px;
+  padding: 3px 7px;
+  border-radius: var(--radius-control);
   background: transparent;
-  border: 1px dashed var(--border);
-  border-radius: var(--radius-control, 8px);
-  line-height: 1.7;
-}
-
-.empty-hint code {
-  font-family: var(--font-mono, monospace);
-  font-size: 11.5px;
-  background: var(--surface-raised);
-  padding: 1px 4px;
-  border-radius: 4px;
-}
-
-.settings-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.settings-list-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 0;
-  background: transparent;
-  border-bottom: 1px solid var(--border);
-}
-
-.row-main {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  flex: 1;
-}
-
-.row-title {
-  display: flex;
-  align-items: center;
-  gap: 6px 8px;
-  flex-wrap: wrap;
-}
-
-.row-title .name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.transport-tag,
-.version-tag {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: var(--surface-raised);
   color: var(--text-secondary);
 }
 
-.status-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--text-muted);
-}
+.project-edit-open-folder:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+.project-edit-open-folder:disabled, .project-edit-close:disabled, .project-edit-cancel:disabled { opacity: .6; }
 
-.status-indicator .dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--text-muted);
-}
+.project-edit-footer { flex: none; justify-content: flex-end; flex-wrap: wrap; padding: 10px var(--edit-padding) var(--edit-padding); }
+.project-edit-save-error { margin: 0; flex: 0 0 100%; }
+.project-edit-cancel, .project-edit-save { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; padding: 8px 14px; border-radius: var(--radius-popover); }
+.project-edit-cancel { background: transparent; color: var(--text-muted); }
+.project-edit-save { background: var(--accent); color: var(--accent-foreground); }
+.project-edit-save:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 86%, var(--surface-raised)); }
+.project-edit-save:disabled { background: var(--surface-active); color: var(--text-muted); }
 
-.status-indicator.is-connected {
-  color: var(--success);
-}
-
-.status-indicator.is-connected .dot {
-  background: var(--success);
-}
-
-.status-indicator.is-error {
-  color: var(--danger);
-}
-
-.status-indicator.is-error .dot {
-  background: var(--danger);
-}
-
-.row-subtitle {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.row-subtitle code {
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
-}
-
-.row-desc {
-  margin: 0;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.row-meta {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-family: var(--font-mono, monospace);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.row-error {
-  font-size: 11px;
-  color: var(--danger);
-}
-
-/* ================= Footer ================= */
-.properties-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 14px 24px 20px;
-  background: transparent;
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
-.tab-item:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-  border-radius: 6px;
-}
-
-.settings-list-row:last-child { border-bottom: 0; }
-.row-desc, .row-error { overflow-wrap: anywhere; line-height: 1.6; }
-.project-name-input:disabled { opacity: .6; }
-
-@media (max-width: 560px) {
-  .project-properties-backdrop { padding: 12px; }
-  .project-properties-dialog { max-height: calc(100dvh - 24px); }
-  .properties-header { padding: 18px; }
-  .properties-tabs { padding: 0 18px; gap: 14px; }
-  .properties-body { padding: 12px 18px 18px; }
-  .properties-error { margin: 10px 18px 0; }
-  .properties-footer { padding: 12px 18px 18px; }
-  .property-row { align-items: flex-start; flex-direction: column; gap: 8px; padding: 12px 0; }
-  .row-label { width: auto; }
-  .row-value { width: 100%; }
-  .tab-toolbar { align-items: flex-start; flex-direction: column; }
+@media (max-height: 500px) {
+  .project-edit-dialog { --edit-padding: 14px; }
+  .project-edit-header { padding-bottom: 10px; }
+  .project-edit-body { gap: 12px; }
+  .project-edit-footer { padding-top: 8px; }
 }
 </style>

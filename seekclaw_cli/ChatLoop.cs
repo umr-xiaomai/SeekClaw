@@ -2,17 +2,18 @@ using SeekClaw.Cli.Ui;
 using SeekClaw.Runtime;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
+using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Tools;
+using SeekClaw.Runtime.Workspaces;
 using System.Collections.Concurrent;
-using System.Text;
 
 namespace SeekClaw.Cli;
 
 /// <summary>Interactive REPL and one-shot chat entry points, wired to the live renderer.</summary>
-public sealed class ChatLoop (SeekClawRuntime runtime)
+public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride = false)
 {
     private static readonly SlashCommand[] ReplCommands =
     [
@@ -24,6 +25,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         new("/skills", "", "List available skills", SubmitsOnSelect: true),
         new("/doctor", "", "Run environment health diagnostics", SubmitsOnSelect: true),
         new("/clear", "", "Start a new session", SubmitsOnSelect: true),
+        new("/compact", "", "Compact the current session context", SubmitsOnSelect: true),
         new("/usage", "", "Token and latency statistics", SubmitsOnSelect: true),
         new("/session", "", "Current session info", SubmitsOnSelect: true),
         new("/goal", "[resume]", "Show or resume the persistent conversation goal", SubmitsOnSelect: false),
@@ -33,6 +35,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         new("/exit", "", "Leave SeekClaw", SubmitsOnSelect: true),
     ];
 
+    private bool _useRunModelOverride = useRunModelOverride;
     private CancellationTokenSource? _turnCts;
     private long _lastCancelPress;
     private volatile bool _exitRequested;
@@ -71,8 +74,8 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         using var renderer = new TerminalRenderer(
             runtime.Events,
             getModeText: GetModeDisplay,
-            getContextWindow: GetActiveContextWindow,
-            getActiveModel: GetActiveModelRef,
+            getContextWindow: () => GetActiveModel(session)?.Model.EffectiveContextWindow,
+            getActiveModel: () => GetActiveModel(session)?.Ref,
             getWorkingDirectory: () => runtime.Workspace.Root,
             palette: ResolvePalette(_themeSettings.Load() ?? CliTheme.Auto));
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -80,7 +83,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         Console.CancelKeyPress += onCancel;
         try
         {
-            var result = await runtime.Agent.RunTurnAsync(session, runtime.Workspace, prompt, cancel.Token);
+            var result = await RunChatTurnAsync(session, runtime.Workspace, prompt, cancel.Token).ConfigureAwait(false);
             if (result.Maintenance is { } maintenance)
                 await maintenance.ConfigureAwait(false);
             return result.Cancelled ? 130 : result.Error is null ? 0 : 1;
@@ -113,7 +116,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
             AgentTurnResult result;
             try
             {
-                result = await runtime.Agent.RunTurnAsync(session, runtime.Workspace, prompt, ct).ConfigureAwait(false);
+                result = await RunChatTurnAsync(session, runtime.Workspace, prompt, ct).ConfigureAwait(false);
                 if (result.Maintenance is { } maintenance)
                     await maintenance.ConfigureAwait(false);
             }
@@ -153,11 +156,12 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
     {
         var savedTheme = _themeSettings.Load();
         _theme = savedTheme ?? CliTheme.Auto;
+        InteractiveSessionState? sessionState = null;
         using var renderer = new TerminalRenderer(
             runtime.Events,
             getModeText: GetModeDisplay,
-            getContextWindow: GetActiveContextWindow,
-            getActiveModel: GetActiveModelRef,
+            getContextWindow: () => GetActiveModel(sessionState?.Session)?.Model.EffectiveContextWindow,
+            getActiveModel: () => GetActiveModel(sessionState?.Session)?.Ref,
             getWorkingDirectory: () => runtime.Workspace.Root,
             palette: ResolvePalette(_theme));
         if (savedTheme is null)
@@ -168,7 +172,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         }
 
         var session = ResolveSession(continueLast, resumeId);
-        var sessionState = new InteractiveSessionState(session);
+        sessionState = new InteractiveSessionState(session, runtime.Workspace);
         PrintBanner(renderer, session, continueLast || resumeId is not null);
         renderer.Flush();
         LoadHistory();
@@ -178,7 +182,8 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
             () => runtime.Workspace.Config?.Mode ?? runtime.ConfigStore.Config.Agent.Mode,
             renderer.SetInputFrame,
             renderer.SubmitInput,
-            getPalette: () => renderer.Palette);
+            getPalette: () => renderer.Palette,
+            handleViewportKey: renderer.HandleStreamReviewKey);
 
         var pendingApprovals = new ConcurrentDictionary<string, PendingCliApproval>(StringComparer.Ordinal);
         runtime.Approvals.SetHandler(async (request, ct) =>
@@ -286,7 +291,8 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
 
                 if (input.StartsWith('/') && !resumeGoal)
                 {
-                    var shouldExit = await HandleSlashCommandAsync(input, sessionState, renderer).ConfigureAwait(false);
+                    var shouldExit = await HandleSlashCommandAsync(input, sessionState, renderer,
+                        activeTurnTask is { IsCompleted: false }, ct).ConfigureAwait(false);
                     session = sessionState.Session;
                     if (shouldExit) break;
                     continue;
@@ -312,6 +318,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
                 var currentPrompt = resumeGoal ? "" : input;
                 var currentSession = session;
                 var currentWorkspace = runtime.Workspace;
+                var storageWorkspace = sessionState.StorageWorkspace;
                 var steering = new AgentSteeringQueue();
                 activeSteering = steering;
 
@@ -319,9 +326,9 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
                 {
                     try
                     {
-                        var result = await runtime.Agent.RunTurnAsync(
+                        var result = await RunChatTurnAsync(
                             currentSession, currentWorkspace, currentPrompt, currentCts.Token,
-                            steering: steering, resumeGoal: resumeGoal).ConfigureAwait(false);
+                            steering: steering, resumeGoal: resumeGoal, storageWorkspace: storageWorkspace).ConfigureAwait(false);
                         // Memory distillation runs after the turn is reported done; keep it
                         // inside the turn task so the next prompt sees fresh memory.
                         if (result.Maintenance is { } maintenance)
@@ -371,16 +378,60 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         AgentModeExtensions.Parse(runtime.Workspace.Config?.Mode ?? runtime.ConfigStore.Config.Agent.Mode)
             .ToDisplayString();
 
-    private string? GetActiveModelRef ()
+    private ModelInfo ResolveSessionModel (AgentSession? session)
     {
-        try { return runtime.Providers.ResolveActive(runtime.Workspace.Config).Ref; }
+        if (!_useRunModelOverride && session?.Header.ModelRef is { } reference)
+        {
+            return runtime.Models.Resolve(reference) is { Provider.Enabled: true } bound
+                ? bound
+                : throw new InvalidOperationException($"Session model '{reference}' is not configured or enabled.");
+        }
+        return runtime.Providers.ResolveActive(runtime.Workspace.Config);
+    }
+
+    private ModelInfo? GetActiveModel (AgentSession? session)
+    {
+        try { return ResolveSessionModel(session); }
         catch (Exception) { return null; }
     }
 
-    private int? GetActiveContextWindow ()
+    private Task<AgentTurnResult> RunChatTurnAsync (AgentSession session, WorkspaceInfo workspace, string prompt,
+        CancellationToken ct, AgentSteeringQueue? steering = null, bool resumeGoal = false, WorkspaceInfo? storageWorkspace = null)
     {
-        try { return runtime.Providers.ResolveActive(runtime.Workspace.Config).Model.EffectiveContextWindow; }
-        catch (Exception) { return null; }
+        return runtime.Agent.RunTurnAsync(session, workspace, prompt, ct,
+            steering: steering, pinSessionModel: !_useRunModelOverride, resumeGoal: resumeGoal, sessionStorageWorkspace: storageWorkspace);
+    }
+
+    private async Task SetSessionModelAsync (InteractiveSessionState sessionState, ModelInfo model,
+        TerminalRenderer renderer, bool turnRunning, CancellationToken ct)
+    {
+        var workspace = sessionState.StorageWorkspace;
+        var session = sessionState.Session;
+        var key = $"{session.FilePath}|{SeekClawDatabase.ScopeKey(workspace)}|{session.Header.Id}";
+        using var lease = turnRunning ? null : await runtime.Turns.TryAcquireAsync(key, ct).ConfigureAwait(false);
+        if (lease is null)
+        {
+            renderer.WriteLine("Wait for the current turn to finish before switching models.".Style(Ansi.Yellow));
+            return;
+        }
+
+        var latest = runtime.Sessions.Load(workspace, session.Header.Id)
+            ?? throw new InvalidOperationException($"Session '{session.Header.Id}' not found.");
+        var config = runtime.ConfigStore.Config;
+        var level = ModelCapabilityResolver.ResolveMainDefault(config, model.Provider, model.Model);
+        var updated = runtime.Sessions.UpdateMetadata(workspace, latest.Header.Id, modelRef: model.Ref, reasoningLevel: level);
+        latest.Header.ModelRef = updated.ModelRef;
+        latest.Header.ReasoningLevel = updated.ReasoningLevel;
+        latest.Header.HasStarted = updated.HasStarted;
+        sessionState.Session = latest;
+        _useRunModelOverride = false;
+        if (!updated.HasStarted)
+        {
+            config.Provider = model.Provider.Id;
+            config.Model = model.Model.Id;
+            runtime.ConfigStore.Save();
+        }
+        renderer.WriteLine($"model → {model.Ref}".Style(Ansi.Green));
     }
 
     private ConsoleCancelEventHandler CreateCancelHandler () => (_, e) =>
@@ -426,8 +477,51 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
             renderer.WriteLine(line);
     }
 
+    private async Task RunCompactionCommandAsync (InteractiveSessionState sessionState, TerminalRenderer renderer, bool turnRunning, CancellationToken ct)
+    {
+        if (turnRunning)
+        {
+            renderer.WriteLine("Wait for the current turn to finish before compacting context.".Style(Ansi.Yellow));
+            return;
+        }
+
+        using var compactionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var previousCts = _turnCts;
+        _turnCts = compactionCts;
+        try
+        {
+            var result = await runtime.Agent.CompactSessionAsync(sessionState.Session, runtime.Workspace, compactionCts.Token,
+                sessionStorageWorkspace: sessionState.StorageWorkspace).ConfigureAwait(false);
+            var (fallback, color) = result.Status switch
+            {
+                "compacted" => ("Context compacted.", Ansi.Green),
+                "noop" => ("No context compaction needed.", Ansi.Gray),
+                "busy" => ("The session is busy. Try again when it is idle.", Ansi.Yellow),
+                _ => ("Context compaction failed.", Ansi.Red),
+            };
+            var usage = result.InputTokens is { } input && result.SafeInputBudget is { } budget
+                ? $" ({input:N0}/{budget:N0} input tokens)"
+                : "";
+            var detail = string.IsNullOrWhiteSpace(result.Detail) ? fallback : result.Detail;
+            renderer.WriteLine((Ansi.StripControls(detail) + usage).Style(color));
+        }
+        catch (OperationCanceledException) when (compactionCts.IsCancellationRequested)
+        {
+            renderer.WriteLine("Context compaction cancelled.".Style(Ansi.Yellow));
+        }
+        catch (Exception ex)
+        {
+            renderer.WriteLine($"Context compaction failed: {Ansi.StripControls(ex.Message)}".Style(Ansi.Red));
+        }
+        finally
+        {
+            _turnCts = previousCts;
+        }
+    }
+
     /// <summary>Returns true when the REPL should exit.</summary>
-    private async Task<bool> HandleSlashCommandAsync (string input, InteractiveSessionState sessionState, TerminalRenderer renderer)
+    internal async Task<bool> HandleSlashCommandAsync (string input, InteractiveSessionState sessionState, TerminalRenderer renderer,
+        bool turnRunning, CancellationToken ct)
     {
         var session = sessionState.Session;
         var parts = input.Split(' ', 2, StringSplitOptions.TrimEntries);
@@ -446,37 +540,42 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
                 }
                 else
                 {
-                    CopyViaOsc52(last.Text);
+                    renderer.CopyToClipboard(last.Text);
                     renderer.WriteLine("copied last answer to clipboard.".Style(Ansi.Gray));
                 }
                 return false;
             }
 
             case "/clear" or "/new":
-                sessionState.Session = runtime.Sessions.Create(runtime.Workspace);
+                sessionState.StorageWorkspace = runtime.Workspace;
+                sessionState.Session = runtime.Sessions.Create(sessionState.StorageWorkspace);
                 renderer.WriteLine($"new session {sessionState.Session.Header.Id}".Style(Ansi.Gray));
+                return false;
+
+            case "/compact":
+                await RunCompactionCommandAsync(sessionState, renderer, turnRunning, ct).ConfigureAwait(false);
                 return false;
 
             case "/model":
                 if (parts.Length > 1 && parts[1].Length > 0)
                 {
-                    var model = runtime.Models.Resolve(parts[1]);
-                    if (model is null)
+                    if (runtime.Models.Resolve(parts[1]) is { Provider.Enabled: true } model)
                     {
-                        renderer.WriteLine($"unknown model: {parts[1]}".Style(Ansi.Red));
+                        try { await SetSessionModelAsync(sessionState, model, renderer, turnRunning, ct).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            renderer.WriteLine(Ansi.StripControls(ex.Message).Style(Ansi.Red));
+                        }
                     }
                     else
                     {
-                        runtime.ConfigStore.Config.Provider = model.Provider.Id;
-                        runtime.ConfigStore.Config.Model = model.Model.Id;
-                        runtime.ConfigStore.Save();
-                        renderer.WriteLine($"model → {model.Ref}".Style(Ansi.Green));
+                        renderer.WriteLine($"unknown model: {Ansi.StripControls(parts[1])}".Style(Ansi.Red));
                     }
                 }
                 else
                 {
-                    try { renderer.WriteLine($"active model: {runtime.Providers.ResolveActive(runtime.Workspace.Config).Ref}"); }
-                    catch (Exception ex) { renderer.WriteLine(ex.Message.Style(Ansi.Red)); }
+                    try { renderer.WriteLine($"active model: {ResolveSessionModel(session).Ref}"); }
+                    catch (Exception ex) { renderer.WriteLine(Ansi.StripControls(ex.Message).Style(Ansi.Red)); }
                 }
                 return false;
 
@@ -658,25 +757,20 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
                 renderer.WriteLine("/skills        list available skills".Style(Ansi.Dim));
                 renderer.WriteLine("/doctor        run runtime health diagnostics".Style(Ansi.Dim));
                 renderer.WriteLine("/clear         start a new session".Style(Ansi.Dim));
+                renderer.WriteLine("/compact       compact the current session context".Style(Ansi.Dim));
                 renderer.WriteLine("/usage         token/latency statistics".Style(Ansi.Dim));
                 renderer.WriteLine("/session       current session info".Style(Ansi.Dim));
                 renderer.WriteLine("/goal [resume] show or resume the conversation goal".Style(Ansi.Dim));
                 renderer.WriteLine("/copy          copy last assistant answer".Style(Ansi.Dim));
                 renderer.WriteLine("/print config  print configuration file path".Style(Ansi.Dim));
                 renderer.WriteLine("/exit          leave".Style(Ansi.Dim));
+                renderer.WriteLine("PgUp/PgDn      review the current reply · Esc returns to live".Style(Ansi.Dim));
                 return false;
 
             default:
                 renderer.WriteLine($"unknown command {parts[0]} — /help".Style(Ansi.Yellow));
                 return false;
         }
-    }
-
-    private static void CopyViaOsc52 (string text)
-    {
-        var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
-        Console.Out.Write($"\x1b]52;c;{payload}\x1b\\");
-        Console.Out.Flush();
     }
 
     private static bool IsExitCommand (string input) =>
@@ -705,8 +799,9 @@ public sealed class ChatLoop (SeekClawRuntime runtime)
         ToolApprovalRequest Request,
         TaskCompletionSource<ToolApprovalDecision> Completion);
 
-    private sealed class InteractiveSessionState (AgentSession session)
+    internal sealed class InteractiveSessionState (AgentSession session, WorkspaceInfo storageWorkspace)
     {
         public AgentSession Session { get; set; } = session;
+        public WorkspaceInfo StorageWorkspace { get; set; } = storageWorkspace;
     }
 }

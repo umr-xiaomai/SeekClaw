@@ -25,7 +25,11 @@ namespace SeekClaw.Runtime.Agents;
 /// report the turn as finished first and await it afterwards, so the terminal `done`
 /// signal never waits for memory maintenance.
 /// </summary>
-public sealed record AgentTurnResult(string Text, bool Cancelled, string? Error, Task? Maintenance = null);
+public sealed record AgentTurnResult(string Text, bool Cancelled, string? Error, Task? Maintenance = null)
+{
+    internal string? TitleReply { get; init; }
+    internal string? InvokedModelRef { get; init; }
+}
 
 /// <summary>
 /// The agent loop: compose prompt → stream model → execute tools → repeat,
@@ -52,7 +56,8 @@ public sealed partial class Agent(
     WorktreeManager? worktrees = null,
     SeekClaw.Runtime.Skills.SkillManager? skills = null,
     SessionGoalStore? goals = null,
-    IMcpManager? mcp = null)
+    IMcpManager? mcp = null,
+    CircuitBreaker? circuitBreaker = null)
 {
     public async Task<AgentTurnResult> RunTurnAsync(
         AgentSession session,
@@ -72,30 +77,8 @@ public sealed partial class Agent(
         WorkspaceInfo? sessionStorageWorkspace = null)
     {
         var sessionWorkspace = sessionStorageWorkspace ?? workspace;
-        using var turnLease = turns is null ? null : await turns.AcquireAsync(
-            session.FilePath + "|" + session.Scope + "|" + session.Header.Id, ct).ConfigureAwait(false);
-        // Load only after acquiring the lease: a scheduled turn may have updated the history while we waited.
-        if (turns is not null && sessionStore.Load(sessionWorkspace, session.Header.Id) is { } latest
-            && !ReferenceEquals(latest, session))
-        {
-            session.Messages.Clear();
-            session.Messages.AddRange(latest.Messages);
-            session.MessageIds.Clear();
-            session.MessageIds.AddRange(latest.MessageIds);
-            session.ContextCheckpoint = latest.ContextCheckpoint;
-            session.Header.NetworkEnabled &= latest.Header.NetworkEnabled;
-            session.Header.Title = latest.Header.Title;
-            session.Header.Archived = latest.Header.Archived;
-            session.Header.ReasoningLevel = latest.Header.ReasoningLevel;
-            session.Header.ModelRef = latest.Header.ModelRef;
-            session.Header.LlmRounds = latest.Header.LlmRounds;
-            session.Header.ExecutionSteps = latest.Header.ExecutionSteps;
-            session.Header.InputTokens = latest.Header.InputTokens;
-            session.Header.TotalInputTokens = latest.Header.TotalInputTokens;
-            session.Header.CachedInputTokens = latest.Header.CachedInputTokens;
-            session.Header.OutputTokens = latest.Header.OutputTokens;
-            session.Header.OutputElapsedMs = latest.Header.OutputElapsedMs;
-        }
+        using var turnLease = turns is null ? null : await turns.AcquireAsync(SessionTurnKey(session), ct).ConfigureAwait(false);
+        ReloadSessionForTurn(session, sessionWorkspace);
         using var executionLease = worktrees is null ? null
             : await worktrees.AcquireExecutionAsync(workspace.Root, session.Header.Id, ct).ConfigureAwait(false);
         workspace = worktrees?.Resolve(workspace, session.Header.Id) ?? workspace;
@@ -113,10 +96,11 @@ public sealed partial class Agent(
         goal?.Start(resumeGoal);
         events.Publish(new TurnStartedEvent(session.Header.Id, userInput));
         var userMessage = resumeGoal
-            ? ChatMessage.User(">>> [System Directive: The user resumed the stored conversation goal. Continue from the saved progress.]")
-            : ChatMessage.User(userInput, images);
+            ? ChatMessage.User(">>> [System Directive: The user resumed the stored conversation goal. Continue from the saved progress.]",
+                images: null, startsTurn: true)
+            : ChatMessage.User(userInput, images, startsTurn: true);
         // Everything appended from here on belongs to this turn; earlier entries are history.
-        sessionStore.Append(session, userMessage);
+        sessionStore.Append(session, userMessage, suggestInputTitle: !resumeGoal);
         var turnMessageIndex = session.Messages.Count - 1;
         var turnInstructions = new HashSet<ChatMessage> { userMessage };
 
@@ -124,13 +108,34 @@ public sealed partial class Agent(
         var repairAttempts = 0;
         string? lastFailedVerifySignature = null;
         var finalText = "";
+        string? titleReply = null;
         var error = (string?)null;
         var cancelled = false;
         var reachedMaxSteps = false;
         var commandLoop = new CommandLoopGuard();
         var step = 0;
         Task? maintenance = null;
-        string? firstTurnModelRef = null;
+        string? invokedModelRef = null;
+        var bindingChecked = false;
+
+        void PinFirstAnswer(ModelInfo? pinnedModel, ModelInfo model, ReasoningLevel requested, LlmCompletion completion)
+        {
+            if (!pinSessionModel || pinnedModel is not null || bindingChecked || completion.ErrorMessage is not null
+                || completion.FinishReason is "error" or "cancelled" or "incomplete")
+                return;
+
+            // Preserve the local Ultra selection independently of its provider effort.
+            var selection = requested == ReasoningLevel.Ultra
+                ? requested
+                : ReasoningLevelAdapter.Normalize(model.Provider, model.Model, requested);
+            var header = sessionStore.UpdateMetadata(sessionWorkspace, session.Header.Id,
+                modelRef: model.Ref, reasoningLevel: selection, setModelRefIfMissing: true,
+                setReasoningLevelOnlyWhenBinding: true);
+            session.Header.ModelRef = header.ModelRef;
+            session.Header.ReasoningLevel = header.ReasoningLevel;
+            session.Header.HasStarted = header.HasStarted;
+            bindingChecked = true;
+        }
 
         try
         {
@@ -139,14 +144,18 @@ public sealed partial class Agent(
                 await mcp.PrepareAsync(sessionWorkspace, ct).ConfigureAwait(false);
                 mcp.BeginTurn(session.Header.Id);
             }
-            ModelInfo? pinnedModel = null;
-            if (pinSessionModel)
+            var pinnedModel = subAgentScope?.PinnedModel;
+            if (pinSessionModel && pinnedModel is null)
             {
                 if (session.Header.ModelRef is null && session.Messages.LastOrDefault(message =>
-                        message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.ModelRef))?.ModelRef is { } historicalRef)
+                        message.Role == ChatRole.Assistant && message.ErrorMessage is null
+                        && message.FinishReason is not ("error" or "cancelled" or "incomplete")
+                        && !string.IsNullOrWhiteSpace(message.ModelRef))?.ModelRef is { } historicalRef)
                 {
-                    session.Header.ModelRef = sessionStore.UpdateMetadata(sessionWorkspace, session.Header.Id,
-                        modelRef: historicalRef, setModelRefIfMissing: true).ModelRef;
+                    var header = sessionStore.UpdateMetadata(sessionWorkspace, session.Header.Id,
+                        modelRef: historicalRef, setModelRefIfMissing: true);
+                    session.Header.ModelRef = header.ModelRef;
+                    session.Header.ReasoningLevel = header.ReasoningLevel;
                 }
                 if (session.Header.ModelRef is { } modelRef)
                 {
@@ -163,8 +172,7 @@ public sealed partial class Agent(
             // not cut short by their own repair loop.
             var maxSteps = agentConfig.MaxSteps + Math.Clamp(agentConfig.MaxRepairAttempts, 0, 128);
             var maxTotalSteps = Math.Max(maxSteps, agentConfig.MaxTotalSteps);
-            var lastCompactedCount = 0;
-            var pendingContextCompaction = false;
+            var contextState = new TurnContextState(sessionStore.ReadModelContext(session));
             var isContinuation = false;
             var truncatedSteps = 0;
             var preambleNudges = 0;
@@ -172,8 +180,15 @@ public sealed partial class Agent(
             string? lastRepeatToolArgs = null;
             var consecutiveRepeatToolCount = 0;
             ModelInfo? activeModel = null;
-            string? activeSystemPrompt = null;
             bool activeRequiresVision = false;
+            var isChild = subAgentScope is { Depth: > 0 };
+            // Capture the user's selection once. Failover changes the wire mapping and the
+            // eligible delegation targets, not the orchestration mode of an ongoing turn.
+            ReasoningLevel? turnSelection = reasoningLevel;
+            if (isChild)
+                turnSelection = null;
+            else if (pinSessionModel && session.Header.ModelRef is not null)
+                turnSelection ??= session.Header.ReasoningLevel;
             events.Publish(new WorkflowEvent(0, "start", "开始任务"));
             while (true)
             {
@@ -224,45 +239,25 @@ public sealed partial class Agent(
                     : providerManager.ResolveActive(workspace.Config));
                 if (turnHasImages && !model.Capabilities.Vision)
                     throw new LlmException($"Session model '{model.Ref}' does not support image understanding.", retryable: false);
+                if (!isChild)
+                    turnSelection ??= ModelCapabilityResolver.ResolveMainDefault(configStore.Config, model.Provider, model.Model);
                 var requiresVision = turnHasImages && model.Model.Capabilities.Vision;
                 var effectiveNetworkEnabled = session.Header.NetworkEnabled && agentConfig.NetworkEnabled;
-                var tools = ActiveTools(workspace, model, effectiveNetworkEnabled, session.Header.Id);
-                if (finalizingGoal)
-                    tools = [];
-                else if (goal is null)
-                    tools = tools.Where(tool => tool.Name != GoalTool.ToolName).ToList();
-                if (askUser is null)
-                    tools = tools.Where(tool => tool.Name != Tools.Builtin.AskUserTool.ToolName).ToList();
-                var systemPrompt = await ComposeSystemPromptAsync(
-                    workspace, model, tools, effectiveNetworkEnabled, ct).ConfigureAwait(false);
-                systemPrompt = goal?.SupplementPrompt(systemPrompt) ?? systemPrompt;
-
                 activeModel = model;
-                activeSystemPrompt = systemPrompt;
                 activeRequiresVision = requiresVision;
-                var source = BuildModelHistory(session, requiresVision, turnInstructions);
-                if (agentConfig.EnableContextCompaction
-                    && session.Messages.Count != lastCompactedCount
-                    && source.Sum(ContextPlanner.EstimateTokens) > ContextPlanner.WindowBudget(model.Model, systemPrompt))
-                {
-                    var previouslyCovered = session.ContextCheckpoint?.CoveredMessageCount ?? 0;
-                    source = await CompactContextAsync(session, workspace, model, systemPrompt, source,
-                        turnInstructions, step, ct).ConfigureAwait(false);
-                    pendingContextCompaction |= session.ContextCheckpoint?.CoveredMessageCount > previouslyCovered;
-                    lastCompactedCount = session.Messages.Count;
-                }
-                var history = ContextPlanner.FitToWindow(source, model.Model, systemPrompt, turnInstructions);
 
                 events.Publish(new StatusEvent("Thinking"));
                 PublishWorkflow(step, "think", "思考");
                 if (step == 1 && userMessage.Images is { Count: > 0 })
                     foreach (var image in userMessage.Images)
                         events.Publish(new ImageViewedEvent(image.Id, image.Name, image.MediaType));
-                events.Publish(new ModelInvocationStartedEvent(model.Provider.Id, model.Model.Id, step));
 
-                var (completion, invokedModel, streamFailure) = await StreamOnceAsync(
-                    model, workspace, systemPrompt, history, tools,
-                    reasoningLevel ?? agentConfig.ReasoningLevel, requiresVision, ct, pinnedModel, turnInstructions).ConfigureAwait(false);
+                var (completion, invokedModel, streamFailure, tools, invokedSelection) = await StreamOnceAsync(
+                    model, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
+                    turnSelection ?? ReasoningLevel.Auto, requiresVision, allowTools: !finalizingGoal,
+                    includeGoalTool: goal is not null, includeAskUser: askUser is not null,
+                    goal is null ? null : goal.SupplementPrompt, ct, pinnedModel, turnInstructions).ConfigureAwait(false);
+                invokedModelRef = invokedModel.Ref;
                 if (streamFailure is { Retryable: true })
                 {
                     goal?.Refresh();
@@ -288,15 +283,14 @@ public sealed partial class Agent(
                     FinishReason = completion.FinishReason,
                     ErrorMessage = completion.ErrorMessage,
                     ToolCalls = completion.ToolCalls.Count > 0 ? completion.ToolCalls : null,
-                    ContextCompacted = pendingContextCompaction,
+                    ContextCompacted = contextState.PendingCompaction,
                     ViewedImages = step == 1
                         ? userMessage.Images?.Select(image => new ChatImageReference(image.Id, image.Name)).ToList()
                         : null,
                 };
                 sessionStore.Append(session, assistant);
-                pendingContextCompaction = false;
-                if (completion.ErrorMessage is null && completion.FinishReason is not ("cancelled" or "incomplete"))
-                    firstTurnModelRef = invokedModel.Ref;
+                contextState.PendingCompaction = false;
+                PinFirstAnswer(pinnedModel, invokedModel, invokedSelection, completion);
                 if (completion.ErrorMessage is { } completionError)
                 {
                     finalText = isContinuation ? finalText + completion.Text : completion.Text;
@@ -354,7 +348,7 @@ public sealed partial class Agent(
                         PublishWorkflow(step, "tool", questionCall.Name);
                         try
                         {
-                            var answer = await ExecuteToolAsync(questionCall, workspace, sessionWorkspace, model,
+                            var answer = await ExecuteToolAsync(questionCall, workspace, sessionWorkspace, invokedModel, invokedSelection,
                                 session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools).ConfigureAwait(false);
                             sessionStore.Append(session, answer.Message);
                             if (answer.Message.ToolSuccess)
@@ -405,7 +399,7 @@ public sealed partial class Agent(
                             {
                                 foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
                                 var batchResults = await Task.WhenAll(readOnlyBatch.Select(c =>
-                                    ExecuteToolAsync(c, workspace, sessionWorkspace, model, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools))).ConfigureAwait(false);
+                                    ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools))).ConfigureAwait(false);
                                 for (var i = 0; i < batchResults.Length; i++)
                                 {
                                     var result = batchResults[i];
@@ -427,7 +421,7 @@ public sealed partial class Agent(
                             PublishWorkflow(step, "tool", call.Name);
                             var started = Stopwatch.GetTimestamp();
                             var singleResult = await ExecuteToolAsync(
-                                preparedCall, workspace, sessionWorkspace, model, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools).ConfigureAwait(false);
+                                preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools).ConfigureAwait(false);
                             var elapsed = Stopwatch.GetElapsedTime(started);
                             mutated |= singleResult.ToolMutated;
                             var singleMessage = AppendRepeatToolReminderIfNeeded(
@@ -445,7 +439,7 @@ public sealed partial class Agent(
                     {
                         foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
                         var batchResults = await Task.WhenAll(readOnlyBatch.Select(c =>
-                            ExecuteToolAsync(c, workspace, sessionWorkspace, model, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools))).ConfigureAwait(false);
+                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools))).ConfigureAwait(false);
                         for (var i = 0; i < batchResults.Length; i++)
                         {
                             var result = batchResults[i];
@@ -509,13 +503,13 @@ public sealed partial class Agent(
                     {
                         var continuationNote = ChatMessage.User(
                             ">>> [output truncated] [System Directive: 上一轮输出因达到单次长度上限被截断，且没有产出正文内容。请直接给出最终回答或调用工具开始执行，不要再进行长篇思考。]");
-                        sessionStore.Append(session, continuationNote);
+                        sessionStore.Append(session, continuationNote, suggestInputTitle: false);
                     }
                     else
                     {
                         var continuationNote = ChatMessage.User(
                             ">>> [output truncated] [System Directive: 你的上一轮输出因达到模型单次 Output Token 长度上限被截断。请紧接着截断处的最后一个字符继续往下写，严禁重复前文已经写出的内容。]");
-                        sessionStore.Append(session, continuationNote);
+                        sessionStore.Append(session, continuationNote, suggestInputTitle: false);
                     }
 
                     isContinuation = true;
@@ -538,7 +532,7 @@ public sealed partial class Agent(
                     preambleNudges++;
                     var nudgeDirective = ChatMessage.User(
                         ">>> [System Directive: 你刚才说明了将要执行的操作，但尚未调用任何工具。如果你正要为用户执行该操作，请立即调用相应工具（如 write_file、edit_file 等）开始执行；如果你是在提供方案等待用户确认，请忽略本提示并等待用户回复。 / You stated an action without calling tools. If you are executing the requested change, please invoke the relevant tool now; if you are awaiting confirmation, ignore this and wait for the user.]");
-                    sessionStore.Append(session, nudgeDirective);
+                    sessionStore.Append(session, nudgeDirective, suggestInputTitle: false);
                     events.Publish(new StatusEvent("Auto-executing promised actions..."));
                     PublishWorkflow(step, "tool", "自动执行工具");
                     PublishSteering(guidance);
@@ -567,7 +561,7 @@ public sealed partial class Agent(
                             else
                             {
                                 repairAttempts++;
-                                sessionStore.Append(session, ChatMessage.User(repairMessage));
+                                sessionStore.Append(session, ChatMessage.User(repairMessage), suggestInputTitle: false);
                                 continue;
                             }
                         }
@@ -585,12 +579,16 @@ public sealed partial class Agent(
                 if (goal?.HasCompletionRequest != true && goal?.ContinueAfterAnswer() == true)
                 {
                     sessionStore.Append(session, ChatMessage.User(
-                        ">>> [System Directive: The goal still needs work. Execute the next step, record verified completion or save a concrete blocker.]"));
+                        ">>> [System Directive: The goal still needs work. Execute the next step, record verified completion or save a concrete blocker.]"),
+                        suggestInputTitle: false);
                     continue;
                 }
                 if (steering is not null && !steering.TryCompleteIfEmpty()) continue;
                 ct.ThrowIfCancellationRequested();
                 goal?.CompleteRequestedGoal();
+                if (completion.FinishReason is not ("cancelled" or "content_filter")
+                    && !string.IsNullOrWhiteSpace(completion.Text))
+                    titleReply = finalText;
                 break;
             }
             if (reachedMaxSteps && goal?.IsPaused != true && error is null && !cancelled)
@@ -602,7 +600,7 @@ public sealed partial class Agent(
                 // Graceful wrap-up: if the turn ended after executing tools, allow the model one final
                 // completion with tools disabled so it can summarize completed work and remaining tasks
                 // instead of leaving the conversation stranded on a tool result.
-                if (activeModel is not null && activeSystemPrompt is not null)
+                if (activeModel is not null)
                 {
                     try
                     {
@@ -611,16 +609,14 @@ public sealed partial class Agent(
                         events.Publish(new StatusEvent("Summarizing progress", "已达到最大步数上限，正在总结当前执行成果..."));
                         var wrapUpNotice = ChatMessage.User(
                             $">>> [System Directive: 本回合执行已达到允许的最大步数上限（{maxSteps} 步）。已禁用工具调用。请根据前面执行的所有操作与工具结果，详细总结你已经完成的改动、当前系统状态以及尚未完成的事项。]");
-                        sessionStore.Append(session, wrapUpNotice);
+                        sessionStore.Append(session, wrapUpNotice, suggestInputTitle: false);
 
-                        var source = BuildModelHistory(session, activeRequiresVision, turnInstructions);
-                        var history = ContextPlanner.FitToWindow(source, activeModel.Model, activeSystemPrompt, turnInstructions);
-                        var (finalCompletion, wrapUpModel, _) = await StreamOnceAsync(
-                            activeModel, workspace, activeSystemPrompt, history, [],
-                            reasoningLevel ?? agentConfig.ReasoningLevel, activeRequiresVision, ct, pinnedModel, turnInstructions).ConfigureAwait(false);
-                        if (finalCompletion.ErrorMessage is null && finalCompletion.FinishReason is not ("cancelled" or "incomplete"))
-                            firstTurnModelRef = wrapUpModel.Ref;
-
+                        var (finalCompletion, wrapUpModel, _, _, wrapUpSelection) = await StreamOnceAsync(
+                            activeModel, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
+                            turnSelection ?? ReasoningLevel.Auto, activeRequiresVision, allowTools: false,
+                            includeGoalTool: false, includeAskUser: false, goal is null ? null : goal.SupplementPrompt,
+                            ct, pinnedModel, turnInstructions).ConfigureAwait(false);
+                        invokedModelRef = wrapUpModel.Ref;
                         var assistantSummary = new ChatMessage
                         {
                             Role = ChatRole.Assistant,
@@ -630,9 +626,10 @@ public sealed partial class Agent(
                             ModelRef = wrapUpModel.Ref,
                             FinishReason = finalCompletion.FinishReason,
                             ErrorMessage = finalCompletion.ErrorMessage,
-                            ContextCompacted = pendingContextCompaction,
+                            ContextCompacted = contextState.PendingCompaction,
                         };
                         sessionStore.Append(session, assistantSummary);
+                        PinFirstAnswer(pinnedModel, wrapUpModel, wrapUpSelection, finalCompletion);
                         ct.ThrowIfCancellationRequested();
                         error = finalCompletion.ErrorMessage;
                         if (error is not null) events.Publish(new ErrorEvent("LLM request failed", error));
@@ -642,7 +639,7 @@ public sealed partial class Agent(
                             if (error is null) events.Publish(new AssistantMessageCompletedEvent(finalCompletion.Text));
                         }
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (ex is not (OperationCanceledException or ContextRequestRejected))
                     {
                         if (string.IsNullOrWhiteSpace(finalText))
                         {
@@ -651,14 +648,6 @@ public sealed partial class Agent(
                         }
                     }
                 }
-            }
-
-            if (pinSessionModel && pinnedModel is null && firstTurnModelRef is not null)
-            {
-                // Keep the first turn's routing intact, including failover. Save the model
-                // that answered without overwriting an explicit update made during the turn.
-                session.Header.ModelRef = sessionStore.UpdateMetadata(sessionWorkspace, session.Header.Id,
-                    modelRef: firstTurnModelRef, setModelRefIfMissing: true).ModelRef;
             }
 
             if (captureCrossSessionMemory
@@ -710,7 +699,42 @@ public sealed partial class Agent(
             PublishSteering(AppendSteering(session, steering, turnInstructions, goal));
         steering?.Complete();
         events.Publish(new TurnCompletedEvent(session.Header.Id, cancelled, error));
-        return new AgentTurnResult(finalText, cancelled, error, maintenance);
+        return new AgentTurnResult(finalText, cancelled, error, maintenance)
+        {
+            TitleReply = !paused && !cancelled && error is null ? titleReply : null,
+            InvokedModelRef = invokedModelRef,
+        };
+    }
+
+    private static string SessionTurnKey(AgentSession session) =>
+        session.FilePath + "|" + session.Scope + "|" + session.Header.Id;
+
+    private void ReloadSessionForTurn(AgentSession session, WorkspaceInfo sessionWorkspace)
+    {
+        // Load only after acquiring the lease: a scheduled turn may have updated the history while we waited.
+        if (turns is not null && sessionStore.Load(sessionWorkspace, session.Header.Id) is { } latest
+            && !ReferenceEquals(latest, session))
+        {
+            session.Messages.Clear();
+            session.Messages.AddRange(latest.Messages);
+            session.MessageIds.Clear();
+            session.MessageIds.AddRange(latest.MessageIds);
+            session.ContextCheckpoint = latest.ContextCheckpoint;
+            session.Header.NetworkEnabled &= latest.Header.NetworkEnabled;
+            session.Header.Title = latest.Header.Title;
+            session.Header.TitleSource = latest.Header.TitleSource;
+            session.Header.Archived = latest.Header.Archived;
+            session.Header.HasStarted = latest.Header.HasStarted;
+            session.Header.ReasoningLevel = latest.Header.ReasoningLevel;
+            session.Header.ModelRef = latest.Header.ModelRef;
+            session.Header.LlmRounds = latest.Header.LlmRounds;
+            session.Header.ExecutionSteps = latest.Header.ExecutionSteps;
+            session.Header.InputTokens = latest.Header.InputTokens;
+            session.Header.TotalInputTokens = latest.Header.TotalInputTokens;
+            session.Header.CachedInputTokens = latest.Header.CachedInputTokens;
+            session.Header.OutputTokens = latest.Header.OutputTokens;
+            session.Header.OutputElapsedMs = latest.Header.OutputElapsedMs;
+        }
     }
 
     private void SkipToolCall(AgentSession session, ToolCallRequest call, string reason)
@@ -736,7 +760,7 @@ public sealed partial class Agent(
         if (messages.Count > 0) goal?.WithdrawCompletion();
         foreach (var message in messages)
         {
-            sessionStore.Append(session, message);
+            sessionStore.Append(session, message, suggestInputTitle: false);
             turnInstructions.Add(message);
         }
         return messages;

@@ -31,6 +31,10 @@ public sealed class ToolContext
     public string Owner { get; init; } = "";
     /// <summary>Sub-agent recursion depth (0 for top-level orchestrator agent).</summary>
     public int SubAgentDepth { get; init; } = 0;
+    /// <summary>The concrete provider and model that produced this tool call, after request routing.</summary>
+    public ModelInfo? InvokedModel { get; init; }
+    /// <summary>The parent turn's internal selection captured before routing or provider request mapping.</summary>
+    public ReasoningLevel ReasoningSelection { get; init; } = ReasoningLevel.Auto;
     /// <summary>Approval gate inherited by nested tool executions and sub-agents.</summary>
     public IToolApprovalGate? ApprovalGate { get; init; }
 

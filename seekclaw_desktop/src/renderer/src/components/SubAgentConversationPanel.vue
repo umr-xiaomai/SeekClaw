@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ArrowLeft, Bot, Check, ChevronRight, CircleAlert, LoaderCircle, X } from '@lucide/vue'
+import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
+import { ArrowLeft, Bot, Check, ChevronRight, CircleAlert, LoaderCircle } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import { formatModelName, formatRelativeTime } from '../app-helpers'
@@ -36,7 +37,8 @@ const emit = defineEmits<{
 
 const viewMode = ref<'detail' | 'list'>('detail')
 const snapshot = shallowRef(emptySubAgentConversation())
-const panelRef = ref<HTMLElement | null>(null)
+const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
+const panelRef = computed(() => panelShell.value?.element)
 const scroller = ref<HTMLElement | null>(null)
 const followOutput = ref(true)
 const resizing = ref(false)
@@ -224,40 +226,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <aside
-    ref="panelRef"
+  <WorkspaceSidePanel
+    ref="panelShell"
     class="subagent-conversation-panel"
     :class="{ 'is-resizing': resizing }"
     :style="panelStyle"
-    aria-label="子智能体工作过程"
+    aria-label="子智能体会话"
+    close-label="关闭子智能体"
+    resize-label="调整子智能体面板宽度"
+    @close="emit('close')"
+    @resize-start="startResize"
+    @resize-reset="resetPanelWidth"
   >
-    <div
-      class="subagent-panel-resize-handle"
-      role="separator"
-      aria-label="调整子智能体面板宽度"
-      aria-orientation="vertical"
-      @pointerdown="startResize"
-      @dblclick="resetPanelWidth"
-    />
-
-    <div class="subagent-tab-strip">
-      <div class="subagent-tab-pill">
-        <span class="subagent-tab-main">
-          <Bot :size="15" class="subagent-tab-icon" aria-hidden="true" />
-          <span class="subagent-tab-label">子智能体</span>
-        </span>
-        <button
-          type="button"
-          class="subagent-tab-close"
-          title="关闭子智能体"
-          aria-label="关闭子智能体"
-          @click.stop="emit('close')"
-        >
-          <X :size="13" aria-hidden="true" />
-        </button>
-      </div>
-    </div>
-
+    <template #header>
+      <Bot :size="15" class="subagent-tab-icon" aria-hidden="true" />
+      <h2>子智能体</h2>
+    </template>
     <template v-if="viewMode === 'list'">
       <div class="subagent-overview-scroll">
         <section class="subagent-overview-section" aria-label="已开启的子代理">
@@ -408,25 +392,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </template>
-  </aside>
+  </WorkspaceSidePanel>
 </template>
 
 <style scoped>
-.subagent-conversation-panel {
-  position: relative;
-  z-index: 6;
-  display: flex;
-  flex: 0 0 auto;
-  width: min(var(--subagent-panel-width, 520px), 100%);
-  min-width: 0;
-  height: 100%;
-  flex-direction: column;
-  overflow: hidden;
-  border-left: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  container-type: inline-size;
-}
+.subagent-conversation-panel { --workspace-panel-width: var(--subagent-panel-width, 520px); }
 
 .subagent-conversation-panel.is-resizing,
 .subagent-conversation-panel.is-resizing * {
@@ -434,103 +404,7 @@ onBeforeUnmount(() => {
   transition: none !important;
 }
 
-.subagent-panel-resize-handle {
-  position: absolute;
-  z-index: 10;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 8px;
-  cursor: col-resize;
-}
-
-.subagent-panel-resize-handle::after {
-  position: absolute;
-  top: 50%;
-  left: 2px;
-  width: 2px;
-  height: 34px;
-  content: '';
-  background: var(--border-strong);
-  border-radius: 2px;
-  opacity: 0;
-  transform: translateY(-50%);
-  transition: opacity 140ms ease, background-color 140ms ease;
-}
-
-.subagent-panel-resize-handle:hover::after,
-.subagent-conversation-panel.is-resizing .subagent-panel-resize-handle::after {
-  background: var(--accent);
-  opacity: 1;
-}
-
-.subagent-tab-strip {
-  display: flex;
-  flex: none;
-  align-items: center;
-  min-height: 48px;
-  padding: 7px 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.subagent-tab-pill {
-  display: inline-flex;
-  align-items: center;
-  min-width: 176px;
-  max-width: min(240px, 100%);
-  height: 32px;
-  padding: 0 4px 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--bg);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-  color: var(--text);
-}
-
-.subagent-tab-main {
-  display: inline-flex;
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  align-items: center;
-  gap: 7px;
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 500;
-  user-select: none;
-}
-
-.subagent-tab-icon {
-  flex: none;
-  color: var(--text-secondary);
-}
-
-.subagent-tab-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.subagent-tab-close {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
-}
-
-.subagent-tab-close:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
+.subagent-tab-icon { flex: none; color: var(--text-secondary); }
 
 .subagent-detail-header {
   display: flex;
@@ -851,17 +725,6 @@ onBeforeUnmount(() => {
   .subagent-fallback-chevron {
     animation: none;
     transition: none;
-  }
-}
-
-@media (max-width: 760px) {
-  .subagent-conversation-panel {
-    position: absolute;
-    inset: 0 0 0 auto;
-    width: min(100%, 480px);
-    max-width: 100%;
-    z-index: 35;
-    box-shadow: -12px 0 30px #00000014;
   }
 }
 

@@ -20,7 +20,7 @@ public sealed class InvokeSubAgentTool(
         ("name", ToolSchema.String("Optional short display name for the sub-agent (e.g. 'Demo explainer')"), false),
         ("inherit_context", ToolSchema.Boolean("Include selected parent requirements and relevant results; defaults to true"), false),
         ("context", ToolSchema.String("Optional concise background to include with the delegated task"), false),
-        ("model", ToolSchema.String("Optional model override in 'provider/model' format (e.g. 'openai/gpt-4o-mini'). Omit to use the active or default model."), false)
+        ("model", ToolSchema.String("Optional model override in 'provider/model' format (e.g. 'openai/gpt-4o-mini'). Omit to use the model that requested delegation."), false)
     );
 
     public override async Task<ToolResult> ExecuteAsync(
@@ -54,6 +54,7 @@ public sealed class InvokeSubAgentTool(
         }
 
         var summary = $"SubAgent [{role}] completed ({result.Elapsed.TotalSeconds:0.1}s)";
+        if (result.ModelRef is { } modelRef) summary += $" using {modelRef}";
         return ToolResult.Ok(result.Output, summary: summary);
     }
 }

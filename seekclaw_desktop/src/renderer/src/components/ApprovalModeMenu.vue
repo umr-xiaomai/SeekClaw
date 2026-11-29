@@ -52,7 +52,7 @@ const options: ModeOption[] = [
     id: 'full',
     title: '完全访问权限',
     shortLabel: '完全访问',
-    description: '不受限制地访问网络和电脑上的任何文件',
+    description: '自由地访问网络和电脑上的任何内容',
     icon: ShieldAlert
   }
 ]
@@ -166,15 +166,16 @@ onBeforeUnmount(removeListeners)
       `mode-${normalizedMode}`,
       { open, disabled }
     ]" :disabled="disabled" aria-haspopup="dialog" :aria-expanded="open"
-      :title="`操作批准模式：${currentOption.title} - ${currentOption.description}`" @click="toggle" @keydown="handleKeydown">
+      :title="`操作批准模式：${currentOption.title} - ${currentOption.description}`"
+      :aria-label="`操作批准模式：${currentOption.title}`" @click="toggle" @keydown="handleKeydown">
       <component :is="currentOption.icon" :size="15" class="pill-icon" />
       <span class="pill-label">{{ currentOption.shortLabel }}</span>
     </button>
 
     <Teleport to="body">
       <Transition name="select-popover">
-        <section v-if="open" ref="menu" class="approval-popover-card" :data-placement="placedAbove ? 'above' : 'below'" role="dialog" aria-label="选择操作批准模式"
-          :style="menuStyle" @keydown="handleKeydown">
+        <section v-if="open" ref="menu" class="approval-popover-card" :data-placement="placedAbove ? 'above' : 'below'"
+          role="dialog" aria-label="选择操作批准模式" :style="menuStyle" @keydown="handleKeydown">
           <header class="approval-popover-header">
             <span class="approval-header-title">应如何批准 SeekClaw 操作？</span>
             <a href="https://seekclaw.hoilai.com/doc/daemon/#agent-mode" target="_blank" rel="noopener noreferrer"
@@ -221,8 +222,8 @@ onBeforeUnmount(removeListeners)
   height: 28px;
   padding: 0 8px;
   font-size: 13px;
-  font-weight: 500;
-  border-radius: var(--radius-control);
+  font-weight: 400;
+  border-radius: 999px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -277,16 +278,29 @@ onBeforeUnmount(removeListeners)
   transform: rotate(180deg);
 }
 
-/* Popover Card (Codex Style) */
+@container chat-composer (max-width: 340px) {
+  .pill-label {
+    display: none;
+  }
+
+  .composer-approval-pill {
+    padding-inline: 6px;
+  }
+}
+
+/* Approval options */
 .approval-popover-card {
   position: fixed;
   z-index: 1000;
   box-sizing: border-box;
   padding: 6px;
-  border-radius: var(--radius-popover);
-  border: 1px solid var(--border);
-  background: var(--surface-raised);
-  box-shadow: var(--popover-shadow);
+  max-height: 68dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--chat-popover-edge);
+  border-radius: 14px;
+  background: var(--chat-popover-bg);
+  box-shadow: var(--chat-popover-shadow);
 }
 
 .approval-popover-header {
@@ -295,7 +309,6 @@ onBeforeUnmount(removeListeners)
   justify-content: space-between;
   gap: 10px;
   padding: 7px 8px 9px;
-  border-bottom: 1px solid var(--border);
 }
 
 .approval-header-title {
@@ -406,6 +419,7 @@ onBeforeUnmount(removeListeners)
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   .composer-approval-pill,
   .approval-option-item,
   .approval-learn-more {

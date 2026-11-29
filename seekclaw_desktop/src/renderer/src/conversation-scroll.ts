@@ -29,6 +29,16 @@ export function createConversationScroller(options: ConversationScrollOptions) {
     resolve?.()
   }
 
+  function applyBottomScroll(animate: boolean, force: boolean): void {
+    if (disposed || (!force && !options.shouldFollow())) return
+    const element = options.element()
+    element?.scrollTo({ top: element.scrollHeight, behavior: animate ? 'smooth' : 'instant' })
+  }
+
+  function maintainBottomOnResize(): void {
+    applyBottomScroll(false, false)
+  }
+
   function scrollToBottom(animate = false, force = false): Promise<void> {
     if (disposed) return Promise.resolve()
     forced ||= force
@@ -40,10 +50,7 @@ export function createConversationScroller(options: ConversationScrollOptions) {
       if (disposed) return
       frame = options.requestFrame(() => {
         frame = undefined
-        const element = options.element()
-        if (element && (forced || options.shouldFollow())) {
-          element.scrollTo({ top: element.scrollHeight, behavior: smooth ? 'smooth' : 'instant' })
-        }
+        applyBottomScroll(smooth, forced)
         finish()
       })
     })
@@ -56,5 +63,5 @@ export function createConversationScroller(options: ConversationScrollOptions) {
     finish()
   }
 
-  return { scrollToBottom, dispose }
+  return { scrollToBottom, maintainBottomOnResize, dispose }
 }

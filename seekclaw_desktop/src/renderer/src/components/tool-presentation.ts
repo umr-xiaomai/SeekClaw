@@ -1,5 +1,5 @@
 import type { ToolActivity } from '../types'
-import { countDiffLines } from '../diff-parser'
+import { countDiffLines, parseUnifiedDiff } from '../diff-parser'
 
 type ToolKind = 'shell' | 'edit' | 'read' | 'search' | 'image' | 'browser' | 'plan' | 'mcp' | 'artifact' | 'other'
 
@@ -151,6 +151,51 @@ export function toolDiffStats(tool: ToolActivity): { addedLines: number; removed
     return { addedLines: tool.addedLines ?? 0, removedLines: tool.removedLines ?? 0 }
   }
   return tool.diff ? countDiffLines(tool.diff) : { addedLines: 0, removedLines: 0 }
+}
+
+export interface DisplayToolActivity extends ToolActivity {
+  fileEdits?: readonly ToolActivity[]
+}
+
+function completedEditPath(tool: ToolActivity): string {
+  if (tool.state !== 'done' || toolKind(tool) !== 'edit') return ''
+  if (tool.filePath) return tool.filePath
+  if (tool.diff) {
+    const files = parseUnifiedDiff(tool.diff)
+    if (files.length > 1) return ''
+    if (files[0] && files[0].displayPath !== 'unknown') return files[0].displayPath
+  }
+  return firstText(jsonObject(tool.input) ?? jsonObject(tool.detail), ['path', 'file_path', 'file'])
+}
+
+export function groupCompletedFileEdits(tools: readonly ToolActivity[]): Map<string, DisplayToolActivity | null> {
+  const byPath = new Map<string, { path: string; edits: ToolActivity[] }>()
+  for (const tool of tools) {
+    const path = completedEditPath(tool)
+    if (!path) continue
+    const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+    const key = /^(?:[a-z]:\/|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized
+    const group = byPath.get(key)
+    if (group) group.edits.push(tool)
+    else byPath.set(key, { path, edits: [tool] })
+  }
+
+  const replacements = new Map<string, DisplayToolActivity | null>()
+  for (const { path, edits } of byPath.values()) {
+    const [first, ...repeated] = edits
+    if (!first || !repeated.length) continue
+
+    let addedLines = 0
+    let removedLines = 0
+    for (const edit of edits) {
+      const stats = toolDiffStats(edit)
+      addedLines += stats.addedLines
+      removedLines += stats.removedLines
+    }
+    replacements.set(first.id, { ...first, filePath: path, fileEdits: edits, addedLines, removedLines })
+    for (const edit of repeated) replacements.set(edit.id, null)
+  }
+  return replacements
 }
 
 const labels: Record<ToolKind, readonly [string, string, string]> = {

@@ -8,6 +8,7 @@ import {
   Hammer,
   LoaderCircle,
   Pencil,
+  PanelLeft,
   RefreshCw,
   Telescope,
   Trash2
@@ -35,10 +36,19 @@ import BrowserApprovalDialog from './components/BrowserApprovalDialog.vue'
 import BrowserResultPanel from './components/BrowserResultPanel.vue'
 import ArtifactPreviewDialog from './components/ArtifactPreviewDialog.vue'
 import { ARTIFACT_PREVIEW_REQUEST, type ArtifactPreviewRequest } from './artifact-preview'
+import ImagePreviewPanel from './components/ImagePreviewPanel.vue'
+import {
+  DEFAULT_IMAGE_PREVIEW_WIDTH,
+  IMAGE_PREVIEW_REQUEST,
+  MAX_IMAGE_PREVIEW_WIDTH,
+  MIN_IMAGE_PREVIEW_WIDTH,
+  isImagePreviewSource,
+  type ImagePreviewRequest
+} from './image-preview'
 import FileViewerPanel, { type FileViewerTab } from './components/FileViewerPanel.vue'
 import { SIDE_LINK_OPEN_REQUEST, type SideLinkOpenRequest } from './side-link-preview'
 import { resolveMarkdownLinkTarget } from '../../shared/markdown-links'
-import { computeThreePaneLayout } from './three-pane-layout'
+import { computeThreePaneLayout, DESKTOP_SIDEBAR_WIDTH, loadDesktopSidebarWidth } from './three-pane-layout'
 import ConversationToolbar from './components/ConversationToolbar.vue'
 import type { BrowserApprovalDecision, BrowserApprovalRequest, ConversationBrowserState } from '../../shared/browser'
 import CustomizationPage from './components/CustomizationPage.vue'
@@ -69,10 +79,9 @@ import { retryRuntimeConnection, RUNTIME_RECONNECT_ATTEMPTS } from './runtime-re
 import { ReasoningLevel } from './types'
 import type { ChatMessage, ConversationWidget, FileAttachment, ImageAttachment, ProjectItem, QueuedMessage, SubAgentActivity, ThreadItem, ThreadStats, ToolActivity } from './types'
 import {
-  DEFAULT_SIDEBAR_WIDTH,
+  formatModelName,
   formatPromptWithFiles,
   hydrateMessages,
-  loadStoredSidebarWidth,
   makeId,
   MIN_SIDEBAR_WIDTH,
   normalizePath,
@@ -84,17 +93,18 @@ import {
   queuedMessagePreview,
   samePath,
   sessionScope,
-  sessionStats,
   SIDEBAR_WIDTH_STORAGE_KEY
 } from './app-helpers'
-import type { RuntimeModelCatalogItem, RuntimeProject, RuntimeSession, RuntimeWorkspace } from './app-helpers'
+import type { RuntimeModelCatalogItem, RuntimeProject, RuntimeSession, RuntimeSessionHeader, RuntimeWorkspace } from './app-helpers'
 import {
+  beginThreadSessionReload,
   refreshAllProjectSessions as refreshAllProjectSessionsFromStore,
   refreshGlobalSessions as refreshGlobalSessionsFromStore,
   refreshProjectSessions as refreshProjectSessionsFromStore,
   reloadThreadSession as reloadThreadSessionFromStore
 } from './session-sync'
-import { supportedReasoningLevels } from './model-reasoning'
+import { effectiveReasoningLevel, supportedReasoningLevels } from './model-reasoning'
+import { buildContextWindowView, findContextWindowCapacity, readContextUsage } from './context-window'
 import { createThreadActions } from './thread-actions'
 import { createDaemonEventHandler } from './daemon-event-handler'
 import type { ComposerCommandId } from './composer-triggers'
@@ -106,7 +116,6 @@ import {
   removePendingApprovalById,
   type PendingToolApproval
 } from './tool-approval'
-import { applySessionTitle } from './session-title'
 import { useSidebarVisibility } from './sidebar-expansion'
 import { createConversationScroller } from './conversation-scroll'
 import {
@@ -131,31 +140,20 @@ const starterPrompts = [
   { label: '修复问题和失败', icon: Bug, tone: 'orange' }
 ] as const
 const appInfo = ref<AppInfo>({
-  version: '0.1.0',
+  version: '',
   platform: 'win32',
   supportsMica: false,
   defaultWorkspace: '',
   documentsPath: '',
   userProfilePath: ''
 })
-type AppPage = 'main' | 'settings' | 'customization' | 'extensions' | 'archived' | 'scheduled'
+type SettingsWorkspacePage = 'customization' | 'archived' | 'scheduled'
+type AppPage = 'main' | 'settings' | 'extensions' | SettingsWorkspacePage
 
 const sidebarOpen = useSidebarVisibility()
 const activePage = ref<AppPage>('main')
 
-const currentActivityItem = computed<'chat' | 'archived' | 'scheduled' | 'customization' | 'settings'>(() => {
-  switch (activePage.value) {
-    case 'archived': return 'archived'
-    case 'scheduled': return 'scheduled'
-    case 'customization':
-    case 'extensions':
-      return 'customization'
-    case 'settings': return 'settings'
-    case 'main':
-    default:
-      return 'chat'
-  }
-})
+const sidebarShowButton = ref<HTMLButtonElement | null>(null)
 
 function handleToggleSidebar(): void {
   if (sidebarOpen.value && threePaneLayout.value.autoCollapseSidebar) {
@@ -164,27 +162,22 @@ function handleToggleSidebar(): void {
   }
   sidebarOpen.value = !sidebarOpen.value
   if (sidebarOpen.value && sidebarWidth.value < MIN_SIDEBAR_WIDTH) {
-    sidebarWidth.value = DEFAULT_SIDEBAR_WIDTH
-    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DEFAULT_SIDEBAR_WIDTH))
+    sidebarWidth.value = DESKTOP_SIDEBAR_WIDTH
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DESKTOP_SIDEBAR_WIDTH))
   }
 }
 
-function handleActivityChat(): void {
-  if (activePage.value !== 'main') {
-    activePage.value = 'main'
-    sidebarOpen.value = true
-    if (sidebarWidth.value < MIN_SIDEBAR_WIDTH) {
-      sidebarWidth.value = DEFAULT_SIDEBAR_WIDTH
-      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DEFAULT_SIDEBAR_WIDTH))
-    }
-  } else {
-    handleToggleSidebar()
-  }
+function showSidebarFromToolbar(): void {
+  handleToggleSidebar()
+  void nextTick(() => appBodyRef.value?.querySelector<HTMLButtonElement>('.sidebar-toggle')?.focus())
 }
 
+function hideSidebarFromControl(): void {
+  sidebarOpen.value = false
+  void nextTick(() => sidebarShowButton.value?.focus())
+}
 
-
-const sidebarWidth = ref(loadStoredSidebarWidth())
+const sidebarWidth = ref(loadDesktopSidebarWidth())
 
 function handleSidebarResize(width: number): void {
   sidebarWidth.value = width
@@ -192,8 +185,8 @@ function handleSidebarResize(width: number): void {
 }
 
 function handleSidebarResetWidth(): void {
-  sidebarWidth.value = DEFAULT_SIDEBAR_WIDTH
-  localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DEFAULT_SIDEBAR_WIDTH))
+  sidebarWidth.value = DESKTOP_SIDEBAR_WIDTH
+  localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DESKTOP_SIDEBAR_WIDTH))
 }
 const aboutOpen = ref(false)
 const gitPanelOpen = ref(false)
@@ -231,6 +224,8 @@ const selectedSubAgent = ref<{ agent: SubAgentActivity; threadId: string } | nul
 const browserState = ref<ConversationBrowserState | null>(null)
 const browserResult = ref<{ tool: ToolActivity; sessionId?: string | null } | null>(null)
 const artifactPreview = shallowRef<ArtifactPreviewRequest | null>(null)
+const imagePreview = shallowRef<ImagePreviewRequest | null>(null)
+const imagePreviewPanel = ref<InstanceType<typeof ImagePreviewPanel> | null>(null)
 const fileViewerTabs = ref<FileViewerTab[]>([])
 const activeFileViewerTabId = ref('')
 const DEFAULT_FILE_VIEWER_WIDTH = 560
@@ -241,6 +236,7 @@ const DEFAULT_ARTIFACT_PANEL_WIDTH = 560
 const MIN_ARTIFACT_PANEL_WIDTH = 320
 const MAX_ARTIFACT_PANEL_WIDTH = 1400
 const ARTIFACT_PANEL_WIDTH_STORAGE_KEY = 'seekclaw-artifact-panel-width-v1'
+const IMAGE_PREVIEW_WIDTH_STORAGE_KEY = 'seekclaw-image-preview-width-v1'
 
 function loadStoredPanelWidth(key: string, fallback: number, min: number, max: number): number {
   try {
@@ -260,6 +256,18 @@ const fileViewerPanelWidth = ref(
 const artifactPanelWidth = ref(
   loadStoredPanelWidth(ARTIFACT_PANEL_WIDTH_STORAGE_KEY, DEFAULT_ARTIFACT_PANEL_WIDTH, MIN_ARTIFACT_PANEL_WIDTH, MAX_ARTIFACT_PANEL_WIDTH)
 )
+
+const imagePreviewWidth = ref(
+  loadStoredPanelWidth(IMAGE_PREVIEW_WIDTH_STORAGE_KEY, DEFAULT_IMAGE_PREVIEW_WIDTH, MIN_IMAGE_PREVIEW_WIDTH, MAX_IMAGE_PREVIEW_WIDTH)
+)
+
+function resizeImagePreview(width: number): void {
+  if (!Number.isFinite(width)) return
+  const nextWidth = Math.min(MAX_IMAGE_PREVIEW_WIDTH, Math.max(MIN_IMAGE_PREVIEW_WIDTH, Math.round(width)))
+  if (nextWidth === imagePreviewWidth.value) return
+  imagePreviewWidth.value = nextWidth
+  localStorage.setItem(IMAGE_PREVIEW_WIDTH_STORAGE_KEY, String(nextWidth))
+}
 
 function resizeFileViewerPanel(width: number): void {
   if (!Number.isFinite(width)) return
@@ -282,6 +290,7 @@ const activeBrowserApproval = computed(() => browserApprovalQueue.value[0] ?? nu
 let unsubscribeBrowser: (() => void) | undefined
 let unsubscribeBrowserApproval: (() => void) | undefined
 let browserStateSequence = 0
+let browserOpenSequence = 0
 
 function handleBrowserApprovalRequest(req: BrowserApprovalRequest): void {
   browserApprovalQueue.value = [...browserApprovalQueue.value, req]
@@ -321,29 +330,27 @@ function openLiveBrowserFromResult(): void {
 async function openConversationBrowser(): Promise<void> {
   const thread = activeThread.value
   if (!thread) return
+  const sequence = ++browserOpenSequence
   browserError.value = ''
   try {
     const project = projects.value.find(project => project.id === thread.projectId)
     if (project) await ensureRuntimeProject(project)
     const scope = sessionScope(thread, project)
-    if (!thread.sessionId) {
-      const modelRef = thread.modelRef ?? (defaultModel.value || undefined)
-      const response = await window.seekclaw.daemon.request('session.new', { ...scope, modelRef, reasoningLevel: thread.reasoningLevel, networkEnabled: thread.networkEnabled ?? true })
-      thread.sessionId = response.data
-      thread.modelRef = modelRef
-      thread.sessionLoaded = true
-      if (thread.titleSource === 'manual')
-        await window.seekclaw.daemon.request('session.update', { ...scope, id: thread.sessionId, title: thread.title })
-    }
-    const state = await window.seekclaw.browser.open({ ...scope, sessionId: thread.sessionId })
-    if (thread !== activeThread.value) return
+    const sessionId = await prepareDraftSession(thread, scope)
+    if (!sessionId) return
+    const state = await window.seekclaw.browser.open({ ...scope, sessionId })
+    if (sequence !== browserOpenSequence || thread !== activeThread.value || activePage.value !== 'main') return
     showConversationBrowser(state)
-  } catch (reason) { browserError.value = reason instanceof Error ? reason.message : String(reason) }
+  } catch (reason) {
+    if (sequence === browserOpenSequence && thread === activeThread.value) {
+      browserError.value = reason instanceof Error ? reason.message : String(reason)
+    }
+  }
 }
 
 const gitPanelTab = ref<'diff' | 'history'>('diff')
 
-const DEFAULT_GIT_PANEL_WIDTH = 240
+const DEFAULT_GIT_PANEL_WIDTH = 390
 const MIN_GIT_PANEL_WIDTH = 180
 const MAX_GIT_PANEL_WIDTH = 1400
 const GIT_PANEL_WIDTH_STORAGE_KEY = 'seekclaw-git-panel-width-v2'
@@ -367,6 +374,8 @@ const toolDiff = shallowRef<ToolDiffPreview | null>(null)
 let diffPreviewTrigger: HTMLButtonElement | undefined
 
 const settingsSection = ref<'general' | 'appearance' | 'models' | 'mcp' | 'skills' | 'diagnostics' | 'connections' | 'remote' | 'advanced'>('general')
+const settingsReturnSection = ref<typeof settingsSection.value | null>(null)
+const workspaceBackLabel = computed(() => settingsReturnSection.value ? '返回设置' : undefined)
 const extensionsSection = ref<'mcp' | 'skills'>('mcp')
 const taskSettingsThreadId = ref('')
 const worktreeBusy = ref(false)
@@ -384,6 +393,8 @@ const storedZoom = localStorage.getItem('seekclaw-zoom-factor')
 const zoomFactor = ref<number>(
   storedZoom ? Math.max(0.75, Math.min(1.5, parseFloat(storedZoom) || 1.0)) : 1.0
 )
+const SESSION_STATS_STORAGE_KEY = 'seekclaw-show-session-stats'
+const showSessionStats = ref(localStorage.getItem(SESSION_STATS_STORAGE_KEY) !== 'false')
 const storedTheme = localStorage.getItem('seekclaw-theme')
 const theme = ref<AppearanceTheme>(
   storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'system' ? storedTheme : 'system')
@@ -406,7 +417,46 @@ const runtimeWorkspacePath = ref('')
 const models = ref<string[]>([])
 const modelCatalog = ref<RuntimeModelCatalogItem[]>([])
 const defaultModel = ref('')
+const savingDefaultModel = ref(false)
 const pendingModelChanges = reactive(new Set<string>())
+const modelChangeCompletions = new Map<string, Promise<void>>()
+let defaultModelChangeCompletion: Promise<void> | undefined
+const preparingSessions = new Map<string, Promise<string>>()
+const REASONING_DEFAULTS_STORAGE_KEY = 'seekclaw-model-reasoning-defaults'
+let reasoningDefaultsImport: Promise<RuntimeModelCatalogItem[] | undefined> | undefined
+let modelSelectionRevision = 0
+
+function loadModelReasoningDefaults(): Map<string, ReasoningLevel> {
+  const defaults = new Map<string, ReasoningLevel>()
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(REASONING_DEFAULTS_STORAGE_KEY) ?? '{}')
+    if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return defaults
+    for (const [model, level] of Object.entries(stored)) {
+      if (model && Object.values(ReasoningLevel).includes(level as ReasoningLevel)) defaults.set(model, level as ReasoningLevel)
+    }
+  } catch { /* A missing or malformed preference leaves the catalog defaults in effect. */ }
+  return defaults
+}
+
+function importLegacyReasoningDefaults(): Promise<RuntimeModelCatalogItem[] | undefined> {
+  const legacy = loadModelReasoningDefaults()
+  if (!legacy.size) return Promise.resolve(undefined)
+  reasoningDefaultsImport ??= (async () => {
+    try {
+      const response = await window.seekclaw.daemon.request('model.defaults.import', {
+        preferences: Object.fromEntries(legacy)
+      })
+      const catalog = JSON.parse(response.data) as RuntimeModelCatalogItem[]
+      try { localStorage.removeItem(REASONING_DEFAULTS_STORAGE_KEY) } catch { /* Import remains idempotent. */ }
+      return catalog
+    } catch {
+      return undefined
+    } finally {
+      reasoningDefaultsImport = undefined
+    }
+  })()
+  return reasoningDefaultsImport
+}
 const mode = ref('guardrail')
 const busy = computed(() => Boolean(activeThread.value?.running))
 const scrollArea = ref<HTMLElement | null>(null)
@@ -505,23 +555,99 @@ watch(() => activeThread.value?.sessionId, async id => {
   }
 })
 const activeModel = computed(() => activeThread.value?.modelRef ?? defaultModel.value)
+const projectPropertiesModel = computed(() => {
+  const thread = activeThread.value
+  if (thread?.sessionId && thread.modelRef && thread.projectId === activePropertiesProject.value?.id) {
+    return activeModel.value
+  }
+  return undefined
+})
+const composerContextWindow = computed(() => activeThread.value && activeModel.value
+  ? buildContextWindowView(activeThread.value, activeModel.value,
+      findContextWindowCapacity(modelCatalog.value, activeModel.value))
+  : undefined)
+function reasoningLevelsFor(modelRef: string): ReasoningLevel[] {
+  return supportedReasoningLevels(modelCatalog.value.find((model) => model.ref === modelRef)?.reasoning)
+}
+
 function defaultReasoningFor(modelRef: string): ReasoningLevel {
   const model = modelCatalog.value.find((item) => item.ref === modelRef)
-  return normalizeReasoningLevel(model?.capabilities?.defaultReasoningLevel ?? model?.requestDefaultReasoningLevel)
+  return effectiveReasoningLevel(normalizeReasoningLevel(model?.requestDefaultReasoningLevel), reasoningLevelsFor(modelRef))
 }
-const activeReasoningLevel = computed(() => activeThread.value?.reasoningLevel ?? defaultReasoningFor(activeModel.value))
+
+function isUnstartedThread(thread: ThreadItem): boolean {
+  if (thread.sessionId) return thread.hasStarted === false && !thread.running
+  return !thread.hasStarted && !thread.running && thread.messages.length === 0
+}
+
+function pendingModelChangeFor(thread: ThreadItem): Promise<void> | undefined {
+  return modelChangeCompletions.get(thread.id)
+    ?? (!thread.modelRef && isUnstartedThread(thread) ? defaultModelChangeCompletion : undefined)
+}
+
+function modelSettingsFor(thread: ThreadItem): { modelRef?: string; reasoningLevel: ReasoningLevel } {
+  const modelRef = thread.modelRef ?? (defaultModel.value || undefined)
+  return { modelRef, reasoningLevel: reasoningForThread(thread, modelRef ?? '') }
+}
+
+async function prepareDraftSession(thread: ThreadItem, scope: Record<string, unknown>): Promise<string | undefined> {
+  let pending: Promise<void> | undefined
+  while ((pending = pendingModelChangeFor(thread))) await pending
+  if (thread.sessionId) return thread.sessionId
+  if (thread.running || thread.archived) return undefined
+  const inFlight = preparingSessions.get(thread.id)
+  if (inFlight) return inFlight
+  const selection = modelSettingsFor(thread)
+  const prepare = (async () => {
+    const response = await window.seekclaw.daemon.request('session.new', {
+      ...scope, ...selection, networkEnabled: thread.networkEnabled ?? true
+    })
+    const sessionId = response.data
+    thread.sessionId = sessionId
+    thread.modelRef = selection.modelRef
+    thread.reasoningLevel ??= selection.reasoningLevel
+    thread.sessionLoaded = true
+    thread.hasStarted = false
+    if (thread.titleSource === 'manual') {
+      await window.seekclaw.daemon.request('session.update', { ...scope, id: sessionId, title: thread.title })
+    }
+    return sessionId
+  })()
+  preparingSessions.set(thread.id, prepare)
+  try {
+    return await prepare
+  } finally {
+    preparingSessions.delete(thread.id)
+  }
+}
+
+function reasoningForThread(thread: ThreadItem | undefined, modelRef: string): ReasoningLevel {
+  const fallback = defaultReasoningFor(modelRef)
+  return effectiveReasoningLevel(thread?.sessionId ? thread.reasoningLevel ?? fallback : fallback,
+    reasoningLevelsFor(modelRef), fallback)
+}
+
+const activeDefaultReasoningLevel = computed(() => defaultReasoningFor(activeModel.value))
+const activeReasoningLevel = computed(() => reasoningForThread(activeThread.value, activeModel.value))
+const composerModelChangePending = computed(() => Boolean(activeThread.value && (
+  pendingModelChanges.has(activeThread.value.id) || (savingDefaultModel.value && isUnstartedThread(activeThread.value))
+)))
 const activeModelCatalogItem = computed(() =>
   modelCatalog.value.find((model) => model.ref === activeModel.value)
 )
 const composerModels = computed(() => {
-  const separator = defaultModel.value.indexOf('/')
+  const separator = activeModel.value.indexOf('/')
   if (separator < 1) return []
-  const providerPrefix = defaultModel.value.slice(0, separator + 1)
+  const providerPrefix = activeModel.value.slice(0, separator + 1)
   return models.value.filter((model) => model.startsWith(providerPrefix))
 })
 const activeModelSupportsImages = computed(() =>
   activeModelCatalogItem.value?.capabilities?.vision === true)
-const activeModelReasoningLevels = computed(() => supportedReasoningLevels(activeModelCatalogItem.value?.capabilities))
+const activeModelReasoningLevels = computed(() => reasoningLevelsFor(activeModel.value))
+const composerModelLabels = computed(() => new Map(modelCatalog.value.map((model) => [model.ref, {
+  id: model.id?.trim() || formatModelName(model.ref),
+  name: model.displayName?.trim() || model.alias?.trim() || formatModelName(model.ref)
+}])))
 const activeImageSources = computed<Record<string, string>>(() =>
   collectMessageImageSources(activeThread.value?.messages ?? [])
 )
@@ -571,6 +697,10 @@ const showComposerProjectSelector = computed(() => {
   if (!activeThread.value) return true
   return activeThread.value.messages.length === 0 && !activeThread.value.running
 })
+
+const showWelcomeProjectSelector = computed(() =>
+  showComposerProjectSelector.value && Boolean(activeThread.value) && !conversationLoadError.value
+)
 
 async function loadSshConnections(): Promise<void> {
   if (!daemonState.value.connected) return
@@ -692,6 +822,7 @@ const composerCaption = computed(() => {
     parts.push('输入 @ 引用文件，/ 使用快捷命令')
     return parts.join(' · ')
   }
+  if (!showSessionStats.value) return ''
 
   parts.push(steps > rounds ? `${rounds.toLocaleString()} 轮 · ${steps.toLocaleString()} 步` : `${rounds.toLocaleString()} 轮`)
   if (totalInputTokens > 0) {
@@ -710,6 +841,10 @@ const settingsThread = computed(() => threads.value.find((thread) => thread.id =
 const settingsProject = computed(() => projects.value.find((project) => project.id === settingsThread.value?.projectId))
 const conversationTitle = computed(() =>
   activeThread.value?.title || activeProject.value?.name || '任务')
+const conversationProjectName = computed(() => activeThread.value ? activeProject.value?.name : undefined)
+const conversationFullTitle = computed(() => conversationProjectName.value
+  ? `${conversationProjectName.value} / ${conversationTitle.value}`
+  : conversationTitle.value)
 const runtimeConnectionLabel = computed(() => {
   if (reconnecting.value) return `正在重连 ${reconnectAttempt.value}/${RUNTIME_RECONNECT_ATTEMPTS}`
   return 'Runtime 离线'
@@ -916,6 +1051,11 @@ function applyMonoFontFamily(font: string): void {
   }
 }
 
+function applyShowSessionStats(visible: boolean): void {
+  showSessionStats.value = visible
+  localStorage.setItem(SESSION_STATS_STORAGE_KEY, String(visible))
+}
+
 function applyZoomFactor(factor: number): void {
   const clamped = Math.max(0.75, Math.min(1.5, Math.round(factor * 100) / 100))
   zoomFactor.value = clamped
@@ -955,30 +1095,34 @@ const userTurns = computed<ConversationTurn[]>(() => {
 })
 
 const activeTurnId = ref<string>('')
+type TimelineJump = { threadId: string; scrollTop?: number }
+let timelineJump: TimelineJump | null = null
+
+function atTimelineJump(container: HTMLElement): boolean {
+  return timelineJump !== null && timelineJump.threadId === activeThreadId.value
+    && (timelineJump.scrollTop === undefined || Math.abs(container.scrollTop - timelineJump.scrollTop) < 2)
+}
 
 function updateActiveTurn(): void {
   const container = scrollArea.value
-  if (!container || userTurns.value.length === 0) return
+  const turns = userTurns.value
+  if (!container || !turns.length || atTimelineJump(container)) return
+  timelineJump = null
 
   if (isNearConversationBottom(container, 80)) {
-    activeTurnId.value = userTurns.value[userTurns.value.length - 1]?.id ?? ''
+    activeTurnId.value = turns.at(-1)?.id ?? ''
     return
   }
 
-  const containerRect = container.getBoundingClientRect()
-  const triggerY = containerRect.top + 160
-
-  let currentId = userTurns.value[0]?.id ?? ''
-  for (const turn of userTurns.value) {
-    const el = document.getElementById('message-' + turn.id)
-    if (el) {
-      const rect = el.getBoundingClientRect()
-      if (rect.top <= triggerY) {
-        currentId = turn.id
-      } else {
-        break
-      }
-    }
+  const triggerY = container.getBoundingClientRect().top + 160
+  let currentId = turns[0]?.id ?? ''
+  for (const item of virtualWindow.value.items) {
+    const user = item.user?.message
+    if (!user || isInternalUserMessage(user)) continue
+    const el = document.getElementById('message-' + user.id)
+    if (!el || !container.contains(el)) continue
+    if (el.getBoundingClientRect().top > triggerY) break
+    currentId = user.id
   }
   activeTurnId.value = currentId
 }
@@ -986,7 +1130,8 @@ function updateActiveTurn(): void {
 watch(
   () => userTurns.value.map((t) => t.id).join(','),
   () => {
-    void nextTick(() => updateActiveTurn())
+    if (timelineJump && !userTurns.value.some((turn) => turn.id === activeTurnId.value)) timelineJump = null
+    void nextTick(updateActiveTurn)
   },
   { immediate: true }
 )
@@ -1000,43 +1145,57 @@ function triggerMessagePulse(el: HTMLElement): void {
   }, 1600)
 }
 
-function handleTimelineNavigate(turn: ConversationTurn): void {
+async function handleTimelineNavigate(turn: ConversationTurn): Promise<void> {
   const container = scrollArea.value
   if (!container) return
 
+  const jump: TimelineJump = { threadId: activeThreadId.value }
+  timelineJump = jump
   activeTurnId.value = turn.id
   autoFollowConversation.value = false
 
-  const targetEl = document.getElementById('message-' + turn.id)
-  if (targetEl) {
-    targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    triggerMessagePulse(targetEl)
-    return
-  }
-
-  const index = conversationTurns.value.findIndex((item) => item.user?.message.id === turn.id)
-  if (index >= 0) {
+  const targetId = 'message-' + turn.id
+  let target = document.getElementById(targetId)
+  if (!target || !container.contains(target)) {
+    const projected = conversationTurns.value
+    const index = projected.findIndex((item) => item.user?.message.id === turn.id)
+    if (index < 0) {
+      timelineJump = null
+      updateActiveTurn()
+      return
+    }
+    measureConversationViewport()
     let top = conversationContentOffset.value
     for (let i = 0; i < index; i++) {
-      const id = conversationTurns.value[i]?.id ?? ''
-      top += turnHeights.get(turnViewKey(id)) ?? VIRTUAL_ESTIMATED_HEIGHT
+      top += turnHeights.get(turnViewKey(projected[i]!.id)) ?? VIRTUAL_ESTIMATED_HEIGHT
     }
-    container.scrollTo({ top, behavior: 'smooth' })
-    setTimeout(() => {
-      const el = document.getElementById('message-' + turn.id)
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-        triggerMessagePulse(el)
-      }
-    }, 150)
+    // Update the virtual window immediately. Once its items mount and report their
+    // heights, use the exact bubble position instead of the estimated offset.
+    container.scrollTo({ top, behavior: 'instant' })
+    conversationScrollTop.value = container.scrollTop
+    await nextTick()
+    if (timelineJump !== jump || scrollArea.value !== container || activeThreadId.value !== jump.threadId) return
+    target = document.getElementById(targetId)
   }
+
+  if (!target || !container.contains(target)) {
+    timelineJump = null
+    updateActiveTurn()
+    return
+  }
+  const top = container.scrollTop + target.getBoundingClientRect().top - container.getBoundingClientRect().top
+  container.scrollTo({ top, behavior: 'instant' })
+  conversationScrollTop.value = container.scrollTop
+  jump.scrollTop = container.scrollTop
+  triggerMessagePulse(target)
 }
 
 function handleConversationScroll(): void {
-  if (scrollArea.value) conversationScrollTop.value = scrollArea.value.scrollTop
-  const element = scrollArea.value
-  if (element) autoFollowConversation.value = isNearConversationBottom(element)
-  updateActiveTurn()
+  const container = scrollArea.value
+  if (!container) return
+  conversationScrollTop.value = container.scrollTop
+  if (!atTimelineJump(container)) autoFollowConversation.value = isNearConversationBottom(container)
+  void nextTick(updateActiveTurn)
 }
 
 const conversationScroller = createConversationScroller({
@@ -1055,9 +1214,13 @@ function jumpToLatest(): void {
 
 watch([scrollArea, conversationContent], () => {
   conversationResizeObserver?.disconnect()
-  conversationResizeObserver = new ResizeObserver(() => {
+  conversationResizeObserver = new ResizeObserver((entries) => {
     scheduleConversationViewportMeasure()
-    if (autoFollowConversation.value) void scrollToBottom()
+    if (entries.some((entry) => entry.target === scrollArea.value)) {
+      conversationScroller.maintainBottomOnResize()
+    } else if (autoFollowConversation.value) {
+      void scrollToBottom()
+    }
   })
   if (scrollArea.value) conversationResizeObserver.observe(scrollArea.value)
   if (conversationContent.value) conversationResizeObserver.observe(conversationContent.value)
@@ -1099,7 +1262,7 @@ async function migrateImplicitDocumentsProject(): Promise<void> {
   }
 
   if (!threads.value.some((thread) => thread.projectId === project.id)) {
-    await window.seekclaw.daemon.request('project.remove', { id: project.id })
+    await window.seekclaw.daemon.request('project.remove', { id: project.id, keepSessions: true })
     projects.value = projects.value.filter((item) => item.id !== project.id)
     if (selectedProjectId.value === project.id) selectedProjectId.value = ''
     if (activeThread.value?.projectId === project.id) activeThreadId.value = ''
@@ -1108,6 +1271,8 @@ async function migrateImplicitDocumentsProject(): Promise<void> {
 }
 
 async function loadRuntimeState(): Promise<void> {
+  const previousDefaultModel = defaultModel.value
+  const selectionRevision = modelSelectionRevision
   try {
     await migrateStoredProjects()
     const [projectResponse, modelResponse, workspaceResponse, modeResponse, catalogResponse, configStatusResponse] = await Promise.all([
@@ -1142,16 +1307,20 @@ async function loadRuntimeState(): Promise<void> {
     projectsReady.value = true
     await removeInvalidProjectRows()
     const available = JSON.parse(modelResponse.data) as string[]
-    const catalog = JSON.parse(catalogResponse.data) as RuntimeModelCatalogItem[]
+    const catalog = await importLegacyReasoningDefaults()
+      ?? JSON.parse(catalogResponse.data) as RuntimeModelCatalogItem[]
     const workspace = JSON.parse(workspaceResponse.data) as RuntimeWorkspace
     const currentProject = projects.value.find((project) => samePath(project.path, workspace.path))
     runtimeWorkspacePath.value = workspace.path
     if (!projects.value.some((project) => project.id === selectedProjectId.value))
       selectedProjectId.value = currentProject?.id ?? ''
     models.value = available
-    modelCatalog.value = catalog
-    defaultModel.value = catalog.find((model) => model.active)?.ref
-      ?? (available.includes(defaultModel.value) ? defaultModel.value : available[0] ?? '')
+    if (selectionRevision === modelSelectionRevision) modelCatalog.value = catalog
+    if (selectionRevision === modelSelectionRevision && !savingDefaultModel.value && defaultModel.value === previousDefaultModel) {
+      defaultModel.value = catalog.find((model) => model.configuredDefault)?.ref
+        ?? catalog.find((model) => model.active)?.ref
+        ?? (available.includes(previousDefaultModel) ? previousDefaultModel : available[0] ?? '')
+    }
     mode.value = modeResponse.data
     await loadSshConnections()
     await refreshAllProjectSessions()
@@ -1278,6 +1447,7 @@ async function handleCreateProjectSubmitted(payload: { name: string; path: strin
 function openSettings(section: typeof settingsSection.value = 'general'): void {
   activePropertiesProject.value = null
   taskSettingsThreadId.value = ''
+  settingsReturnSection.value = null
   settingsSection.value = section
   activePage.value = 'settings'
 }
@@ -1285,6 +1455,7 @@ function openSettings(section: typeof settingsSection.value = 'general'): void {
 const customizationTab = ref<'plugins' | 'skills'>('plugins')
 
 function openCustomization(tab: 'plugins' | 'skills' = 'plugins'): void {
+  settingsReturnSection.value = null
   activePropertiesProject.value = null
   taskSettingsThreadId.value = ''
   customizationTab.value = tab
@@ -1296,23 +1467,39 @@ function openExtensions(section: 'mcp' | 'skills' = 'mcp'): void {
 }
 
 function openArchivedTasks(): void {
+  settingsReturnSection.value = null
   activePropertiesProject.value = null
   taskSettingsThreadId.value = ''
   activePage.value = 'archived'
 }
 
 function openScheduledTasks(): void {
+  settingsReturnSection.value = null
   activePropertiesProject.value = null
   taskSettingsThreadId.value = ''
   activePage.value = 'scheduled'
 }
 
+function openSettingsWorkspacePage(page: SettingsWorkspacePage, returnSection: typeof settingsSection.value): void {
+  if (page === 'customization') openCustomization()
+  else if (page === 'scheduled') openScheduledTasks()
+  else openArchivedTasks()
+  settingsReturnSection.value = returnSection
+}
+
+function closeSettingsWorkspacePage(): void {
+  const returnSection = settingsReturnSection.value
+  if (returnSection) openSettings(returnSection)
+  else closePage()
+}
+
 function closePage(): void {
+  settingsReturnSection.value = null
   activePage.value = 'main'
 }
 
 function selectArchivedThread(id: string): void {
-  activePage.value = 'main'
+  closePage()
   void selectThread(id)
 }
 
@@ -1349,7 +1536,6 @@ function newTask(projectId?: string): void {
     sshConnectionId: newProjSsh ?? (project ? undefined : (selectedSshConnectionId.value ?? undefined)),
     updatedAt: Date.now(),
     messages: [],
-    modelRef: defaultModel.value || undefined,
     networkEnabled: true,
     archived: false,
     stats: {
@@ -1426,7 +1612,8 @@ async function branchFromMessage(message: ChatMessage): Promise<void> {
     sessionId: newSessionId,
     sessionLoaded: true,
     modelRef: currentThread.modelRef,
-    reasoningLevel: currentThread.reasoningLevel ?? ReasoningLevel.High,
+    hasStarted: currentThread.hasStarted ?? clonedMessages.some(message => message.role === 'user'),
+    reasoningLevel: currentThread.reasoningLevel ?? ReasoningLevel.Auto,
     networkEnabled: currentThread.networkEnabled ?? true,
     archived: false,
     stats: {
@@ -1592,7 +1779,8 @@ async function selectThread(id: string): Promise<void> {
   try {
     if (project) await ensureRuntimeProject(project)
     const scope = sessionScope(thread, project)
-    if (thread.sessionId && (!thread.sessionLoaded || !thread.running)) {
+    if (thread.sessionId && !thread.running) {
+      const applySavedSession = beginThreadSessionReload(thread)
       const response = await window.seekclaw.daemon.request('session.get', {
         id: thread.sessionId,
         ...scope
@@ -1602,17 +1790,7 @@ async function selectThread(id: string): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 0))
       if (selectionToken !== conversationSelectionToken.value) return
 
-      const saved = JSON.parse(response.data) as RuntimeSession
-      thread.messages = hydrateMessages(saved, thread.messages)
-      thread.sessionLoaded = true
-      thread.executionWorkspace = saved.executionWorkspace
-      thread.worktree = saved.worktree
-      applySessionTitle(thread, saved)
-      thread.archived = Boolean(saved.archived)
-      thread.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
-      thread.modelRef = saved.modelRef ?? undefined
-      thread.networkEnabled = saved.networkEnabled ?? true
-      thread.stats = sessionStats(saved)
+      applySavedSession(JSON.parse(response.data) as RuntimeSession)
     }
   } catch (error) {
     thread.sessionLoaded = false
@@ -1950,7 +2128,7 @@ function scheduleQueuedDrain(thread: ThreadItem): void {
 }
 
 async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
-  if (thread.running || thread.queueDraining || thread.archived) return
+  if (thread.running || thread.queueDraining || thread.archived || pendingModelChanges.has(thread.id)) return
   const next = thread.queuedMessages?.shift()
   if (!next) return
   thread.queueDraining = true
@@ -2031,10 +2209,22 @@ async function runMessageTurn(
   files?: FileAttachment[],
   resumeGoal = false
 ): Promise<void> {
+  // A browser/worktree preparation can begin as a pending model change resolves.
+  // Recheck both operations after every wait before claiming the first turn.
+  let pending: Promise<void> | Promise<string> | undefined
+  while ((pending = preparingSessions.get(thread.id) ?? pendingModelChangeFor(thread))) {
+    await pending.catch(() => undefined)
+  }
+
   const project = projects.value.find((item) => item.id === thread.projectId)
   if ((thread.projectId && !project) || thread.archived || thread.running
     || (resumeGoal && !thread.sessionId)) return
-  const reasoningLevel = thread.reasoningLevel
+  thread.contextBudgetNotice = undefined
+  const manualStatus = compactionStatus.get(thread.id)?.status
+  if (manualStatus !== 'running' && manualStatus !== 'cancelling') compactionStatus.delete(thread.id)
+  const { modelRef, reasoningLevel } = modelSettingsFor(thread)
+  thread.reasoningLevel = reasoningLevel
+  if (!thread.sessionId) thread.modelRef = modelRef
   const turnToken = makeId()
   const turnStartIndex = thread.messages.length
 
@@ -2058,6 +2248,7 @@ async function runMessageTurn(
     thread.titleGenerating = true
   }
   thread.running = true
+  thread.turnUsage = undefined
   thread.activeTurnToken = turnToken
   thread.activeTurnStartId = userMessage.id
   thread.assistantId = assistant.id
@@ -2071,7 +2262,6 @@ async function runMessageTurn(
     const scope = sessionScope(thread, project)
     let sessionCreated = false
     if (!thread.sessionId) {
-      const modelRef = thread.modelRef ?? (defaultModel.value || undefined)
       const sessionResponse = await window.seekclaw.daemon.request('session.new', {
         ...scope,
         modelRef,
@@ -2081,6 +2271,7 @@ async function runMessageTurn(
       thread.sessionId = sessionResponse.data
       thread.modelRef = modelRef
       thread.sessionLoaded = true
+      thread.hasStarted = false
       sessionCreated = true
     }
     if (sessionCreated && thread.titleSource !== 'pending') {
@@ -2095,11 +2286,11 @@ async function runMessageTurn(
       message: daemonPrompt,
       images: plainImages(images),
       sessionId: thread.sessionId,
-      reasoningLevel,
       supportsUserQuestions: true,
       ...(resumeGoal ? { resumeGoal: true } : {}),
       ...scope
     }, { timeoutMs: CHAT_FIRST_EVENT_TIMEOUT_MS })
+    if (!resumeGoal) thread.hasStarted = true
     pendingQuestions.value = pendingQuestions.value.filter((question) => !finishesQuestionTurn(response, question))
     rememberFinishedRequest(thread, response.id)
     const turnAssistantBubbles = thread.messages.slice(turnStartIndex).filter((item) => item.role === 'assistant')
@@ -2150,6 +2341,15 @@ async function runMessageTurn(
     thread.phase = undefined
     if (thread.sessionId && terminalAssistant.state !== 'error') {
       await reloadThreadSession(thread, project).catch(() => undefined)
+    } else if (thread.sessionId && !thread.hasStarted) {
+      // The server records first acceptance before invoking the model. Keep any local error bubble.
+      try {
+        const response = await window.seekclaw.daemon.request('session.get', {
+          ...sessionScope(thread, project), id: thread.sessionId
+        })
+        const saved = JSON.parse(response.data) as RuntimeSession
+        thread.hasStarted ||= saved.hasStarted
+      } catch { /* Session refresh will recover the persisted state on reconnect. */ }
     }
     if (thread.id === activeThreadId.value) {
       if (resumeGoal) void refreshActiveGoal(thread)
@@ -2234,14 +2434,7 @@ async function manageTaskWorktree(action: 'create' | 'archive' | 'restore', base
   worktreeError.value = ''
   try {
     const scope = sessionScope(thread, project)
-    if (!thread.sessionId) {
-      const modelRef = thread.modelRef ?? (defaultModel.value || undefined)
-      const response = await window.seekclaw.daemon.request('session.new', { ...scope, modelRef, reasoningLevel: thread.reasoningLevel, networkEnabled: thread.networkEnabled ?? true })
-      thread.sessionId = response.data
-      thread.modelRef = modelRef
-      if (thread.titleSource === 'manual')
-        await window.seekclaw.daemon.request('session.update', { ...scope, id: thread.sessionId, title: thread.title })
-    }
+    if (!await prepareDraftSession(thread, scope)) return
     await window.seekclaw.daemon.request(`worktree.${action}`, { ...scope, sessionId: thread.sessionId, baseRef }, { timeoutMs: 150_000 })
     await reloadThreadSession(thread, project)
   } catch (reason) {
@@ -2296,8 +2489,6 @@ const {
   archiveProjectTasks,
   archiveGlobalTasks,
   deleteTask,
-  deleteGlobalTasks,
-  deleteProjectTasks,
   deleteArchivedTasks,
   deleteProject
 } = createThreadActions({
@@ -2458,26 +2649,68 @@ async function changeNetwork(enabled: boolean): Promise<void> {
   } catch { /* The in-memory toggle is still applied to the next turn. */ }
 }
 
-async function changeModel(model: string): Promise<void> {
+async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningLevel): Promise<void> {
   const thread = activeThread.value
-  if (!thread || thread.archived || thread.running || !model || pendingModelChanges.has(thread.id)) return
-  if (!thread.sessionId) {
-    thread.modelRef = model
-    return
-  }
+  if (!thread || thread.archived || thread.running || !modelRef || conversationLoading.value || composerModelChangePending.value) return
+  await preparingSessions.get(thread.id)?.catch(() => undefined)
+  if (thread !== activeThread.value || thread.archived || thread.running || conversationLoading.value || composerModelChangePending.value) return
+  const changesModel = modelRef !== (thread.modelRef ?? defaultModel.value)
+  if (!changesModel && (reasoningLevel === undefined || reasoningLevel === reasoningForThread(thread, modelRef))) return
   const project = projects.value.find((item) => item.id === thread.projectId)
+  if (thread.projectId && !project) return
+
+  const mayChangeDefault = isUnstartedThread(thread)
+  let complete!: () => void
+  const completion = new Promise<void>(resolve => { complete = resolve })
+  modelChangeCompletions.set(thread.id, completion)
   pendingModelChanges.add(thread.id)
+  if (mayChangeDefault) {
+    savingDefaultModel.value = true
+    defaultModelChangeCompletion = completion
+  }
   try {
-    await window.seekclaw.daemon.request('session.update', {
-      ...sessionScope(thread, project), id: thread.sessionId, modelRef: model
-    })
-    thread.modelRef = model
+    let changedDefault = mayChangeDefault
+    if (thread.sessionId) {
+      const response = await window.seekclaw.daemon.request('session.update', {
+        ...sessionScope(thread, project), id: thread.sessionId,
+        ...(changesModel ? { modelRef } : {}), ...(reasoningLevel !== undefined ? { reasoningLevel } : {})
+      })
+      const saved = JSON.parse(response.data) as RuntimeSessionHeader
+      thread.hasStarted ||= saved.hasStarted
+      const previousModelRef = thread.modelRef ?? defaultModel.value
+      thread.modelRef = saved.modelRef ?? undefined
+      if (changesModel && previousModelRef !== (thread.modelRef ?? defaultModel.value)) thread.contextUsage = undefined
+      thread.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
+      changedDefault = saved.hasStarted === false
+    } else {
+      await window.seekclaw.daemon.request('model.switch', {
+        model: modelRef, ...(reasoningLevel !== undefined ? { reasoningLevel } : {})
+      })
+    }
+    if (changedDefault) {
+      modelSelectionRevision++
+      defaultModel.value = modelRef
+      if (reasoningLevel !== undefined) {
+        const model = modelCatalog.value.find(item => item.ref === modelRef)
+        if (model) model.requestDefaultReasoningLevel = reasoningLevel
+      }
+    }
   } catch (error) {
-    await window.seekclaw.notify('切换会话模型失败', error instanceof Error ? error.message : String(error))
+    await window.seekclaw.notify('保存模型设置失败', error instanceof Error ? error.message : String(error))
   } finally {
+    if (mayChangeDefault) {
+      savingDefaultModel.value = false
+      defaultModelChangeCompletion = undefined
+    }
     pendingModelChanges.delete(thread.id)
+    modelChangeCompletions.delete(thread.id)
+    complete()
     scheduleQueuedDrain(thread)
   }
+}
+
+function changeModel(model: string): Promise<void> {
+  return updateComposerModel(model)
 }
 
 async function changeMode(nextMode: string): Promise<void> {
@@ -2488,23 +2721,94 @@ async function changeMode(nextMode: string): Promise<void> {
   } catch { /* Keep showing the active Runtime mode. */ }
 }
 
-async function changeReasoningLevel(level: ReasoningLevel): Promise<void> {
+function changeReasoningLevel(level: ReasoningLevel): Promise<void> {
+  return updateComposerModel(activeModel.value, level)
+}
+
+type CompactionResultStatus = 'busy' | 'cancelled' | 'noop' | 'compacted' | 'failed'
+type CompactionStatus = CompactionResultStatus | 'running' | 'cancelling'
+const compactionStatus = reactive(new Map<string, { status: CompactionStatus; message: string }>())
+const activeCompactionStatus = computed(() => {
+  const thread = activeThread.value
+  if (!thread) return undefined
+  const manualStatus = compactionStatus.get(thread.id)
+  if (manualStatus) return manualStatus
+  if (thread.contextBudgetNotice) return { status: 'notice', message: thread.contextBudgetNotice }
+})
+const compactionMessages: Record<CompactionResultStatus, string> = {
+  busy: '会话正在运行，请在本轮结束后压缩。',
+  cancelled: '已取消上下文压缩。',
+  noop: '当前没有需要压缩的历史。',
+  compacted: '上下文已压缩。',
+  failed: '上下文压缩失败。'
+}
+
+async function compactActiveSession(): Promise<void> {
   const thread = activeThread.value
   if (!thread || thread.archived) return
-  thread.reasoningLevel = level
-  const project = projects.value.find((item) => item.id === thread.projectId)
-  if (!thread.sessionId || !daemonState.value.connected || (thread.projectId && !project)) return
+  const current = compactionStatus.get(thread.id)?.status
+  if (current === 'running' || current === 'cancelling') return
+  if (thread.running) {
+    compactionStatus.set(thread.id, { status: 'busy', message: compactionMessages.busy })
+    return
+  }
+  if (!thread.sessionId) {
+    compactionStatus.set(thread.id, { status: 'noop', message: compactionMessages.noop })
+    return
+  }
+  const project = projects.value.find(item => item.id === thread.projectId)
+  if (thread.projectId && !project) return
+  const sessionId = thread.sessionId
+  const contextModel = thread.modelRef ?? defaultModel.value
+  const previousSnapshot = thread.contextUsage
+  const previousTurn = thread.turnUsage
+  compactionStatus.set(thread.id, { status: 'running', message: '正在压缩上下文…' })
   try {
-    await window.seekclaw.daemon.request('session.update', {
-      id: thread.sessionId,
-      ...sessionScope(thread, project),
-      reasoningLevel: level
+    const response = await window.seekclaw.daemon.request('session.compact', {
+      ...sessionScope(thread, project), id: thread.sessionId
+    }, { timeoutMs: 10 * 60_000 })
+    const result = JSON.parse(response.data) as { status: CompactionResultStatus; detail?: string; contextUsage?: unknown }
+    if ((result.status === 'compacted' || result.status === 'noop') && thread.hasStarted !== false && !thread.running
+      && thread.sessionId === sessionId && (thread.modelRef ?? defaultModel.value) === contextModel
+      && thread.contextUsage === previousSnapshot && thread.turnUsage === previousTurn) {
+      const snapshot = readContextUsage(result.contextUsage, contextModel)
+      if (snapshot) thread.contextUsage = snapshot
+    }
+    const message = compactionMessages[result.status]
+    if (!message) throw new Error('Runtime 返回了未知的压缩状态')
+    compactionStatus.set(thread.id, {
+      status: result.status,
+      message: result.detail && result.detail !== message ? `${message} ${result.detail}` : message
     })
-  } catch { /* The selected level is still sent with the next turn. */ }
+  } catch (error) {
+    compactionStatus.set(thread.id, { status: 'failed', message: `${compactionMessages.failed} ${error instanceof Error ? error.message : String(error)}` })
+  }
+}
+
+async function cancelActiveCompaction(): Promise<void> {
+  const thread = activeThread.value
+  if (!thread?.sessionId || compactionStatus.get(thread.id)?.status !== 'running') return
+  const project = projects.value.find(item => item.id === thread.projectId)
+  if (thread.projectId && !project) return
+  compactionStatus.set(thread.id, { status: 'cancelling', message: '正在取消压缩…' })
+  try {
+    const response = await window.seekclaw.daemon.request('session.compact', {
+      ...sessionScope(thread, project), id: thread.sessionId, cancel: true
+    })
+    const result = JSON.parse(response.data) as { status: string }
+    if (result.status !== 'cancelling' && compactionStatus.get(thread.id)?.status === 'cancelling')
+      compactionStatus.set(thread.id, { status: 'running', message: '正在等待压缩结果…' })
+  } catch {
+    if (compactionStatus.get(thread.id)?.status === 'cancelling')
+      compactionStatus.set(thread.id, { status: 'running', message: '未能取消，压缩仍在进行。' })
+  }
 }
 
 function handleComposerCommand(commandId: ComposerCommandId): void {
   switch (commandId) {
+    case 'compact':
+      void compactActiveSession()
+      break
     case 'new':
       newTask(selectedProjectId.value || undefined)
       break
@@ -2548,6 +2852,8 @@ function useStarterPrompt(prompt: string): void {
 }
 
 function closeOtherPanelsForFileViewer(): void {
+  ++browserOpenSequence
+  imagePreview.value = null
   closeGitPanel()
   browserPanelOpen.value = false
   browserResult.value = null
@@ -2574,28 +2880,16 @@ async function openUrlInSideBrowser(url: string): Promise<void> {
     await window.seekclaw.openLink?.(url)
     return
   }
+  const sequence = ++browserOpenSequence
   browserError.value = ''
   try {
     const project = projects.value.find(p => p.id === thread.projectId)
     if (project) await ensureRuntimeProject(project)
     const scope = sessionScope(thread, project)
-    if (!thread.sessionId) {
-      const modelRef = thread.modelRef ?? (defaultModel.value || undefined)
-      const response = await window.seekclaw.daemon.request('session.new', {
-        ...scope,
-        modelRef,
-        reasoningLevel: thread.reasoningLevel,
-        networkEnabled: thread.networkEnabled ?? true
-      })
-      thread.sessionId = response.data
-      thread.modelRef = modelRef
-      thread.sessionLoaded = true
-      if (thread.titleSource === 'manual') {
-        await window.seekclaw.daemon.request('session.update', { ...scope, id: thread.sessionId, title: thread.title })
-      }
-    }
-    const state = await window.seekclaw.browser.open({ ...scope, sessionId: thread.sessionId })
-    if (thread !== activeThread.value) return
+    const sessionId = await prepareDraftSession(thread, scope)
+    if (!sessionId) return
+    const state = await window.seekclaw.browser.open({ ...scope, sessionId })
+    if (sequence !== browserOpenSequence || thread !== activeThread.value || activePage.value !== 'main') return
     showConversationBrowser(state)
     const currentTab = state.tabs.find(t => t.id === state.activeTabId) ?? state.tabs[0]
     const isBlankTab = Boolean(
@@ -2705,12 +2999,38 @@ function closeArtifactPreview(): void {
   })
 }
 
+function onImagePreviewRequest(event: Event): void {
+  const request = (event as CustomEvent<ImagePreviewRequest>).detail
+  if (activePage.value !== 'main' || !isImagePreviewSource(request?.src)) return
+  ++browserOpenSequence
+  imagePreview.value = request
+  void nextTick(() => {
+    if (imagePreview.value === request) imagePreviewPanel.value?.focus()
+  })
+}
+
+function closeImagePreview(): void {
+  const trigger = imagePreview.value?.trigger
+  const thread = activeThreadId.value
+  const session = activeThread.value?.sessionId
+  imagePreview.value = null
+  void nextTick(() => {
+    if (imagePreview.value || activePage.value !== 'main' || thread !== activeThreadId.value || session !== activeThread.value?.sessionId) return
+    if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus({ preventScroll: true })
+    else composer.value?.focus()
+  })
+}
+
+watch([activePage, activeThreadId, () => activeThread.value?.sessionId], () => {
+  imagePreview.value = null
+}, { flush: 'sync' })
+
 let unsubscribeSyncRefresh: (() => void) | undefined
 let syncRefreshTimer: number | null = null
 let syncRefreshInFlight = false
 
 const appBodyRef = ref<HTMLElement | null>(null)
-const appBodyWidth = ref(typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 48) : 1200)
+const appBodyWidth = ref(typeof window !== 'undefined' ? Math.max(320, window.innerWidth) : 1200)
 let appBodyResizeObserver: ResizeObserver | null = null
 
 function measureAppBodyWidth(): void {
@@ -2719,12 +3039,15 @@ function measureAppBodyWidth(): void {
   if (measured > 0) {
     appBodyWidth.value = measured
   } else if (typeof window !== 'undefined') {
-    appBodyWidth.value = Math.max(320, window.innerWidth - 48)
+    appBodyWidth.value = Math.max(320, window.innerWidth)
   }
 }
 
 const activeRightPanelMeta = computed<{ preferred: number; min: number } | null>(() => {
   if (activePage.value !== 'main') return null
+  if (imagePreview.value) {
+    return { preferred: imagePreviewWidth.value, min: MIN_IMAGE_PREVIEW_WIDTH }
+  }
   if (activeSubAgent.value && activeThread.value?.sessionId) {
     return { preferred: subagentPanelWidth.value, min: MIN_SUBAGENT_PANEL_WIDTH }
   }
@@ -2762,6 +3085,7 @@ const effectiveSidebarWidth = computed(() => threePaneLayout.value.sidebarWidth)
 const effectiveRightPanelWidth = computed(() => threePaneLayout.value.rightPanelWidth)
 
 watch(activePage, () => {
+  ++browserOpenSequence
   void nextTick(measureAppBodyWidth)
 })
 
@@ -2777,6 +3101,7 @@ onMounted(async () => {
   document.documentElement.dataset.runtimeMode = appInfo.value.runtimeMode || 'desktop'
   projects.value = loadStoredProjects()
   window.addEventListener(ARTIFACT_PREVIEW_REQUEST, onArtifactPreviewRequest)
+  window.addEventListener(IMAGE_PREVIEW_REQUEST, onImagePreviewRequest)
   window.addEventListener(SIDE_LINK_OPEN_REQUEST, onSideLinkOpenRequest)
   unsubscribeBrowser = window.seekclaw.browser.onChanged(handleBrowserState)
   unsubscribeBrowserApproval = window.seekclaw.browser.onApprovalRequest?.(handleBrowserApprovalRequest)
@@ -2807,7 +3132,9 @@ onMounted(async () => {
   measureConversationViewport()
   window.addEventListener('resize', scheduleConversationViewportMeasure)
   if (!daemonState.value.connected) projects.value.forEach((project) => { project.loaded = true })
-  if (activeThread.value) composer.value?.focus()
+  if (activeThread.value && !imagePreview.value && !activePropertiesProject.value && !createProjectOpen.value) {
+    composer.value?.focus()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -2827,6 +3154,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', measureAppBodyWidth)
   window.removeEventListener('resize', scheduleConversationViewportMeasure)
   window.removeEventListener(ARTIFACT_PREVIEW_REQUEST, onArtifactPreviewRequest)
+  window.removeEventListener(IMAGE_PREVIEW_REQUEST, onImagePreviewRequest)
   window.removeEventListener(SIDE_LINK_OPEN_REQUEST, onSideLinkOpenRequest)
   unsubscribeBrowser?.()
   unsubscribeBrowserApproval?.()
@@ -2839,9 +3167,12 @@ watch(theme, applyTheme)
 </script>
 
 <template>
-  <div class="app-shell">
-    <AppTitleBar :sidebar-open="effectiveSidebarOpen" :project-path="globalTaskActive ? undefined : activeProject?.path"
+  <div class="app-shell" :class="{ 'app-shell--standalone': activePage !== 'main', 'app-shell--dock-open': Boolean(activeRightPanelMeta) }">
+    <AppTitleBar :compact-navigation="activePage !== 'main' || !effectiveSidebarOpen"
+      :current-page="activePage" :project-path="globalTaskActive ? undefined : activeProject?.path"
       :zoom-factor="zoomFactor" @change-zoom-factor="applyZoomFactor"
+      @open-chat="closePage" @open-archived="openArchivedTasks" @open-scheduled-tasks="openScheduledTasks"
+      @open-customization="openCustomization('plugins')"
       @toggle-sidebar="handleToggleSidebar" @new-task="newTask(selectedProjectId || undefined)"
       @open-workspace="openWorkspace" @show-project="showActiveProject" @open-settings="openSettings('general')"
       @focus-composer="composer?.focus()" @open-terminal="openProjectTerminal" @open-git-changes="openGitPanel('diff')"
@@ -2849,23 +3180,13 @@ watch(theme, applyTheme)
       @open-dev-tools="openDevTools" @open-about="aboutOpen = true" />
 
     <div class="app-main-layout">
-      <ActivityBar
-        :active-item="currentActivityItem"
-        :sidebar-open="effectiveSidebarOpen"
-        @open-chat="handleActivityChat"
-        @open-archived="openArchivedTasks"
-        @open-scheduled-tasks="openScheduledTasks"
-        @open-customization="openCustomization('plugins')"
-        @open-settings="openSettings('general')"
-      />
-
       <div class="app-workspace-container">
         <div
           ref="appBodyRef"
           class="app-body"
           v-show="activePage === 'main'"
           :class="{ 'sidebar-collapsed': !effectiveSidebarOpen }"
-          :style="{ '--sidebar-width': `${effectiveSidebarWidth}px` }"
+          :style="{ '--sidebar-width': `${effectiveSidebarWidth}px`, '--active-dock-width': `${effectiveRightPanelWidth}px` }"
         >
           <Transition name="sidebar-slide">
             <Sidebar
@@ -2874,7 +3195,6 @@ watch(theme, applyTheme)
               :projects-ready="projectsReady"
               :threads="threads"
               :active-thread-id="activeThreadId"
-              :active-project-id="selectedProjectId"
               :width="effectiveSidebarWidth"
               @new-task="newTask"
               @open-workspace="openWorkspace"
@@ -2884,30 +3204,43 @@ watch(theme, applyTheme)
               @copy-task="copyTask"
               @fork-task="forkTask"
               @archive-task="archiveTask"
-              @restore-task="restoreTask"
-              @delete-task="deleteTask"
               @delete-project="runSidebarAction(() => deleteProject($event))"
               @archive-project-tasks="runSidebarAction(() => archiveProjectTasks($event))"
               @open-project-properties="openProjectProperties"
-              @delete-project-tasks="runSidebarAction(() => deleteProjectTasks($event))"
               @archive-global-tasks="archiveGlobalTasks"
-              @delete-global-tasks="deleteGlobalTasks"
               @resize="handleSidebarResize"
               @collapse="sidebarOpen = false"
               @reset-width="handleSidebarResetWidth"
-            />
+              @toggle-sidebar="hideSidebarFromControl"
+            >
+              <template #footer>
+                <ActivityBar
+                  :version="appInfo.version"
+                  @open-settings="openSettings('general')"
+                />
+              </template>
+            </Sidebar>
           </Transition>
       <Transition name="scrim-fade">
-        <button v-if="effectiveSidebarOpen" class="sidebar-scrim" title="关闭侧栏" @click="sidebarOpen = false" />
+        <button v-if="effectiveSidebarOpen" class="sidebar-scrim" type="button" title="关闭侧栏" aria-label="关闭侧栏" tabindex="-1" @click="hideSidebarFromControl" />
       </Transition>
 
-      <div class="workspace-content">
+      <div class="workspace-content" :class="{ 'workspace-content--image-preview': imagePreview }">
         <main class="workspace-main" v-show="activePage === 'main'">
           <header class="conversation-header">
-            <div class="conversation-title">
+            <button v-if="!effectiveSidebarOpen" ref="sidebarShowButton" class="icon-button shell-sidebar-show"
+              type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false"
+              @click="showSidebarFromToolbar">
+              <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
+            </button>
+            <div class="conversation-title" :title="conversationFullTitle">
+              <span v-if="conversationProjectName" class="conversation-title-project">
+                <Folder :size="12" aria-hidden="true" />
+                <span class="conversation-title-project-name">{{ conversationProjectName }}</span>
+                <span class="conversation-title-separator" aria-hidden="true">/</span>
+              </span>
               <span v-if="activeThread?.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
               <strong v-else>{{ conversationTitle }}</strong>
-              <!--  <small v-if="activeThread">{{ activeProject?.name || '任务' }}</small>-->
             </div>
             <ConversationToolbar
               v-model="conversationQuery"
@@ -2919,11 +3252,12 @@ watch(theme, applyTheme)
               :reconnecting="reconnecting"
               :connection-title="daemonState.error || daemonState.endpoint"
               :connection-label="runtimeConnectionLabel"
-              :changes-open="gitPanelOpen && gitPanelTab === 'diff'"
-              :history-open="gitPanelOpen && gitPanelTab === 'history'"
-              :browser-open="browserPanelOpen || Boolean(browserResult)"
+              :changes-open="!imagePreview && gitPanelOpen && gitPanelTab === 'diff'"
+              :history-open="!imagePreview && gitPanelOpen && gitPanelTab === 'history'"
+              :browser-open="!imagePreview && (browserPanelOpen || Boolean(browserResult))"
               :sidebar-open="effectiveSidebarOpen"
-              @show-project="showActiveProject"
+              @new-task="newTask(selectedProjectId || undefined)"
+              @show-project="activeProject && openProjectProperties(activeProject)"
               @open-terminal="openProjectTerminal"
               @open-changes="openGitPanel('diff')"
               @open-history="openGitPanel('history')"
@@ -2977,9 +3311,21 @@ watch(theme, applyTheme)
               </div>
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.bottomPad}px` }" />
             </div>
-            <div v-else-if="activeThread" class="empty-state">
+            <div v-else-if="activeThread" class="empty-state home-welcome">
               <h1>今天从哪里开始？</h1>
-              <p>{{ activeProject?.name || '任务 · 无工作目录' }}</p>
+              <ComposerProjectSelector
+                v-if="showWelcomeProjectSelector"
+                mode="welcome"
+                :projects="projects"
+                :active-project="activeProject"
+                :active-ssh-id="activeSshConnectionId"
+                :is-global-explicit="isGlobalExplicit"
+                :disabled="activeThread.archived"
+                @select-project="onSelectProjectFromComposer"
+                @select-global="onSelectGlobalFromComposer"
+                @create-project="handleCreateProjectFromComposer"
+              />
+              <p v-else>{{ activeProject?.name || '任务 · 无工作目录' }}</p>
               <div v-if="!activeThread?.archived" class="starter-prompts" aria-label="快速开始">
                 <button v-for="prompt in starterPrompts" :key="prompt.label" type="button" class="starter-prompt-card"
                   :data-tone="prompt.tone" @click="useStarterPrompt(prompt.label)">
@@ -2988,7 +3334,7 @@ watch(theme, applyTheme)
                 </button>
               </div>
             </div>
-            <div v-else class="empty-state no-task-state">
+            <div v-else class="empty-state home-welcome no-task-state">
               <h1>还没有任务</h1>
               <p>新建一个任务以开始使用 SeekClaw</p>
               <button class="secondary-button empty-state-action" @click="newTask(selectedProjectId || undefined)">
@@ -3091,20 +3437,24 @@ watch(theme, applyTheme)
               @cancel="stopTurn"
             />
             <Composer ref="composer" :busy="busy" :obscured="Boolean(activeQuestion)"
-              :disabled="!activeThread || activeThread.archived || conversationLoading || pendingModelChanges.has(activeThread.id)"
+              :disabled="!activeThread || activeThread.archived || conversationLoading"
+              :model-change-pending="composerModelChangePending"
               :disabled-placeholder="!activeThread ? '请选择或新建一个任务开始对话' : conversationLoading ? '正在加载会话…' : '恢复任务后可继续对话'"
               :workspace-path="activeThread?.executionWorkspace || activeProject?.path"
               :has-active-session="Boolean(activeThread?.sessionId)"
-              :model="activeModel"
-              :models="composerModels" :mode="mode" :task-id="activeThread?.id" :supports-images="activeModelSupportsImages"
+              :compact-status="activeCompactionStatus" @cancel-compact="cancelActiveCompaction"
+              :model="activeModel" :context-window="composerContextWindow"
+              :models="composerModels" :model-labels="composerModelLabels" :mode="mode" :task-id="activeThread?.id" :supports-images="activeModelSupportsImages"
               :reasoning-level="activeReasoningLevel" :reasoning-levels="activeModelReasoningLevels"
+              :default-reasoning-level="activeDefaultReasoningLevel"
               :network-enabled="activeThread?.networkEnabled ?? true"
               :optimize-prompt="optimizePrompt" @send="sendMessage" @stop="stopTurn" @change-model="changeModel"
               @change-mode="changeMode" @change-reasoning-level="changeReasoningLevel"
               @change-network="changeNetwork" @command="handleComposerCommand">
               <template v-if="showComposerProjectSelector" #context>
                 <ComposerProjectSelector
-                  :projects="projects"
+                  :mode="showWelcomeProjectSelector ? 'environment' : 'both'"
+                  :projects="showWelcomeProjectSelector ? undefined : projects"
                   :active-project="activeProject"
                   :ssh-connections="sshConnections"
                   :active-ssh-id="activeSshConnectionId"
@@ -3118,7 +3468,7 @@ watch(theme, applyTheme)
                 />
               </template>
             </Composer>
-            <p class="composer-caption">{{ composerCaption }}</p>
+            <p v-if="composerCaption" class="composer-caption">{{ composerCaption }}</p>
           </footer>
         </main>
 
@@ -3140,7 +3490,7 @@ watch(theme, applyTheme)
         </Transition>
         <Transition name="side-panel">
           <ConversationBrowserPanel v-if="activePage === 'main' && browserPanelOpen && browserState && browserState.sessionId === activeThread?.sessionId"
-            :state="browserState" :width="effectiveRightPanelWidth" @changed="handleBrowserState" @resize="resizeBrowserPanel" @close="browserPanelOpen = false" />
+            :state="browserState" :width="effectiveRightPanelWidth" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="resizeBrowserPanel" @close="browserPanelOpen = false" />
         </Transition>
         <Transition name="side-panel">
           <BrowserResultPanel v-if="activePage === 'main' && browserResult"
@@ -3165,6 +3515,9 @@ watch(theme, applyTheme)
             @close="closeFileViewerPanel"
           />
         </Transition>
+        <ImagePreviewPanel v-if="activePage === 'main' && imagePreview" ref="imagePreviewPanel"
+          :src="imagePreview.src" :name="imagePreview.name" :width="effectiveRightPanelWidth"
+          @resize="resizeImagePreview" @close="closeImagePreview" />
         <GitWorkspacePanel v-show="activePage === 'main'" :open="gitPanelOpen" :project="gitPanelProject"
           :initial-tab="gitPanelTab" :diff-override="toolDiff" :width="effectiveRightPanelWidth" @close="dismissGitPanel"
           @resize="resizeGitPanel" @open-terminal="openProjectTerminal" />
@@ -3177,7 +3530,8 @@ watch(theme, applyTheme)
       :initial-tab="customizationTab"
       :daemon-connected="daemonState.connected"
       :workspace-path="currentWorkspacePath"
-      @close="closePage"
+      :back-label="workspaceBackLabel"
+      @close="closeSettingsWorkspacePage"
     />
 
     <SettingsDialog :open="activePage === 'settings' || activePage === 'extensions'"
@@ -3186,23 +3540,28 @@ watch(theme, applyTheme)
       :font-family="fontFamily"
       :mono-font-family="monoFontFamily"
       :zoom-factor="zoomFactor"
+      :show-session-stats="showSessionStats"
       :daemon-connected="daemonState.connected"
       :initial-section="activePage === 'settings' ? settingsSection : extensionsSection"
       :workspace-path="currentWorkspacePath"
       :projects="projects"
       @close="closePage"
+      @open-workspace-page="openSettingsWorkspacePage"
       @change-theme="applyTheme"
       @change-accent-color="applyAccentColor"
       @change-font-family="applyFontFamily"
       @change-mono-font-family="applyMonoFontFamily"
       @change-zoom-factor="applyZoomFactor"
+      @change-show-session-stats="applyShowSessionStats"
        @open-workspace="openWorkspace"
       @runtime-changed="refreshRuntimeState"
       @ssh-changed="loadSshConnections" />
 
-    <ScheduledTasksDialog :open="activePage === 'scheduled'" :projects="projects" :threads="threads" @close="closePage" />
+    <ScheduledTasksDialog :open="activePage === 'scheduled'" :projects="projects" :threads="threads"
+      :back-label="workspaceBackLabel" @close="closeSettingsWorkspacePage" />
 
-    <ArchivedTasksDialog :open="activePage === 'archived'" :projects="projects" :threads="threads" @close="closePage"
+    <ArchivedTasksDialog :open="activePage === 'archived'" :projects="projects" :threads="threads"
+      :back-label="workspaceBackLabel" @close="closeSettingsWorkspacePage"
       @select-thread="selectArchivedThread" @restore-task="restoreTask" @delete-task="deleteTask"
       @delete-all="deleteArchivedTasks" />
       </div>
@@ -3215,13 +3574,11 @@ watch(theme, applyTheme)
       :rename-only="taskRenameOnly"
       :worktree-busy="worktreeBusy" :worktree-error="worktreeError" @worktree="manageTaskWorktree"
       @close="taskSettingsThreadId = ''" @save-title="saveTaskTitle"
-      @archive="settingsThread && archiveTask(settingsThread)" @restore="settingsThread && restoreTask(settingsThread)"
-      @delete="settingsThread && deleteTask(settingsThread)" />
+      @archive="settingsThread && archiveTask(settingsThread)" @restore="settingsThread && restoreTask(settingsThread)" />
 
     <ProjectPropertiesDialog :open="Boolean(activePropertiesProject)" :project="activePropertiesProject ?? undefined"
-      :threads="threads" :saving="projectNameSaving" :save-error="projectNameError"
-      @close="activePropertiesProject = null" @save-name="saveProjectName"
-      @open-extensions="openExtensions" />
+      :model="projectPropertiesModel" :saving="projectNameSaving" :save-error="projectNameError"
+      @close="activePropertiesProject = null" @save-name="saveProjectName" />
 
 
 
@@ -3237,6 +3594,7 @@ watch(theme, applyTheme)
       :open="createProjectOpen"
       :ssh-connections="sshConnections"
       :initial-ssh-id="createProjectInitialSshId"
+      :ssh-dialog-open="sshDialogOpen && sshDialogSource === 'createProject'"
       @close="createProjectOpen = false"
       @create="handleCreateProjectSubmitted"
       @add-ssh="openSshDialogFrom('createProject')"

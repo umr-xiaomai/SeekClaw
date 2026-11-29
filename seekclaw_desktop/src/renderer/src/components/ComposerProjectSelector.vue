@@ -1,18 +1,21 @@
 <script setup lang="ts">
 import { Check, Folder, Globe, Laptop, Plus, Search, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { isSshWorkspacePath, parseSshWorkspacePath, type SshConnectionInfo } from '../../../shared/ssh'
 import type { ProjectItem } from '../types'
 import { pathName } from '../app-helpers'
 
 const props = withDefaults(defineProps<{
-  projects: ProjectItem[]
+  mode?: 'both' | 'environment' | 'welcome'
+  projects?: ProjectItem[]
   activeProject?: ProjectItem | null
   sshConnections?: SshConnectionInfo[]
   activeSshId?: string | null
   isGlobalExplicit?: boolean
   disabled?: boolean
 }>(), {
+  mode: 'both',
+  projects: () => [],
   activeProject: null,
   sshConnections: () => [],
   activeSshId: null,
@@ -34,6 +37,7 @@ const triggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const menuStyle = ref<Record<string, string>>({})
+const projectPlacement = ref<'above' | 'below'>('above')
 
 const isEnvOpen = ref(false)
 const envSearchQuery = ref('')
@@ -88,6 +92,25 @@ function updatePosition(): void {
   if (!triggerRef.value) return
   const rect = triggerRef.value.getBoundingClientRect()
   const gap = 8
+  if (props.mode === 'welcome') {
+    const margin = 12
+    const width = Math.min(300, window.innerWidth - margin * 2)
+    const center = rect.left + (rect.width - width) / 2
+    const left = Math.max(margin, Math.min(center, window.innerWidth - width - margin))
+    const spaceBelow = window.innerHeight - rect.bottom - gap - margin
+    const spaceAbove = rect.top - gap - margin
+    // Prefer space for the search, footer, and at least one result below the trigger.
+    const below = spaceBelow >= 200 || spaceBelow >= spaceAbove
+    projectPlacement.value = below ? 'below' : 'above'
+    menuStyle.value = {
+      left: `${left}px`,
+      ...(below ? { top: `${rect.bottom + gap}px` } : { bottom: `${window.innerHeight - rect.top + gap}px` }),
+      width: `${width}px`,
+      maxHeight: `${Math.max(0, Math.min(400, below ? spaceBelow : spaceAbove))}px`
+    }
+    return
+  }
+  projectPlacement.value = 'above'
   const width = Math.min(300, Math.max(260, window.innerWidth - 24))
   const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))
   const bottom = window.innerHeight - rect.top + gap
@@ -177,11 +200,9 @@ function openEnvMenu(): void {
   })
 }
 
-watch([envSearchQuery, () => props.sshConnections?.length ?? 0], () => {
-  if (isEnvOpen.value) {
-    void nextTick(updateEnvPosition)
-  }
-})
+watch(() => isEnvOpen.value ? [envSearchQuery.value, props.sshConnections.length] : null, (current, previous) => {
+  if (current && previous) updateEnvPosition()
+}, { flush: 'post' })
 
 function closeEnvMenu(restoreFocus = false): void {
   isEnvOpen.value = false
@@ -290,25 +311,35 @@ function handleWindowResize(): void {
   if (isEnvOpen.value) updateEnvPosition()
 }
 
-watch([isOpen, isEnvOpen], ([projOpen, envOpen]) => {
-  if (projOpen || envOpen) {
-    window.addEventListener('pointerdown', handleOutsidePointer)
-    window.addEventListener('resize', handleWindowResize)
-  } else {
+watch(() => isOpen.value || isEnvOpen.value, (open, _, onCleanup) => {
+  if (!open) return
+  window.addEventListener('pointerdown', handleOutsidePointer)
+  window.addEventListener('resize', handleWindowResize)
+  onCleanup(() => {
     window.removeEventListener('pointerdown', handleOutsidePointer)
     window.removeEventListener('resize', handleWindowResize)
-  }
+  })
 })
 
-onBeforeUnmount(() => {
-  window.removeEventListener('pointerdown', handleOutsidePointer)
-  window.removeEventListener('resize', handleWindowResize)
+watch(() => isOpen.value && props.mode === 'welcome', (open, _, onCleanup) => {
+  if (!open) return
+  const handleScroll = (event: Event): void => {
+    if (event.target instanceof Node && event.target.contains(triggerRef.value)) updatePosition()
+  }
+  window.addEventListener('scroll', handleScroll, true)
+  onCleanup(() => window.removeEventListener('scroll', handleScroll, true))
+})
+
+watch(() => props.mode, (mode) => {
+  if (mode === 'environment') closeMenu()
+  if (mode === 'welcome') closeEnvMenu()
 })
 </script>
 
 <template>
-  <div class="composer-project-bar">
+  <div class="composer-project-bar" :class="{ 'composer-project-bar--welcome': mode === 'welcome' }">
     <button
+      v-if="mode !== 'welcome'"
       ref="envTriggerRef"
       type="button"
       class="composer-context-pill composer-env-btn"
@@ -321,9 +352,10 @@ onBeforeUnmount(() => {
     >
       <Globe v-if="activeSsh" :size="15" aria-hidden="true" />
       <Laptop v-else :size="15" aria-hidden="true" />
-      <span>{{ envLabel }}</span>
+      <span class="composer-env-name">{{ envLabel }}</span>
     </button>
     <button
+      v-if="mode !== 'environment'"
       ref="triggerRef"
       type="button"
       class="composer-context-pill composer-project-btn"
@@ -340,7 +372,7 @@ onBeforeUnmount(() => {
     </button>
   </div>
 
-  <Teleport to="body">
+  <Teleport v-if="mode !== 'welcome'" to="body">
     <Transition name="select-popover">
       <div
         v-if="isEnvOpen"
@@ -420,13 +452,14 @@ onBeforeUnmount(() => {
     </Transition>
   </Teleport>
 
-  <Teleport to="body">
+  <Teleport v-if="mode !== 'environment'" to="body">
     <Transition name="select-popover">
       <div
         v-if="isOpen"
         ref="menuRef"
         class="composer-project-popover"
-        data-placement="above"
+        :class="{ 'composer-project-popover--welcome': mode === 'welcome' }"
+        :data-placement="projectPlacement"
         :style="menuStyle"
         role="dialog"
         aria-label="选择工作区项目"
@@ -506,9 +539,15 @@ onBeforeUnmount(() => {
   align-items: center;
   width: 100%;
   min-width: 0;
-  gap: 6px;
+  gap: 2px;
   position: relative;
   z-index: 1;
+}
+
+.composer-project-bar--welcome {
+  width: auto;
+  max-width: 100%;
+  margin-top: 8px;
 }
 
 .composer-context-pill {
@@ -517,7 +556,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 0;
   min-height: 28px;
-  padding: 4px 12px;
+  padding: 4px 7px;
   font-size: 13px;
   font-weight: 500;
   background: transparent;
@@ -567,23 +606,41 @@ onBeforeUnmount(() => {
 
 .composer-project-name {
   min-width: 0;
-  max-width: 240px;
+  max-width: 11rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+@container chat-composer (max-width: 500px) {
+  .composer-env-name { display: none; }
+}
+
+@container chat-composer (max-width: 410px) {
+  .composer-project-name { display: none; }
+  .composer-project-btn { flex: none; }
+}
+
 .composer-project-popover {
   position: fixed;
   width: 300px;
-  background: var(--surface-raised);
-  border: 1px solid var(--border);
-  border-radius: 18px;
-  box-shadow: 0 12px 32px rgb(0 0 0 / 10%), 0 2px 8px rgb(0 0 0 / 5%);
+  border: 1px solid var(--chat-popover-edge);
+  border-radius: 14px;
+  background: var(--chat-popover-bg);
+  box-shadow: var(--chat-popover-shadow);
   z-index: 1000;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.composer-project-popover--welcome .project-list-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-project-popover--welcome :is(.project-search-row, .project-popover-divider, .project-popover-footer) {
+  flex-shrink: 0;
 }
 
 .project-search-row {

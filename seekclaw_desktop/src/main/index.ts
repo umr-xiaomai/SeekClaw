@@ -13,6 +13,7 @@ import { ConversationBrowser } from './conversation-browser.js'
 import type { BrowserApprovalDecision, BrowserApprovalRequest, BrowserCommand, BrowserPanelLayout } from '../shared/browser.js'
 import { DaemonClient } from './daemon-client.js'
 import { configureDesktopPaths } from './desktop-paths.js'
+import { readUsageDashboard } from './usage-dashboard.js'
 import { PendingApprovalCache } from './pending-approval-cache.js'
 import { checkoutGitBranch, createGitBranch, getGitBranches, getGitCommitDiff, getGitHistory, getGitOverview, listWorkspaceFiles, openProjectTerminal, revertFileDiffs } from './project-tools.js'
 import { createServerDirectory, listServerDirectory, listServerRoots, readServerImages, saveUploadedFile } from './web-fs.js'
@@ -190,9 +191,9 @@ async function stopManagedDaemon(): Promise<void> {
 function nativeWindowColors(): { background: string; titlebar: string; symbols: string } {
   const dark = nativeTheme.shouldUseDarkColors
   return {
-    background: dark ? '#181818' : '#fafafa',
-    titlebar: dark ? '#191919' : '#eceef2',
-    symbols: dark ? '#f2f2f2' : '#343434'
+    background: dark ? '#181818' : '#ffffff',
+    titlebar: dark ? '#181818' : '#ffffff',
+    symbols: dark ? '#ffffff' : '#1a1c1f'
   }
 }
 
@@ -204,7 +205,7 @@ function syncNativeWindowTheme(): void {
     mainWindow.setTitleBarOverlay({
       color: supportsMica ? '#00000000' : colors.titlebar,
       symbolColor: colors.symbols,
-      height: 48
+      height: 46
     })
   }
 }
@@ -314,7 +315,7 @@ function createWindow(): void {
     titleBarOverlay: process.platform === 'darwin' ? false : {
       color: supportsMica ? '#00000000' : colors.titlebar,
       symbolColor: colors.symbols,
-      height: 48
+      height: 46
     },
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
@@ -404,6 +405,13 @@ function registerIpc(): void {
     ...buildAppInfo(),
     runtimeMode: 'desktop' as const
   }))
+
+  ipcMain.handle('usage:dashboard', (event, query?: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Usage dashboard is available only to the main application')
+    }
+    return readUsageDashboard(desktopPaths.userProfile, query)
+  })
 
   ipcMain.handle('web-server:status', () => lanWebServer.getStatus())
   ipcMain.handle('web-server:update', (_event, patch: Partial<WebServerConfig>) => lanWebServer.updateConfig(patch))

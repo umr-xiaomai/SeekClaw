@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computeThreePaneLayout } from './three-pane-layout'
+import { computeThreePaneLayout, loadDesktopSidebarWidth } from './three-pane-layout'
 
 describe('computeThreePaneLayout', () => {
   it('preserves preferred widths on wide 1920px+ desktop', () => {
@@ -116,3 +116,25 @@ describe('computeThreePaneLayout', () => {
     })
   })
 })
+
+describe('desktop sidebar width preference', () => {
+  function createStorage(entries: Record<string, string> = {}) {
+    const data = new Map(Object.entries(entries))
+    return {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => { data.set(key, value) }
+    }
+  }
+
+  it('defaults to 275px for new and obsolete preferences', () => {
+    expect(loadDesktopSidebarWidth(createStorage())).toBe(275)
+    expect(loadDesktopSidebarWidth(createStorage({ 'seekclaw-sidebar-width-v1': '300' }))).toBe(275)
+  })
+
+  it('preserves explicitly saved 240px and migrated widths', () => {
+    expect(loadDesktopSidebarWidth(createStorage({ 'seekclaw-sidebar-width-v2': '240' }))).toBe(240)
+    const legacy = createStorage({ 'seekclaw-sidebar-width-v1': '230' })
+    expect(loadDesktopSidebarWidth(legacy)).toBe(230)
+    expect(legacy.getItem('seekclaw-sidebar-width-v2')).toBe('230')
+  })
+});

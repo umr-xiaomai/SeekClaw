@@ -69,20 +69,40 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
         }
     }
 
-    public ScreenMetrics GetScreenMetrics()
+    // Window rectangles and GDI capture should use the same physical coordinate space even
+    // when the hosting process already selected a different DPI mode.
+    private readonly struct DesktopDpiScope(IntPtr previousContext) : IDisposable
     {
-        if (!OperatingSystem.IsWindows()) return ScreenMetrics.Default;
+        public static DesktopDpiScope Enter()
+        {
+            try
+            {
+                var previous = Win32.SetThreadDpiAwarenessContext(Win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                if (previous == IntPtr.Zero)
+                    previous = Win32.SetThreadDpiAwarenessContext(Win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+                return new(previous);
+            }
+            catch (EntryPointNotFoundException) { return default; }
+        }
+
+        public void Dispose()
+        {
+            if (previousContext != IntPtr.Zero) Win32.SetThreadDpiAwarenessContext(previousContext);
+        }
+    }
+
+    public bool SupportsLiveCaptureGeometry => OperatingSystem.IsWindows();
+    public ScreenMetrics? GetLiveCaptureGeometry() => ReadScreenMetrics();
+    public ScreenMetrics GetScreenMetrics() => ReadScreenMetrics() ?? ScreenMetrics.Default;
+
+    private static ScreenMetrics? ReadScreenMetrics()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
         EnsureDpiAwareness();
+        using var dpi = DesktopDpiScope.Enter();
 
         var hdc = Win32.GetDC(IntPtr.Zero);
-        if (hdc == IntPtr.Zero)
-        {
-            var fallbackW = Win32.GetSystemMetrics(Win32.SM_CXSCREEN);
-            var fallbackH = Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
-            var w = fallbackW > 0 ? fallbackW : 1920;
-            var h = fallbackH > 0 ? fallbackH : 1080;
-            return new ScreenMetrics(w, h, w, h, 1.0);
-        }
+        if (hdc == IntPtr.Zero) return null;
 
         try
         {
@@ -96,6 +116,7 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
                 physH = Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
             }
 
+            if (physW <= 0 || physH <= 0) return null;
             var scale = logPixelsX > 0 ? (double)logPixelsX / 96.0 : 1.0;
             if (scale < 0.5 || scale > 5.0) scale = 1.0;
 
@@ -126,7 +147,9 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
 
         return Task.Run(() =>
         {
-            var metrics = GetScreenMetrics();
+            ct.ThrowIfCancellationRequested();
+            using var dpi = DesktopDpiScope.Enter();
+            if (ReadScreenMetrics() is not { } metrics) return null;
             var width = metrics.PhysicalWidth;
             var height = metrics.PhysicalHeight;
 
@@ -211,6 +234,7 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
                                     ScaleFactor: metrics.ScaleFactor,
                                     OriginX: metrics.OriginX,
                                     OriginY: metrics.OriginY);
+                                ct.ThrowIfCancellationRequested();
                                 _lastCapture = capture;
                                 return capture;
                             }
@@ -251,6 +275,8 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
 
         return Task.Run(() =>
         {
+            ct.ThrowIfCancellationRequested();
+            using var dpi = DesktopDpiScope.Enter();
             var fgHwnd = Win32.GetForegroundWindow();
             string? windowTitle = null;
             if (fgHwnd != IntPtr.Zero)
@@ -273,6 +299,7 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
 
                 Win32.EnumChildWindows(fgHwnd, (childHwnd, _) =>
                 {
+                    if (ct.IsCancellationRequested) return false;
                     if (Win32.IsWindowVisible(childHwnd))
                     {
                         Win32.GetWindowRect(childHwnd, out var childRect);
@@ -314,314 +341,237 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
                     Children: childElements));
             }
 
+            ct.ThrowIfCancellationRequested();
             return UiHierarchyResult.Ok(windowTitle, elements);
         }, ct);
     }
 
-    public async Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct)
+    public Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows())
-            return ActionResult.Failed("Click is only supported on Windows in WindowsDriver.", "click");
+            return Task.FromResult(ActionResult.Failed("Click is only supported on Windows in WindowsDriver.", "click"));
 
-        return await Task.Run(async () =>
-        {
-            await SmoothMoveCursorAsync(x, y, ct).ConfigureAwait(false);
-            await Task.Delay(30, ct).ConfigureAwait(false);
-
-            uint downFlag, upFlag;
-            switch (button)
-            {
-                case MouseButton.Right:
-                    downFlag = Win32.MOUSEEVENTF_RIGHTDOWN;
-                    upFlag = Win32.MOUSEEVENTF_RIGHTUP;
-                    break;
-                case MouseButton.Middle:
-                    downFlag = Win32.MOUSEEVENTF_MIDDLEDOWN;
-                    upFlag = Win32.MOUSEEVENTF_MIDDLEUP;
-                    break;
-                case MouseButton.Left:
-                default:
-                    downFlag = Win32.MOUSEEVENTF_LEFTDOWN;
-                    upFlag = Win32.MOUSEEVENTF_LEFTUP;
-                    break;
-            }
-
-            for (var i = 0; i < Math.Max(1, clickCount); i++)
-            {
-                var inputDown = new Win32.INPUT
-                {
-                    type = Win32.INPUT_MOUSE,
-                    U = new Win32.InputUnion
-                    {
-                        mi = new Win32.MOUSEINPUT { dwFlags = downFlag }
-                    }
-                };
-                var inputUp = new Win32.INPUT
-                {
-                    type = Win32.INPUT_MOUSE,
-                    U = new Win32.InputUnion
-                    {
-                        mi = new Win32.MOUSEINPUT { dwFlags = upFlag }
-                    }
-                };
-
-                Win32.SendInput(1, [inputDown], Marshal.SizeOf<Win32.INPUT>());
-                await Task.Delay(25, ct).ConfigureAwait(false);
-                Win32.SendInput(1, [inputUp], Marshal.SizeOf<Win32.INPUT>());
-
-                if (i < clickCount - 1)
-                {
-                    await Task.Delay(60, ct).ConfigureAwait(false);
-                }
-            }
-
-            var clickDesc = clickCount == 2 ? "Double clicked" : "Clicked";
-            return ActionResult.Ok($"{clickDesc} {button} button at ({x}, {y})", "click", x, y);
-        }, ct);
-    }
-
-    public async Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct)
-    {
-        if (!OperatingSystem.IsWindows())
-            return ActionResult.Failed("MoveMouse is only supported on Windows.", "move");
-
-        await Task.Run(async () =>
-        {
-            await SmoothMoveCursorAsync(x, y, ct).ConfigureAwait(false);
-        }, ct).ConfigureAwait(false);
-
-        return ActionResult.Ok($"Mouse moved to ({x}, {y})", "move", x, y);
-    }
-
-    private static async Task SmoothMoveCursorAsync(int targetX, int targetY, CancellationToken ct)
-    {
-        var startX = targetX;
-        var startY = targetY;
-
-        if (Win32.GetCursorPos(out var pt))
-        {
-            startX = pt.X;
-            startY = pt.Y;
-        }
-
-        var dx = targetX - startX;
-        var dy = targetY - startY;
-        var distance = Math.Sqrt((double)dx * dx + (double)dy * dy);
-
-        if (distance <= 4)
-        {
-            Win32.SetCursorPos(targetX, targetY);
-            return;
-        }
-
-        const int stepIntervalMs = 10;
-        var durationMs = Math.Clamp((int)(distance * 0.22), 70, 240);
-        var totalSteps = Math.Max(4, durationMs / stepIntervalMs);
-
-        for (var step = 1; step <= totalSteps; step++)
+        return Task.Run(async () =>
         {
             ct.ThrowIfCancellationRequested();
-            var t = (double)step / totalSteps;
-            var curX = (int)Math.Round(startX + dx * t);
-            var curY = (int)Math.Round(startY + dy * t);
+            var target = GetPointerWindow(x, y);
+            if (target is null || !await SmoothMoveCursorAsync(x, y, ct).ConfigureAwait(false))
+                return ActionResult.Failed("Could not position the cursor at a Windows target.", "click");
+            await Task.Delay(30, ct).ConfigureAwait(false);
 
-            Win32.SetCursorPos(curX, curY);
-            await Task.Delay(stepIntervalMs, ct).ConfigureAwait(false);
-        }
-
-        Win32.SetCursorPos(targetX, targetY);
-    }
-
-    public async Task<ActionResult> TypeTextAsync(string text, CancellationToken ct)
-    {
-        if (!OperatingSystem.IsWindows())
-            return ActionResult.Failed("TypeText is only supported on Windows.", "type");
-
-        if (string.IsNullOrEmpty(text))
-            return ActionResult.Ok("Empty text sent", "type");
-
-        return await Task.Run(async () =>
-        {
-            foreach (var ch in text)
+            var (down, up) = button switch
+            {
+                MouseButton.Right => (Win32.MOUSEEVENTF_RIGHTDOWN, Win32.MOUSEEVENTF_RIGHTUP),
+                MouseButton.Middle => (Win32.MOUSEEVENTF_MIDDLEDOWN, Win32.MOUSEEVENTF_MIDDLEUP),
+                _ => (Win32.MOUSEEVENTF_LEFTDOWN, Win32.MOUSEEVENTF_LEFTUP)
+            };
+            for (var i = 0; i < Math.Max(1, clickCount); i++)
             {
                 ct.ThrowIfCancellationRequested();
-
-                var inputDown = new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    U = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT
-                        {
-                            wScan = ch,
-                            dwFlags = Win32.KEYEVENTF_UNICODE
-                        }
-                    }
-                };
-
-                var inputUp = new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    U = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT
-                        {
-                            wScan = ch,
-                            dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP
-                        }
-                    }
-                };
-
-                Win32.SendInput(1, [inputDown], Marshal.SizeOf<Win32.INPUT>());
-                await Task.Delay(10, ct).ConfigureAwait(false);
-                Win32.SendInput(1, [inputUp], Marshal.SizeOf<Win32.INPUT>());
-                await Task.Delay(15, ct).ConfigureAwait(false);
+                if (!CursorMatches(x, y, target))
+                    return ActionResult.Failed("The cursor or window under it changed before the click.", "click");
+                if (SendBatch([MouseInput(down), MouseInput(up)], 1, ct) is { } failure)
+                    return ActionResult.Failed(failure, "click");
+                if (i < clickCount - 1) await Task.Delay(60, ct).ConfigureAwait(false);
             }
 
-            return ActionResult.Ok($"Typed {text.Length} characters", "type", target: text);
+            var description = clickCount == 2 ? "Double clicked" : "Clicked";
+            return ActionResult.Ok($"{description} {button} button at ({x}, {y})", "click", x, y);
         }, ct);
     }
 
-    public async Task<ActionResult> SendKeyAsync(string keyCombo, CancellationToken ct)
+    public Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows())
-            return ActionResult.Failed("SendKey is only supported on Windows.", "key");
+            return Task.FromResult(ActionResult.Failed("MoveMouse is only supported on Windows.", "move"));
 
-        if (string.IsNullOrWhiteSpace(keyCombo))
-            return ActionResult.Failed("Key combination cannot be empty.", "key");
+        return Task.Run(async () => await SmoothMoveCursorAsync(x, y, ct).ConfigureAwait(false)
+            ? ActionResult.Ok($"Mouse moved to ({x}, {y})", "move", x, y)
+            : ActionResult.Failed("Windows could not move the cursor to the requested point.", "move"), ct);
+    }
 
-        return await Task.Run(async () =>
+    private static async Task<bool> SmoothMoveCursorAsync(int targetX, int targetY, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (Win32.GetPhysicalCursorPos(out var start))
         {
-            var parts = keyCombo.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var dx = (double)targetX - start.X;
+            var dy = (double)targetY - start.Y;
+            var distance = Math.Sqrt(dx * dx + dy * dy);
+            if (distance > 4)
+            {
+                const int stepIntervalMs = 10;
+                var durationMs = (int)Math.Clamp(distance * 0.22, 70, 240);
+                var totalSteps = durationMs / stepIntervalMs;
+                for (var step = 1; step < totalSteps; step++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var t = (double)step / totalSteps;
+                    if (!Win32.SetPhysicalCursorPos((int)Math.Round(start.X + dx * t), (int)Math.Round(start.Y + dy * t)))
+                        return false;
+                    await Task.Delay(stepIntervalMs, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        ct.ThrowIfCancellationRequested();
+        return Win32.SetPhysicalCursorPos(targetX, targetY) && Win32.GetPhysicalCursorPos(out var end)
+            && end.X == targetX && end.Y == targetY;
+    }
+
+    public Task<ActionResult> TypeTextAsync(string text, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+            return Task.FromResult(ActionResult.Failed("TypeText is only supported on Windows.", "type"));
+
+        return Task.Run(async () =>
+        {
+            var target = GetForegroundIdentity();
+            // Keep surrogate pairs together, and stop between characters if the foreground changes.
+            foreach (var rune in text.EnumerateRunes())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (target is null || target != GetForegroundIdentity())
+                    return ActionResult.Failed("The Windows foreground target is missing or changed while typing.", "type");
+                var units = rune.ToString();
+                var batch = new Win32.INPUT[units.Length * 2];
+                for (var i = 0; i < units.Length; i++)
+                {
+                    batch[i * 2] = KeyInput(0, units[i], Win32.KEYEVENTF_UNICODE);
+                    batch[i * 2 + 1] = KeyInput(0, units[i], Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP);
+                }
+                // A surrogate pair is one batch of consecutive down/up pairs.
+                if (SendBatch(batch, 0, ct, interleavedPairs: true) is { } failure)
+                    return ActionResult.Failed(failure, "type");
+                await Task.Delay(25, ct).ConfigureAwait(false);
+            }
+            return ActionResult.Ok($"Typed {text.Length} characters", "type");
+        }, ct);
+    }
+
+    public Task<ActionResult> SendKeyAsync(string keyCombo, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+            return Task.FromResult(ActionResult.Failed("SendKey is only supported on Windows.", "key"));
+
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var target = GetForegroundIdentity();
             var modifiers = new List<ushort>();
             ushort mainKey = 0;
-
-            foreach (var part in parts)
+            foreach (var part in keyCombo.Split('+', StringSplitOptions.TrimEntries))
             {
-                var lower = part.ToLowerInvariant();
-                switch (lower)
+                var token = part.ToLowerInvariant();
+                var modifier = token switch
                 {
-                    case "ctrl":
-                    case "control":
-                        modifiers.Add(Win32.VK_CONTROL);
-                        break;
-                    case "alt":
-                    case "menu":
-                        modifiers.Add(Win32.VK_MENU);
-                        break;
-                    case "shift":
-                        modifiers.Add(Win32.VK_SHIFT);
-                        break;
-                    case "win":
-                    case "super":
-                    case "cmd":
-                        modifiers.Add(Win32.VK_LWIN);
-                        break;
-                    default:
-                        mainKey = ResolveVirtualKey(lower);
-                        break;
+                    "ctrl" or "control" => Win32.VK_CONTROL,
+                    "alt" or "menu" => Win32.VK_MENU,
+                    "shift" => Win32.VK_SHIFT,
+                    "win" or "super" or "cmd" => Win32.VK_LWIN,
+                    _ => (ushort)0
+                };
+                if (modifier != 0)
+                {
+                    if (!modifiers.Contains(modifier)) modifiers.Add(modifier);
+                    continue;
                 }
+                var key = ResolveVirtualKey(token);
+                if (key == 0 || mainKey != 0)
+                    return ActionResult.Failed("Unsupported Windows key combination.", "key");
+                mainKey = key;
             }
+            if (mainKey != 0) modifiers.Add(mainKey);
+            if (target is null || target != GetForegroundIdentity())
+                return ActionResult.Failed("The Windows foreground target is missing or changed before the key action.", "key");
 
-            // Press modifiers down
-            foreach (var mod in modifiers)
-            {
-                SendVk(mod, false);
-                await Task.Delay(10, ct).ConfigureAwait(false);
-            }
-
-            if (mainKey != 0)
-            {
-                SendVk(mainKey, false);
-                await Task.Delay(20, ct).ConfigureAwait(false);
-                SendVk(mainKey, true);
-                await Task.Delay(10, ct).ConfigureAwait(false);
-            }
-
-            // Release modifiers in reverse order
-            for (var i = modifiers.Count - 1; i >= 0; i--)
-            {
-                SendVk(modifiers[i], true);
-                await Task.Delay(10, ct).ConfigureAwait(false);
-            }
-
-            return ActionResult.Ok($"Executed key combination: {keyCombo}", "key", target: keyCombo);
+            Win32.INPUT[] batch = [.. modifiers.Select(vk => VirtualKeyInput(vk, false)),
+                .. Enumerable.Reverse(modifiers).Select(vk => VirtualKeyInput(vk, true))];
+            return SendBatch(batch, modifiers.Count, ct) is { } failure
+                ? ActionResult.Failed(failure, "key")
+                : ActionResult.Ok($"Executed key combination: {keyCombo}", "key", target: keyCombo);
         }, ct);
     }
 
-    public async Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct)
+    public Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows())
-            return ActionResult.Failed("Scroll is only supported on Windows.", "scroll");
+            return Task.FromResult(ActionResult.Failed("Scroll is only supported on Windows.", "scroll"));
 
-        return await Task.Run(async () =>
+        return Task.Run(async () =>
         {
-            if (x >= 0 && y >= 0)
+            ct.ThrowIfCancellationRequested();
+            if (deltaX == 0 && deltaY == 0)
+                return ActionResult.Ok("No scroll delta requested.", "scroll", x, y);
+            // The direct driver API historically accepts (-1, -1) to scroll at the cursor.
+            if (x == -1 && y == -1)
             {
-                await SmoothMoveCursorAsync(x, y, ct).ConfigureAwait(false);
-                await Task.Delay(20, ct).ConfigureAwait(false);
+                if (!Win32.GetPhysicalCursorPos(out var point))
+                    return ActionResult.Failed("Could not read the Windows cursor position.", "scroll");
+                (x, y) = (point.X, point.Y);
             }
+            var target = GetPointerWindow(x, y);
+            if (target is null || !await SmoothMoveCursorAsync(x, y, ct).ConfigureAwait(false))
+                return ActionResult.Failed("Could not position the cursor at a Windows target.", "scroll");
+            await Task.Delay(20, ct).ConfigureAwait(false);
+            if (!CursorMatches(x, y, target))
+                return ActionResult.Failed("The cursor or window under it changed before scrolling.", "scroll");
 
-            if (deltaY != 0)
-            {
-                var input = new Win32.INPUT
-                {
-                    type = Win32.INPUT_MOUSE,
-                    U = new Win32.InputUnion
-                    {
-                        mi = new Win32.MOUSEINPUT
-                        {
-                            mouseData = unchecked((uint)deltaY),
-                            dwFlags = Win32.MOUSEEVENTF_WHEEL
-                        }
-                    }
-                };
-                Win32.SendInput(1, [input], Marshal.SizeOf<Win32.INPUT>());
-            }
-
-            if (deltaX != 0)
-            {
-                var input = new Win32.INPUT
-                {
-                    type = Win32.INPUT_MOUSE,
-                    U = new Win32.InputUnion
-                    {
-                        mi = new Win32.MOUSEINPUT
-                        {
-                            mouseData = unchecked((uint)deltaX),
-                            dwFlags = Win32.MOUSEEVENTF_HWHEEL
-                        }
-                    }
-                };
-                Win32.SendInput(1, [input], Marshal.SizeOf<Win32.INPUT>());
-            }
-
-            return ActionResult.Ok($"Scrolled deltaX: {deltaX}, deltaY: {deltaY}", "scroll", x, y);
+            var inputs = new List<Win32.INPUT>(2);
+            if (deltaY != 0) inputs.Add(MouseInput(Win32.MOUSEEVENTF_WHEEL, deltaY));
+            if (deltaX != 0) inputs.Add(MouseInput(Win32.MOUSEEVENTF_HWHEEL, deltaX));
+            return SendBatch(inputs.ToArray(), 0, ct) is { } failure
+                ? ActionResult.Failed(failure, "scroll")
+                : ActionResult.Ok($"Scrolled deltaX: {deltaX}, deltaY: {deltaY}", "scroll", x, y);
         }, ct);
     }
 
-    private static void SendVk(ushort vk, bool isKeyUp)
-    {
-        uint flags = 0;
-        if (isKeyUp) flags |= Win32.KEYEVENTF_KEYUP;
-        if (vk is Win32.VK_LWIN or Win32.VK_RWIN or Win32.VK_UP or Win32.VK_DOWN or Win32.VK_LEFT or Win32.VK_RIGHT)
-        {
-            flags |= Win32.KEYEVENTF_EXTENDEDKEY;
-        }
+    private static string? GetPointerWindow(int x, int y) =>
+        GetWindowIdentity(Win32.WindowFromPhysicalPoint(new Win32.POINT { X = x, Y = y }));
 
-        var input = new Win32.INPUT
+    private static bool CursorMatches(int x, int y, string window) =>
+        Win32.GetPhysicalCursorPos(out var cursor) && cursor.X == x && cursor.Y == y && GetPointerWindow(x, y) == window;
+
+    private static Win32.INPUT MouseInput(uint flags, int data = 0) => new()
+    {
+        type = Win32.INPUT_MOUSE,
+        U = new Win32.InputUnion { mi = new Win32.MOUSEINPUT { dwFlags = flags, mouseData = unchecked((uint)data) } }
+    };
+
+    private static Win32.INPUT KeyInput(ushort vk, ushort scan, uint flags) => new()
+    {
+        type = Win32.INPUT_KEYBOARD,
+        U = new Win32.InputUnion { ki = new Win32.KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags } }
+    };
+
+    private static Win32.INPUT VirtualKeyInput(ushort vk, bool isKeyUp)
+    {
+        var flags = isKeyUp ? Win32.KEYEVENTF_KEYUP : 0;
+        if (vk is Win32.VK_LWIN or Win32.VK_RWIN or Win32.VK_UP or Win32.VK_DOWN or Win32.VK_LEFT or Win32.VK_RIGHT)
+            flags |= Win32.KEYEVENTF_EXTENDEDKEY;
+        return KeyInput(vk, 0, flags);
+    }
+
+    internal static string? SendBatch(Win32.INPUT[] inputs, int pressCount, CancellationToken ct,
+        Func<Win32.INPUT[], uint>? send = null, bool interleavedPairs = false)
+    {
+        ct.ThrowIfCancellationRequested();
+        send ??= items => Win32.SendInput((uint)items.Length, items, Marshal.SizeOf<Win32.INPUT>());
+        var sent = (int)send(inputs);
+        if (sent == inputs.Length) return null;
+
+        // Release only confirmed presses that have no matching release in the accepted prefix.
+        // This cleanup must run even if cancellation occurred during the native call.
+        Win32.INPUT[] releases = [];
+        if (interleavedPairs && sent % 2 == 1 && sent < inputs.Length)
+            releases = [inputs[sent]];
+        else if (pressCount > 0 && sent > 0 && sent < inputs.Length)
         {
-            type = Win32.INPUT_KEYBOARD,
-            U = new Win32.InputUnion
-            {
-                ki = new Win32.KEYBDINPUT
-                {
-                    wVk = vk,
-                    dwFlags = flags
-                }
-            }
-        };
-        Win32.SendInput(1, [input], Marshal.SizeOf<Win32.INPUT>());
+            var firstRelease = Math.Max(sent, inputs.Length - Math.Min(sent, pressCount));
+            releases = inputs[firstRelease..];
+        }
+        var cleanupFailed = releases.Length > 0 && send(releases) != releases.Length;
+        return $"Windows accepted {sent} of {inputs.Length} input events." +
+            (cleanupFailed ? " Windows also rejected some cleanup releases." : "");
     }
 
     private static ushort ResolveVirtualKey(string key) => key switch
@@ -657,8 +607,29 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
         _ => 0
     };
 
+    public bool SupportsForegroundIdentity => OperatingSystem.IsWindows();
+
+    private static string? GetForegroundIdentity() => GetWindowIdentity(Win32.GetForegroundWindow());
+
+    private static string? GetWindowIdentity(IntPtr window)
+    {
+        using var dpi = DesktopDpiScope.Enter();
+        if (window == IntPtr.Zero || Win32.GetWindowThreadProcessId(window, out var processId) == 0
+            || !Win32.GetWindowRect(window, out var rect))
+            return null;
+        // A moved or resized window can make screenshot coordinates stale even if its HWND is unchanged.
+        return $"{window.ToInt64():X}:{processId}:{rect.Left},{rect.Top},{rect.Right},{rect.Bottom}";
+    }
+
+    public Task<string?> GetActiveWindowIdentityAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(OperatingSystem.IsWindows() ? GetForegroundIdentity() : null);
+    }
+
     public Task<string?> GetActiveWindowTitleAsync(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows()) return Task.FromResult<string?>(null);
         var hWnd = Win32.GetForegroundWindow();
         if (hWnd == IntPtr.Zero) return Task.FromResult<string?>(null);
@@ -672,11 +643,14 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
         if (!OperatingSystem.IsWindows())
             return Task.FromResult<IReadOnlyList<WindowInfo>>(Array.Empty<WindowInfo>());
 
+        ct.ThrowIfCancellationRequested();
+        using var dpi = DesktopDpiScope.Enter();
         var list = new List<WindowInfo>();
         var activeHwnd = Win32.GetForegroundWindow();
 
         Win32.EnumWindows((hWnd, lParam) =>
         {
+            if (ct.IsCancellationRequested) return false;
             if (Win32.IsWindowVisible(hWnd))
             {
                 var sb = new StringBuilder(256);
@@ -704,23 +678,27 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
             return true;
         }, IntPtr.Zero);
 
+        ct.ThrowIfCancellationRequested();
         return Task.FromResult<IReadOnlyList<WindowInfo>>(list);
     }
 
     public Task<bool> FocusWindowAsync(string titleOrId, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(titleOrId))
             return Task.FromResult(false);
 
         if (nint.TryParse(titleOrId, out var parsedHwnd))
         {
-            var res = Win32.SetForegroundWindow(parsedHwnd);
+            ct.ThrowIfCancellationRequested();
+            var res = Win32.SetForegroundWindow(parsedHwnd) && Win32.GetForegroundWindow() == parsedHwnd;
             return Task.FromResult(res);
         }
 
         IntPtr foundHwnd = IntPtr.Zero;
         Win32.EnumWindows((hWnd, lParam) =>
         {
+            if (ct.IsCancellationRequested) return false;
             if (Win32.IsWindowVisible(hWnd))
             {
                 var sb = new StringBuilder(256);
@@ -737,16 +715,21 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
 
         if (foundHwnd != IntPtr.Zero)
         {
-            var res = Win32.SetForegroundWindow(foundHwnd);
+            ct.ThrowIfCancellationRequested();
+            var res = Win32.SetForegroundWindow(foundHwnd) && Win32.GetForegroundWindow() == foundHwnd;
             return Task.FromResult(res);
         }
 
         return Task.FromResult(false);
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        _lastCapture = null;
+        return ValueTask.CompletedTask;
+    }
 
-    private static class Win32
+    internal static class Win32
     {
         public const int SM_CXSCREEN = 0;
         public const int SM_CYSCREEN = 1;
@@ -874,16 +857,22 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
         }
 
         [DllImport("user32.dll")]
-        public static extern bool GetCursorPos(out POINT lpPoint);
+        public static extern bool GetPhysicalCursorPos(out POINT lpPoint);
 
         [DllImport("user32.dll")]
-        public static extern bool SetCursorPos(int x, int y);
+        public static extern bool SetPhysicalCursorPos(int x, int y);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPhysicalPoint(POINT point);
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -968,6 +957,9 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();

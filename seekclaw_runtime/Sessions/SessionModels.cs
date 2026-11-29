@@ -18,6 +18,7 @@ public sealed class SessionHeader
     public bool Archived { get; set; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
     public string? ModelRef { get; set; }
+    public bool HasStarted { get; set; }
     public ReasoningLevel ReasoningLevel { get; set; } = ReasoningLevel.High;
     /// <summary>Per-session "联网" toggle; controls web_search + web_fetch together.</summary>
     public bool NetworkEnabled { get; set; } = true;
@@ -49,6 +50,8 @@ public sealed class SessionMessage
 {
     /// <summary>user | assistant | tool</summary>
     public string Role { get; set; } = "user";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool StartsTurn { get; set; }
     public string? Text { get; set; }
     public List<SessionImage>? Images { get; set; }
     public string? Thinking { get; set; }

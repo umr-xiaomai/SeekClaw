@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowUp, Check, Eye, EyeOff, Folder, FolderPlus, Globe, RefreshCw, X } from '@lucide/vue'
 import type { SshConnectionInfo, SshFsEntry, SshFsListResult } from '../../../shared/ssh'
 
@@ -24,6 +24,8 @@ const loading = ref(false)
 const error = ref('')
 const creatingFolder = ref(false)
 const newFolderName = ref('')
+
+const pathInputElement = ref<HTMLInputElement | null>(null)
 
 const directoryEntries = computed(() => entries.value.filter((entry) => entry.isDirectory))
 
@@ -77,6 +79,7 @@ watch(
     currentPath.value = props.initialPath || '~'
     pathInput.value = currentPath.value
     void loadDirectory(currentPath.value)
+    void nextTick(() => pathInputElement.value?.focus())
   },
   { immediate: true }
 )
@@ -146,6 +149,7 @@ function confirmSelection(): void {
           </button>
           <form class="server-fs-path-form" @submit.prevent="loadDirectory(pathInput)">
             <input
+              ref="pathInputElement"
               v-model="pathInput"
               type="text"
               class="server-fs-path-input"

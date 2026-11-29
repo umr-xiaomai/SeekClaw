@@ -1,6 +1,6 @@
 {
   "name": "seekclaw-desktop",
-  "version": "2.2.41",
+  "version": "3.0.3",
   "private": true,
   "description": "SeekClaw desktop client",
   "main": "./out/main/index.js",

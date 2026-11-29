@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import { ArrowLeft, ArrowRight, CircleAlert, Globe2, LoaderCircle, Plus, RotateCw, Send, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { BrowserCommand, ConversationBrowserState } from '../../../shared/browser'
@@ -7,8 +8,10 @@ import type { RemoteBrowserFrame, RemoteBrowserInput } from '../../../shared/web
 const props = withDefaults(defineProps<{
   state: ConversationBrowserState
   width?: number
+  suspended?: boolean
 }>(), {
-  width: 520
+  width: 520,
+  suspended: false
 })
 const emit = defineEmits<{
   close: []
@@ -20,7 +23,8 @@ const MIN_PANEL_WIDTH = 320
 const MAX_PANEL_WIDTH = 1400
 const DEFAULT_PANEL_WIDTH = 520
 
-const panelRef = ref<HTMLElement | null>(null)
+const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
+const panelRef = computed(() => panelShell.value?.element)
 const viewport = ref<HTMLElement | null>(null)
 const remoteCanvas = ref<HTMLCanvasElement | null>(null)
 const isRemoteStream = computed(() => Boolean(window.seekclaw.browser.subscribeStream))
@@ -201,9 +205,10 @@ function resetPanelWidth(): void {
   })
 }
 function updateLayout(): void {
-  if (disposed || frame) return
+  if (disposed || props.suspended || frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
+    if (props.suspended) return
     if (isRemoteStream.value) {
       syncRemoteStream()
       return
@@ -224,11 +229,11 @@ function updateLayout(): void {
 
 function drawRemoteFrame(payload: RemoteBrowserFrame): void {
   const canvas = remoteCanvas.value
-  if (!canvas || payload.scope !== props.state.scope) return
+  if (props.suspended || !canvas || payload.scope !== props.state.scope) return
   frameSize.value = { width: payload.width, height: payload.height }
   const img = new Image()
   img.onload = () => {
-    if (disposed || !remoteCanvas.value) return
+    if (disposed || props.suspended || !remoteCanvas.value) return
     if (remoteCanvas.value.width !== img.naturalWidth || remoteCanvas.value.height !== img.naturalHeight) {
       remoteCanvas.value.width = img.naturalWidth
       remoteCanvas.value.height = img.naturalHeight
@@ -255,19 +260,19 @@ function stopCurrentRemoteStream(): void {
 
 function syncRemoteStream(): void {
   if (!isRemoteStream.value || !window.seekclaw.browser.subscribeStream) return
-  const shouldStream = Boolean(tab.value && tab.value.url !== 'about:blank' && !activeError.value)
+  const rect = viewport.value?.getBoundingClientRect()
+  const shouldStream = Boolean(rect?.width && rect.height && tab.value && tab.value.url !== 'about:blank' && !activeError.value)
   if (!shouldStream) {
     stopCurrentRemoteStream()
     return
   }
-  const rect = viewport.value?.getBoundingClientRect()
-  const width = Math.max(280, Math.round(rect?.width || 520))
-  const height = Math.max(220, Math.round(rect?.height || 680))
+  const width = Math.max(280, Math.round(rect?.width ?? 0))
+  const height = Math.max(220, Math.round(rect?.height ?? 0))
   const key = `${props.state.scope}:${width}x${height}`
   if (stopRemoteStream && key === lastStreamKey) return
 
   const subscribe = (): void => {
-    if (disposed || !window.seekclaw.browser.subscribeStream) return
+    if (disposed || props.suspended || !window.seekclaw.browser.subscribeStream) return
     stopCurrentRemoteStream()
     lastStreamKey = key
     stopRemoteStream = window.seekclaw.browser.subscribeStream(props.state.scope, { width, height }, drawRemoteFrame)
@@ -406,6 +411,14 @@ watch(() => [props.state.tabs.length, props.state.busy] as const, ([len, busy]) 
 })
 watch(() => tab.value?.url, url => { address.value = url === 'about:blank' ? '' : url || '' }, { immediate: true })
 watch(() => [props.state.scope, props.state.activeTabId, tab.value?.url, activeError.value], () => void nextTick(updateLayout))
+watch(() => props.suspended, (suspended) => {
+  if (!suspended) {
+    updateLayout()
+    return
+  }
+  stopCurrentRemoteStream()
+  if (!isRemoteStream.value) void window.seekclaw.browser.layout(null).catch(() => undefined)
+}, { flush: 'sync' })
 onMounted(() => {
   resizeObserver = new ResizeObserver(updateLayout)
   if (viewport.value) resizeObserver.observe(viewport.value)
@@ -432,24 +445,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <aside ref="panelRef" class="conversation-browser-panel" :class="{ 'is-resizing': resizing }" :style="panelStyle" aria-label="会话浏览器">
-    <div
-      class="browser-panel-resize-handle"
-      role="separator"
-      aria-label="调整浏览器面板宽度"
-      aria-orientation="vertical"
-      @pointerdown="startResize"
-      @dblclick="resetPanelWidth"
-    />
-    <header class="browser-panel-header">
-      <Globe2 :size="16" /><strong>浏览器</strong>
+  <WorkspaceSidePanel ref="panelShell" class="conversation-browser-panel" :class="{ 'is-resizing': resizing, 'is-suspended': suspended }"
+    :style="panelStyle" aria-label="会话浏览器" collapse-label="收起会话浏览器面板" resize-label="调整浏览器面板宽度"
+    @collapse="emit('close')" @resize-start="startResize" @resize-reset="resetPanelWidth">
+    <template #header>
+      <Globe2 :size="16" class="browser-panel-icon" aria-hidden="true" />
+      <strong class="browser-panel-title">浏览器</strong>
       <span class="browser-agent-state" role="status"><LoaderCircle v-if="state.busy" :size="12" class="spin" />{{ state.busy ? 'Agent 正在操作' : '当前会话' }}</span>
-      <button class="icon-button" title="关闭浏览器面板" aria-label="关闭浏览器面板" @click="emit('close')"><X :size="16" /></button>
-    </header>
+    </template>
     <div class="browser-tab-strip" role="tablist" aria-label="浏览器标签页">
       <div v-for="item in state.tabs" :key="item.id" class="browser-tab" :class="{ active: item.id === state.activeTabId }">
         <button role="tab" :aria-selected="item.id === state.activeTabId" :title="item.title" @click="command({ action: 'select', tab_id: item.id })">{{ item.title }}</button>
-        <button class="browser-tab-close" :title="`关闭 ${item.title}`" :aria-label="`关闭 ${item.title}`" @click="command({ action: 'close', tab_id: item.id })"><X :size="12" /></button>
+        <button
+          type="button"
+          class="browser-tab-close"
+          :title="`关闭 ${item.title}`"
+          :aria-label="`关闭标签页：${item.title}`"
+          @click="command({ action: 'close', tab_id: item.id })"
+        >
+          <X :size="12" aria-hidden="true" />
+        </button>
       </div>
       <button class="icon-button" title="新标签页" aria-label="新标签页" :disabled="state.tabs.length >= 6" @click="command({ action: 'open' })"><Plus :size="15" /></button>
     </div>
@@ -489,18 +504,15 @@ onBeforeUnmount(() => {
         <Send :size="13" />
       </button>
     </form>
-  </aside>
+  </WorkspaceSidePanel>
 </template>
 
 <style scoped>
-.conversation-browser-panel { position: relative; z-index: 6; display: flex; flex: 0 0 auto; width: min(var(--browser-panel-width, 520px), 100%); min-width: 0; height: 100%; flex-direction: column; border-left: 1px solid var(--border); background: var(--surface); container-type: inline-size; }
+.conversation-browser-panel { --workspace-panel-width: var(--browser-panel-width, 520px); }
+.conversation-browser-panel.is-suspended { display: none; }
 .conversation-browser-panel.is-resizing, .conversation-browser-panel.is-resizing * { user-select: none; transition: none !important; }
-.browser-panel-resize-handle { position: absolute; z-index: 10; top: 0; bottom: 0; left: 0; width: 8px; cursor: col-resize; }
-.browser-panel-resize-handle::after { position: absolute; top: 50%; left: 2px; width: 2px; height: 34px; content: ''; background: var(--border-strong); border-radius: 2px; opacity: 0; transform: translateY(-50%); transition: opacity 140ms ease, background-color 140ms ease; }
-.browser-panel-resize-handle:hover::after, .conversation-browser-panel.is-resizing .browser-panel-resize-handle::after { background: var(--accent); opacity: 1; }
-.browser-panel-header { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 12px 0 16px; flex: none; font-size: 13px; }
-.browser-panel-header > svg { flex-shrink: 0; color: var(--text-secondary); }
-.browser-panel-header strong { font-weight: 550; }
+.browser-panel-icon { flex: none; color: var(--text-secondary); }
+.browser-panel-title { flex: none; font-size: 13px; font-weight: 550; }
 .browser-agent-state { margin-left: auto; min-width: 0; color: var(--text-muted); font-size: 11px; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
 .browser-tab-strip { display: flex; align-items: center; gap: 4px; padding: 4px 10px 7px; min-height: 40px; overflow-x: auto; flex: none; border-bottom: 1px solid var(--border); scrollbar-width: thin; }
 .browser-tab { display: flex; align-items: center; min-width: 80px; max-width: 180px; flex: 1; padding-right: 3px; border-radius: 8px; }
@@ -509,8 +521,29 @@ onBeforeUnmount(() => {
 .browser-tab button { min-width: 0; padding: 8px; background: transparent; color: var(--text-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .browser-tab.active button { color: var(--text); }
 .browser-tab button:first-child { flex: 1; text-align: left; }
-.browser-tab .browser-tab-close { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; flex: none; border-radius: 5px; }
-.browser-tab-close:hover { background: var(--surface-active); }
+.browser-tab .browser-tab-close {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  flex: none;
+  border-radius: 5px;
+  /* Opacity and pointer hit testing change together. */
+  transition-property: color, background-color;
+}
+.browser-tab .browser-tab-close:hover { background: var(--surface-active); }
+/* Preserve the close button's space and keyboard tab stop while hidden. */
+@media (hover: hover) and (pointer: fine) {
+  .browser-tab-close {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .browser-tab:is(:hover, :has(> :focus-visible)) > .browser-tab-close {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
 .browser-navigation { display: flex; align-items: center; gap: 3px; padding: 10px; flex: none; border-bottom: 1px solid var(--border); }
 .browser-navigation input { flex: 1; min-width: 0; height: 32px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: transparent; font: 12px var(--font-sans); color: var(--text); }
 .browser-navigation input::placeholder { color: var(--text-muted); }
@@ -530,7 +563,6 @@ onBeforeUnmount(() => {
 .conversation-browser-panel :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .conversation-browser-panel button:disabled { opacity: .4; cursor: default; }
 @container (max-width: 360px) {
-  .browser-panel-header { padding-left: 12px; }
   .browser-agent-state { font-size: 10px; }
 }
 </style>

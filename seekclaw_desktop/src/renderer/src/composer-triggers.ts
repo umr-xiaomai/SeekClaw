@@ -1,6 +1,7 @@
 export type ComposerCommandId =
   | 'new'
   | 'fork'
+  | 'compact'
   | 'diff'
   | 'history'
   | 'settings'
@@ -23,6 +24,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
   { id: 'new', command: '/new', title: '新建任务', description: '在当前项目中创建一个新的空白任务' },
   { id: 'diff', command: '/diff', title: '工作区变更', description: '打开右侧 Git Diff 面板查看当前改动', requiresProject: true },
   { id: 'history', command: '/history', title: '提交记录', description: '查看当前项目最近的 Git 提交历史', requiresProject: true },
+  { id: 'compact', command: '/compact', title: '压缩上下文', description: '压缩当前会话较早的上下文，保留原始聊天记录', requiresActiveSession: true },
   { id: 'fork', command: '/fork', title: '分叉任务', description: '从当前对话分叉出独立新任务', requiresActiveSession: true },
   { id: 'optimize', command: '/optimize', title: '优化提示词', description: '使用当前模型润色并优化输入框里的指令' },
   { id: 'clear', command: '/clear', title: '清空草稿', description: '清除当前输入框中的文本、图片和文件附件' },
@@ -103,4 +105,15 @@ export function applyMentionReplacement(
     nextText: `${prefix}${finalInsertion}${suffix}`,
     nextCursor: prefix.length + finalInsertion.length
   }
+}
+
+export function isTypedCompactCommand(text: string): boolean {
+  return text.trim().toLowerCase() === '/compact'
+}
+
+/** Remove the command token while preserving any draft content following it. */
+export function removeCompactCommandToken(text: string): string {
+  const match = /^(\s*)(\/[^\s]*)/.exec(text)
+  if (!match || !'/compact'.startsWith(match[2]!.toLowerCase())) return text
+  return match[1]! + text.slice(match[0].length)
 }

@@ -7,6 +7,7 @@ export interface ProjectItem {
 
 /** Provider-neutral reasoning depth. Runtime wire clients perform API-specific mapping. */
 export enum ReasoningLevel {
+  Auto = 'auto',
   None = 'none',
   Low = 'low',
   Medium = 'medium',
@@ -178,6 +179,41 @@ export interface ThreadStats {
   outputElapsedMs?: number
 }
 
+/** Input window for the latest individual model request. */
+export interface ContextUsageSnapshot {
+  modelRef: string
+  /** Model selected for the turn that produced this snapshot. */
+  boundModelRef?: string
+  contextWindow?: number
+  usedTokens: number
+  estimated: boolean
+  toolContext?: {
+    toolCount?: number
+    callCount?: number
+    tokens?: number
+  }
+}
+
+/** Totals for one user turn, including its model follow-ups. */
+export interface TurnUsageMetrics {
+  inputTokens?: number
+  totalInputTokens?: number
+  outputTokens?: number
+  cachedInputTokens?: number
+  cacheCreationInputTokens?: number
+  reasoningTokens?: number
+  elapsedMs?: number
+  outputElapsedMs?: number
+}
+
+export interface ThreadTurnUsage {
+  requestId?: number
+  turnToken?: string
+  /** Structured main-model steps, excluding retries, compaction and auxiliary calls. */
+  steps?: number[]
+  metrics: TurnUsageMetrics
+}
+
 export interface ThreadItem {
   id: string
   title: string
@@ -206,11 +242,14 @@ export interface ThreadItem {
   activeTurnStartId?: string
   /** Current work phase shown in the header (thinking/tool/verify…). */
   phase?: string
+  /** Runtime context budget detail for the current turn. */
+  contextBudgetNotice?: string
   /** Custom high-level plan steps emitted explicitly by update_plan. */
   customPlan?: Array<{ id: string; step: number; title: string; detail?: string; state: 'running' | 'done' | 'error' | 'pending' }>
   /** Assistant placeholder receiving streamed output for the active turn. */
   assistantId?: string
   /** Per-task reasoning depth, independent from other concurrent tasks. */
+  hasStarted?: boolean
   reasoningLevel?: ReasoningLevel
   modelRef?: string
   /** Per-task "联网" toggle; controls web_search + web_fetch together. */
@@ -223,6 +262,8 @@ export interface ThreadItem {
   pendingGuidance?: number
   /** Live per-session model/token statistics, populated from daemon events. */
   stats?: ThreadStats
+  contextUsage?: ContextUsageSnapshot
+  turnUsage?: ThreadTurnUsage
   /** Tracks the highest execution step seen in the current turn (workflow events). */
   turnStepHighWater?: number
 }

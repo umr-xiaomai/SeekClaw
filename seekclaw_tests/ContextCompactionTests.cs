@@ -120,7 +120,7 @@ public sealed class ContextCompactionTests
                     new ModelConfig
                     {
                         Id = "small",
-                        ContextWindow = 2_000,
+                        ContextWindow = 32_000,
                         MaxOutput = 256,
                         Capabilities = new ModelCapabilities { ToolCalling = true },
                     },
@@ -151,8 +151,12 @@ public sealed class ContextCompactionTests
             });
             const string toolOutput = "CREATE TABLE users (id INTEGER PRIMARY KEY);";
             runtime.Sessions.Append(session, ChatMessage.ToolResult(toolId, "read_file", toolOutput, true));
+            runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = "The SQLite schema is in place." });
             for (var i = 0; i < 30; i++)
-                runtime.Sessions.Append(session, ChatMessage.User($"Message {i}: " + new string('x', 200)));
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Message {i}: " + new string('x', 4_000)));
+                runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = $"Reply {i}" });
+            }
             var before = session.Messages.ToArray();
 
             var result = await runtime.Agent.RunTurnAsync(session, globalWorkspace, "continue", CancellationToken.None);
@@ -228,14 +232,14 @@ public sealed class ContextCompactionTests
     }
 
     [Fact]
-    public async Task AgentTurn_CompactsCompletedToolStepsWithinTheCurrentTurn()
+    public async Task AgentTurn_RejectsOversizedCurrentToolResultWithoutSummarizingIt()
     {
         var directory = Directory.CreateTempSubdirectory("seekclaw-live-compaction-");
         var dir = directory.FullName;
         try
         {
             var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
-            var model = new ModelConfig { Id = "small", ContextWindow = 12_000, MaxOutput = 512 };
+            var model = new ModelConfig { Id = "small", ContextWindow = 32_000, MaxOutput = 512 };
             store.Config.Providers =
             [
                 new ProviderConfig { Id = "openai", Kind = "openai", BaseUrl = "https://test.local/v1", Models = [model] },
@@ -247,22 +251,13 @@ public sealed class ContextCompactionTests
             const string userRequest = "Use the attached diagram to audit the index. Keep every file unchanged.";
             const string guidance = "Use the audit ledger as the source of truth.";
             const string oldFinding = "Early probe: the index is online.";
-            const string latestFinding = "Latest probe: the ledger matches.";
-            const string summary = "The early probe reported that the index is online.";
-            var earlyOutput = oldFinding + "\n" + new string('x', 50_000) + "\nEnd of early probe.";
+            var earlyOutput = oldFinding + "\n" + new string('x', 140_000) + "\nEnd of early probe.";
             var image = new ChatImageAttachment("diagram", "diagram.png", "image/png", "AQID", 3);
             var steering = new AgentSteeringQueue();
             var capture = new SequenceClientFactory(
                 new LlmCompletion { ToolCalls = [new ToolCallRequest("approval", "ask_user", """{"question":"Which release?","options":["Amber","Blue"]}""")] },
                 new LlmCompletion { ToolCalls = [new ToolCallRequest("early", CompactionProbe.NameValue, """{"probe":"early"}""")] },
-                new LlmCompletion { ToolCalls = [new ToolCallRequest("latest", CompactionProbe.NameValue, """{"probe":"latest"}""")] },
-                new LlmCompletion { Text = "Audit complete." })
-            {
-                Respond = request => request.Tools.Count == 0
-                    ? new LlmCompletion { Text = request.Messages.Any(message => message.Text.Contains(oldFinding))
-                        ? summary : "Audit the index without modifying files. The user selected Amber." }
-                    : null,
-            };
+                new LlmCompletion { Text = "This response must never be requested." });
             var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
             var databasePath = Path.Combine(dir, "state.db");
             await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
@@ -272,7 +267,7 @@ public sealed class ContextCompactionTests
                 services.AddSingleton<ILlmClientFactory>(capture);
                 services.AddSingleton(new CircuitBreaker(store.Config.Routing.Retry));
             });
-            using var registration = runtime.Tools.Register(new CompactionProbe(earlyOutput, latestFinding));
+            using var registration = runtime.Tools.Register(new CompactionProbe(earlyOutput, "Unexpected tool output"));
             var session = runtime.Sessions.Create(workspace);
 
             var result = await runtime.Agent.RunTurnAsync(session, workspace, userRequest, CancellationToken.None,
@@ -282,32 +277,23 @@ public sealed class ContextCompactionTests
                     return Task.FromResult("Amber");
                 });
 
-            Assert.Null(result.Error);
-            Assert.Equal("Audit complete.", result.Text);
-            Assert.Contains(capture.Requests, request => request.Tools.Count == 0
-                && request.Messages.Any(message => message.Text.Contains(oldFinding)
-                    && message.Text.Contains("Excerpt from an oversized earlier history entry")));
-            var finalRequest = capture.Requests[^1];
-            var history = finalRequest.Messages;
-            Assert.Contains(summary, history[0].Text);
+            Assert.Contains("请缩短输入", result.Error);
+            Assert.Equal(2, capture.Requests.Count);
+            Assert.DoesNotContain(capture.Requests, request => request.Purpose == "compaction");
+            var history = capture.Requests[^1].Messages;
             Assert.Equal(image, Assert.Single(Assert.Single(history, message => message.Text == userRequest).Images!));
             var answerCall = Array.FindIndex(history.ToArray(), message => message.ToolCalls?.Any(call => call.Id == "approval") == true);
             Assert.True(answerCall >= 0);
             Assert.Equal("approval", history[answerCall + 1].ToolCallId);
             Assert.Contains("Amber", history[answerCall + 1].Text);
             Assert.Contains(history, message => message.Text == guidance);
-            Assert.DoesNotContain(history, message => message.ToolCallId == "early");
-            Assert.Equal("latest", Assert.Single(history[^2].ToolCalls!).Id);
-            Assert.Equal("latest", history[^1].ToolCallId);
-            Assert.Equal(latestFinding, history[^1].Text);
-            Assert.True(history.Sum(ContextPlanner.EstimateTokens) <= ContextPlanner.WindowBudget(model, finalRequest.System ?? ""));
 
             var persisted = new SessionStore(databasePath).Load(workspace, session.Header.Id)!;
-            Assert.Equal(summary, persisted.ContextCheckpoint?.Summary);
+            Assert.Null(persisted.ContextCheckpoint);
             Assert.Equal(earlyOutput, Assert.Single(persisted.Messages, message => message.ToolCallId == "early").Text);
-            Assert.Equal("latest", persisted.Messages[^2].ToolCallId);
-            Assert.Same(persisted.Messages[^1], Assert.Single(persisted.Messages, message => message.ContextCompacted));
-            Assert.Equal("Audit complete.", persisted.Messages[^1].Text);
+            Assert.Equal("early", Assert.Single(persisted.Messages[^2].ToolCalls!).Id);
+            Assert.Equal("early", persisted.Messages[^1].ToolCallId);
+            Assert.DoesNotContain(persisted.Messages, message => message.ContextCompacted);
         }
         finally
         {
@@ -317,7 +303,7 @@ public sealed class ContextCompactionTests
     }
 
     [Fact]
-    public async Task AgentTurn_CompactionFailure_FallsBackToTrim_AndStillFinishes()
+    public async Task AgentTurn_FailedSummaryRejectsOversizedHistoryWithoutSilentlyDroppingMessages()
     {
         var dir = TempDir();
         Directory.CreateDirectory(dir);
@@ -335,7 +321,7 @@ public sealed class ContextCompactionTests
                     new ModelConfig
                     {
                         Id = "small",
-                        ContextWindow = 2_000,
+                        ContextWindow = 32_000,
                         MaxOutput = 256,
                         Capabilities = new ModelCapabilities { ToolCalling = true },
                     },
@@ -358,14 +344,19 @@ public sealed class ContextCompactionTests
 
             var session = runtime.Sessions.Create(globalWorkspace);
             for (var i = 0; i < 30; i++)
-                runtime.Sessions.Append(session, ChatMessage.User($"Message {i}: " + new string('x', 200)));
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Message {i}: " + new string('x', 4_000)));
+                runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = $"Reply {i}" });
+            }
 
             var result = await runtime.Agent.RunTurnAsync(session, globalWorkspace, "continue", CancellationToken.None);
 
-            // The turn must complete even though the compaction summary call failed.
-            Assert.Null(result.Error);
-            Assert.Equal(2, capture.Requests.Count); // failed summary + main turn
-            Assert.DoesNotContain("[Context compaction]", session.Messages[0].Text);
+            Assert.Contains("请缩短输入", result.Error);
+            Assert.All(capture.Requests, request => Assert.Equal("compaction", request.Purpose));
+            Assert.NotEmpty(capture.Requests);
+            Assert.Equal(61, session.Messages.Count);
+            Assert.Equal("continue", session.Messages[^1].Text);
+            Assert.Null(session.ContextCheckpoint);
             Assert.DoesNotContain(session.Messages, message => message.ContextCompacted);
         }
         finally
@@ -394,7 +385,7 @@ public sealed class ContextCompactionTests
                     new ModelConfig
                     {
                         Id = "reasoner",
-                        ContextWindow = 2_000,
+                        ContextWindow = 32_000,
                         MaxOutput = 256,
                         Capabilities = new ModelCapabilities { ToolCalling = true },
                     },
@@ -697,8 +688,7 @@ public sealed class ContextCompactionTests
             {
                 owner.Requests.Add(request);
                 await Task.Yield();
-                // Fail only the compaction summary call (no tools); the turn call succeeds.
-                if (request.Tools.Count == 0)
+                if (request.Purpose == "compaction")
                     throw new LlmException("simulated compaction failure", retryable: false);
                 yield return new LlmCompleted(new LlmCompletion { Text = "done" });
             }

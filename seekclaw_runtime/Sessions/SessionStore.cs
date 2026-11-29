@@ -18,6 +18,7 @@ public sealed class AgentSession
     internal string Scope { get; init; } = "";
     internal List<long> MessageIds { get; } = [];
     internal SessionContextCheckpoint? ContextCheckpoint { get; set; }
+    internal SessionModelContext ModelContext { get; set; } = SessionModelContext.Empty;
 }
 
 internal sealed record SessionContextCheckpoint(int CoveredMessageCount, string Summary);
@@ -37,10 +38,15 @@ public interface ISessionStore
         string? title = null);
     AgentSession? Load(WorkspaceInfo workspace, string sessionId);
     AgentSession? LoadLatest(WorkspaceInfo workspace);
+    IReadOnlySet<string> ObservedModelRefs();
     IReadOnlyList<SessionHeader> List(WorkspaceInfo workspace, bool includeArchived = false);
-    void Append(AgentSession session, ChatMessage message);
+    void Append(AgentSession session, ChatMessage message, bool suggestInputTitle = true);
     /// <summary>Saves model context for a prefix whose last message still matches the transcript.</summary>
     bool TrySaveContextCheckpoint(AgentSession session, int coveredMessageCount, ChatMessage coveredThrough, string summary);
+    /// <summary>Reads the saved request projection metadata for this session.</summary>
+    SessionModelContext ReadModelContext(AgentSession session);
+    /// <summary>Replaces the saved request projection metadata for this session.</summary>
+    void SaveModelContext(AgentSession session, SessionModelContext state);
     /// <summary>Explicitly replaces the transcript and invalidates its saved model context.</summary>
     void ReplaceHistory(AgentSession session, IReadOnlyList<ChatMessage> messages);
     /// <summary>Drops persisted messages after the first N (used by "regenerate").</summary>
@@ -54,7 +60,9 @@ public interface ISessionStore
         bool? networkEnabled = null,
         string? modelRef = null,
         bool clearModelRef = false,
-        bool setModelRefIfMissing = false);
+        bool setModelRefIfMissing = false,
+        bool markStarted = false,
+        bool setReasoningLevelOnlyWhenBinding = false);
     SessionHeader RecordUsage(WorkspaceInfo workspace, string sessionId, SessionUsage usage);
     /// <summary>Sets an automatic title only while the session has not been manually named.</summary>
     SessionHeader? TrySetGeneratedTitle(WorkspaceInfo workspace, string sessionId, string title);
@@ -62,7 +70,7 @@ public interface ISessionStore
     void DeleteAll(WorkspaceInfo workspace);
 }
 
-public sealed class SessionStore : ISessionStore
+public sealed partial class SessionStore : ISessionStore
 {
     private static readonly GateTable SessionGates = new();
     private static readonly GateTable MigrationGates = new();
@@ -134,6 +142,7 @@ public sealed class SessionStore : ISessionStore
                 TitleSource = "manual",
                 Archived = false,
                 ModelRef = sourceHeader.ModelRef,
+                HasStarted = sourceHeader.HasStarted,
                 ReasoningLevel = sourceHeader.ReasoningLevel,
                 NetworkEnabled = sourceHeader.NetworkEnabled,
                 CreatedAt = now,
@@ -174,6 +183,7 @@ public sealed class SessionStore : ISessionStore
             }
 
             CopyContextCheckpoint(connection, transaction, scope, sourceSessionId, newId);
+            // Projection metadata is local to the source transcript's message IDs.
             var session = ReadTranscript(connection, transaction, newHeader, scope);
             transaction.Commit();
             return session;
@@ -203,6 +213,17 @@ public sealed class SessionStore : ISessionStore
         return latest is null ? null : Load(workspace, latest.Id);
     }
 
+    public IReadOnlySet<string> ObservedModelRefs()
+    {
+        using var connection = _database.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT DISTINCT model_ref FROM sessions WHERE has_started = 1 AND model_ref IS NOT NULL;";
+        using var reader = command.ExecuteReader();
+        var references = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read()) references.Add(reader.GetString(0));
+        return references;
+    }
+
     public IReadOnlyList<SessionHeader> List(WorkspaceInfo workspace, bool includeArchived = false)
     {
         EnsureLegacyImported(workspace);
@@ -220,7 +241,7 @@ public sealed class SessionStore : ISessionStore
             SELECT id, title, workspace, archived, reasoning_level, network_enabled,
                    llm_rounds, execution_steps, input_tokens, total_input_tokens,
                    cached_input_tokens, output_tokens, output_elapsed_ms,
-                   created_at, updated_at, parent_session_id, title_source, model_ref
+                   created_at, updated_at, parent_session_id, title_source, model_ref, has_started
             FROM sessions
             WHERE scope = $scope {(includeArchived ? "" : "AND archived = 0")}
               AND parent_session_id IS NULL
@@ -242,14 +263,15 @@ public sealed class SessionStore : ISessionStore
         return headers;
     }
 
-    public void Append(AgentSession session, ChatMessage message)
+    public void Append(AgentSession session, ChatMessage message, bool suggestInputTitle = true)
     {
         var record = ToRecord(message);
         var payload = JsonSerializer.Serialize(record, SeekClawJsonContext.Compact.SessionMessage);
         var now = DateTimeOffset.UtcNow;
-        var suggestedTitle = record.Role == "user" && !string.IsNullOrWhiteSpace(record.Text)
-            ? TitleFrom(record.Text)
+        var titleInput = suggestInputTitle && record.Role == "user" && record.Text is { } text
+            ? SessionTitleGenerator.GetUserText(text)
             : null;
+        var suggestedTitle = string.IsNullOrWhiteSpace(titleInput) ? null : TitleFrom(titleInput);
 
         using (var gate = GateFor(session.Scope, session.Header.Id))
         lock (gate.Lock)
@@ -263,6 +285,7 @@ public sealed class SessionStore : ISessionStore
                 update.CommandText = """
                     UPDATE sessions SET
                         updated_at = $updatedAt,
+                        has_started = MAX(has_started, $isUser),
                         title_source = CASE WHEN title IS NULL AND title_source = 'pending' AND $suggestedTitle IS NOT NULL
                             THEN 'input' ELSE title_source END,
                         title = CASE WHEN title IS NULL AND title_source = 'pending' AND $suggestedTitle IS NOT NULL
@@ -270,6 +293,7 @@ public sealed class SessionStore : ISessionStore
                     WHERE scope = $scope AND id = $sessionId;
                     """;
                 update.Parameters.AddWithValue("$updatedAt", now.ToString("O"));
+                update.Parameters.AddWithValue("$isUser", record.Role == "user" ? 1 : 0);
                 update.Parameters.AddWithValue("$suggestedTitle", (object?)suggestedTitle ?? DBNull.Value);
                 update.Parameters.AddWithValue("$scope", session.Scope);
                 update.Parameters.AddWithValue("$sessionId", session.Header.Id);
@@ -278,6 +302,7 @@ public sealed class SessionStore : ISessionStore
             }
             transaction.Commit();
             session.Messages.Add(message);
+            if (record.Role == "user") session.Header.HasStarted = true;
             session.MessageIds.Add(messageId);
             session.Header.UpdatedAt = now;
             if (session.Header.Title is null && session.Header.TitleSource == "pending" && suggestedTitle is not null)
@@ -314,6 +339,8 @@ public sealed class SessionStore : ISessionStore
                 removed = delete.ExecuteNonQuery();
             }
             if (removed == 0) return;
+
+            ClearModelContext(connection, transaction, scope, sessionId);
 
             PauseRewoundGoal(connection, transaction, scope, sessionId);
             using (var touch = connection.CreateCommand())
@@ -378,6 +405,7 @@ public sealed class SessionStore : ISessionStore
                 ids.Add(InsertMessage(connection, transaction, session, record, payload));
             }
 
+            ClearModelContext(connection, transaction, session.Scope, session.Header.Id);
             transaction.Commit();
 
             // Keep DB and the live in-memory history under the same per-session lock.
@@ -399,7 +427,9 @@ public sealed class SessionStore : ISessionStore
         bool? networkEnabled = null,
         string? modelRef = null,
         bool clearModelRef = false,
-        bool setModelRefIfMissing = false)
+        bool setModelRefIfMissing = false,
+        bool markStarted = false,
+        bool setReasoningLevelOnlyWhenBinding = false)
     {
         ValidateSessionId(sessionId);
         EnsureLegacyImported(workspace);
@@ -409,6 +439,7 @@ public sealed class SessionStore : ISessionStore
         {
             using var connection = _database.OpenConnection();
             var assignments = new List<string> { "updated_at = $updatedAt" };
+            if (markStarted) assignments.Add("has_started = 1");
             using var command = connection.CreateCommand();
             command.Parameters.AddWithValue("$updatedAt", DateTimeOffset.UtcNow.ToString("O"));
             if (title is not null)
@@ -423,9 +454,11 @@ public sealed class SessionStore : ISessionStore
                 assignments.Add("archived = $archived");
                 command.Parameters.AddWithValue("$archived", archived.Value ? 1 : 0);
             }
-            if (reasoningLevel is not null)
+            if (reasoningLevel is not null && (!setReasoningLevelOnlyWhenBinding || modelRef is not null))
             {
-                assignments.Add("reasoning_level = $reasoningLevel");
+                assignments.Add(setReasoningLevelOnlyWhenBinding
+                    ? "reasoning_level = CASE WHEN model_ref IS NULL THEN $reasoningLevel ELSE reasoning_level END"
+                    : "reasoning_level = $reasoningLevel");
                 command.Parameters.AddWithValue("$reasoningLevel", (int)reasoningLevel.Value);
             }
             if (networkEnabled is not null)
@@ -782,6 +815,7 @@ public sealed class SessionStore : ISessionStore
                 if (firstUserText is not null) header.Title = TitleFrom(firstUserText);
             }
 
+            header.HasStarted |= header.LlmRounds > 0 || header.ExecutionSteps > 0 || records.Any(record => record.Role == "user");
             if (!InsertSession(connection, transaction, scope, header, ignoreConflict: true)) return;
             foreach (var record in records)
             {
@@ -815,10 +849,10 @@ public sealed class SessionStore : ISessionStore
             INSERT {(ignoreConflict ? "OR IGNORE" : "")} INTO sessions(
                 scope, id, workspace, title, archived, reasoning_level, network_enabled,
                 llm_rounds, execution_steps, input_tokens, total_input_tokens,
-                cached_input_tokens, output_tokens, output_elapsed_ms, created_at, updated_at, parent_session_id, title_source, model_ref)
+                cached_input_tokens, output_tokens, output_elapsed_ms, created_at, updated_at, parent_session_id, title_source, model_ref, has_started)
             VALUES($scope, $id, $workspace, $title, $archived, $reasoningLevel, $networkEnabled,
                    $llmRounds, $executionSteps, $inputTokens, $totalInputTokens,
-                   $cachedInputTokens, $outputTokens, $outputElapsedMs, $createdAt, $updatedAt, $parentSessionId, $titleSource, $modelRef);
+                   $cachedInputTokens, $outputTokens, $outputElapsedMs, $createdAt, $updatedAt, $parentSessionId, $titleSource, $modelRef, $hasStarted);
             """;
         command.Parameters.AddWithValue("$scope", scope);
         command.Parameters.AddWithValue("$id", header.Id);
@@ -829,6 +863,7 @@ public sealed class SessionStore : ISessionStore
         command.Parameters.AddWithValue("$titleSource", header.Title is not null && header.TitleSource == "pending" ? "manual" : header.TitleSource);
         command.Parameters.AddWithValue("$archived", header.Archived ? 1 : 0);
         command.Parameters.AddWithValue("$reasoningLevel", (int)header.ReasoningLevel);
+        command.Parameters.AddWithValue("$hasStarted", header.HasStarted ? 1 : 0);
         command.Parameters.AddWithValue("$networkEnabled", header.NetworkEnabled ? 1 : 0);
         command.Parameters.AddWithValue("$llmRounds", header.LlmRounds);
         command.Parameters.AddWithValue("$executionSteps", header.ExecutionSteps);
@@ -850,7 +885,7 @@ public sealed class SessionStore : ISessionStore
             SELECT id, title, workspace, archived, reasoning_level, network_enabled,
                    llm_rounds, execution_steps, input_tokens, total_input_tokens,
                    cached_input_tokens, output_tokens, output_elapsed_ms,
-                   created_at, updated_at, parent_session_id, title_source, model_ref
+                   created_at, updated_at, parent_session_id, title_source, model_ref, has_started
             FROM sessions WHERE scope = $scope AND id = $sessionId;
             """;
         command.Parameters.AddWithValue("$scope", scope);
@@ -879,6 +914,7 @@ public sealed class SessionStore : ISessionStore
         ParentSessionId = reader.IsDBNull(15) ? null : reader.GetString(15),
         TitleSource = reader.GetString(16),
         ModelRef = reader.IsDBNull(17) ? null : reader.GetString(17),
+        HasStarted = reader.GetInt64(18) != 0,
     };
 
     private static string TitleFrom(string text) =>
@@ -952,6 +988,7 @@ public sealed class SessionStore : ISessionStore
     private static SessionMessage ToRecord(ChatMessage message) => new()
     {
         Role = message.Role.ToString().ToLowerInvariant(),
+        StartsTurn = message.Role == ChatRole.User && message.StartsTurn,
         Text = message.Text.Length > 0 ? message.Text : null,
         Images = message.Images?.Select(image => new SessionImage
         {
@@ -999,6 +1036,7 @@ public sealed class SessionStore : ISessionStore
         return new ChatMessage
         {
             Role = role,
+            StartsTurn = record.Role == "user" && record.StartsTurn,
             Text = record.Text ?? "",
             Timestamp = record.Timestamp,
             Images = record.Images?.Select(image => new ChatImageAttachment(

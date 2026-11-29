@@ -58,11 +58,98 @@ function setup(projectThreads: ThreadItem[]) {
   return { actions, projects, threads, request, refreshProjectSessions }
 }
 
-describe('project removal', () => {
-  beforeEach(() => {
-    confirmAction.mockReset()
-    taskDrafts.clear()
+beforeEach(() => {
+  confirmAction.mockReset()
+  taskDrafts.clear()
+})
+
+describe('permanent deletion', () => {
+  it('rejects an archived snapshot when the current task is unarchived', async () => {
+    const target = thread({ archived: true })
+    const { actions, threads, request } = setup([{ ...target, archived: false }])
+
+    await actions.deleteTask(target)
+
+    expect(confirmAction).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
+    expect(threads.value).toEqual([{ ...target, archived: false }])
   })
+
+  it('permanently deletes a confirmed archived task and clears its draft', async () => {
+    const target = thread({ archived: true })
+    const { actions, threads, request } = setup([target])
+    saveTaskDraft(target.id, 'draft', [], [])
+    confirmAction.mockResolvedValue(true)
+
+    await actions.deleteTask(target)
+
+    expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({ danger: true }))
+    expect(request).toHaveBeenCalledWith('session.delete', { id: target.sessionId, workspace: project.path })
+    expect(threads.value).toEqual([])
+    expect(taskDrafts.has(target.id)).toBe(false)
+  })
+
+  it('preserves a task restored while the single-delete confirmation is open', async () => {
+    const target = thread({ archived: true })
+    const { actions, threads, request } = setup([target])
+    saveTaskDraft(target.id, 'draft', [], [])
+    confirmAction.mockImplementation(async () => {
+      threads.value = [{ ...target }]
+      await actions.restoreTask(target)
+      return true
+    })
+
+    await actions.deleteTask(target)
+
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('session.archive', { id: target.sessionId, workspace: project.path, archived: false })
+    expect(threads.value[0]?.archived).toBe(false)
+    expect(taskDrafts.has(target.id)).toBe(true)
+  })
+
+  it('skips deletion when a restore request is still in flight', async () => {
+    const target = thread({ archived: true })
+    const { actions, threads, request } = setup([target])
+    let finishRestore!: () => void
+    request.mockImplementationOnce(() => new Promise<void>((resolve) => { finishRestore = resolve }))
+    let restore!: Promise<void>
+    confirmAction.mockImplementation(async () => {
+      restore = actions.restoreTask(target)
+      return true
+    })
+
+    await actions.deleteTask(target)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('session.archive', { id: target.sessionId, workspace: project.path, archived: false })
+
+    finishRestore()
+    await restore
+    expect(threads.value[0]?.archived).toBe(false)
+  })
+
+  it('rechecks each batch target before deleting and leaves newly archived tasks alone', async () => {
+    const first = thread({ archived: true })
+    const second = thread({ id: 'thread-b', sessionId: 'session-b', archived: true })
+    const third = thread({ id: 'thread-c', sessionId: 'session-c' })
+    const { actions, threads, request } = setup([first, second, third])
+    confirmAction.mockImplementation(async () => {
+      third.archived = true
+      return true
+    })
+    request.mockImplementationOnce(async () => {
+      threads.value = [first, { ...second, archived: false }, third]
+      return { data: first.sessionId }
+    })
+
+    await actions.deleteArchivedTasks()
+
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('session.delete', { id: first.sessionId, workspace: project.path })
+    expect(threads.value).toEqual([{ ...second, archived: false }, third])
+  })
+})
+
+describe('project removal', () => {
 
   it('removes only the project registration and preserves its sessions, memory, and drafts', async () => {
     const projectThread = thread()
@@ -79,6 +166,7 @@ describe('project removal', () => {
       confirmLabel: '移除项目',
       danger: true
     })
+    expect(request).toHaveBeenCalledTimes(1)
     expect(request).toHaveBeenCalledWith('project.remove', {
       id: project.id,
       keepSessions: true

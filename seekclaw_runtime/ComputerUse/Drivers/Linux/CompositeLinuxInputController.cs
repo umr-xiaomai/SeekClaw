@@ -230,12 +230,9 @@ public sealed class CompositeLinuxInputController : IInputController
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            using var process = Process.Start(psi);
-            if (process is null) return false;
-
-            await process.WaitForExitAsync(ct).ConfigureAwait(false);
-            return process.ExitCode == 0;
+            return await ComputerUseProcess.RunAsync(psi, ct).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return false;

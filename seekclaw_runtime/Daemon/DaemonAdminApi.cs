@@ -6,6 +6,7 @@ using Cronos;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Mcp;
+using SeekClaw.Runtime.Projects;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Scheduling;
 using SeekClaw.Runtime.Ssh;
@@ -363,6 +364,7 @@ internal sealed partial class DaemonAdminApi(
 
     public string ListProviders()
     {
+        ObserveBoundModels();
         var config = runtime.ConfigStore.Config;
         var active = config.Provider;
         var providers = new JsonArray();
@@ -409,18 +411,19 @@ internal sealed partial class DaemonAdminApi(
                 .Select(node =>
                 {
                     var modelId = node!["id"]!.GetValue<string>().Trim();
-                    var model = existing.TryGetValue(modelId, out var m) ? m : new ModelConfig { Id = modelId };
+                    var model = existing.TryGetValue(modelId, out var m) ? m : new ModelConfig { Id = modelId, SubAgentEnabled = !node.ContainsKey("subAgentEnabled") ? true : null };
                     if (node.ContainsKey("alias"))
                         model.Alias = node["alias"]?.GetValue<string>()?.Trim() is { Length: > 0 } alias ? alias : null;
-                    if (node["contextWindow"]?.GetValue<int?>() is { } cw && cw > 0)
-                        model.ContextWindow = cw;
-                    if (node["maxOutput"]?.GetValue<int?>() is { } mo && mo > 0)
-                        model.MaxOutput = mo;
-                    model.ContextWindowAuto = node["contextWindowAuto"]?.GetValue<bool>() ?? model.ContextWindowAuto;
-                    model.MaxOutputAuto = node["maxOutputAuto"]?.GetValue<bool>() ?? model.MaxOutputAuto;
-                    if (node["detectedContextWindow"]?.GetValue<int?>() is > 0 and var dc) model.DetectedContextWindow = dc;
-                    if (node["detectedMaxOutput"]?.GetValue<int?>() is > 0 and var dm) model.DetectedMaxOutput = dm;
+                    ApplyModelCapacity(node, model);
+                    if (node.ContainsKey("detectedContextWindow"))
+                        model.DetectedContextWindow = node["detectedContextWindow"]?.GetValue<int?>() is > 0 and var dc ? dc : null;
+                    if (node.ContainsKey("detectedMaxOutput"))
+                        model.DetectedMaxOutput = node["detectedMaxOutput"]?.GetValue<int?>() is > 0 and var dm ? dm : null;
                     ApplyCapabilities(node!, model.Capabilities);
+                    if (node["subAgentEnabled"]?.GetValue<bool?>() is { } delegation) model.SubAgentEnabled = delegation;
+                    if (node.ContainsKey("catalogCapabilities"))
+                        model.CatalogCapabilities = node["catalogCapabilities"] is JsonObject catalog
+                            ? ReadCatalogCapabilities(catalog) : null;
 
                     return model;
                 })
@@ -435,7 +438,7 @@ internal sealed partial class DaemonAdminApi(
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Select(modelId => existing.TryGetValue(modelId!, out var model)
                     ? model
-                    : new ModelConfig { Id = modelId! })
+                    : new ModelConfig { Id = modelId!, SubAgentEnabled = true })
                 .ToList();
         }
 
@@ -450,6 +453,8 @@ internal sealed partial class DaemonAdminApi(
 
         if (existingProvider is null) config.Providers.Add(provider);
         else config.Providers[config.Providers.IndexOf(existingProvider)] = provider;
+        if (existingProvider is not null) ModelCapabilityResolver.ClearReasoningRejections(existingProvider);
+        ModelCapabilityResolver.ClearReasoningRejections(provider);
         runtime.ConfigStore.Save();
         return ProviderJson(provider, provider.Id.Equals(config.Provider, StringComparison.OrdinalIgnoreCase)).ToJsonString();
     }
@@ -509,6 +514,7 @@ internal sealed partial class DaemonAdminApi(
 
     public string ModelCatalog()
     {
+        var config = runtime.ConfigStore.Config;
         string? activeRef = null;
         try { activeRef = runtime.Providers.ResolveActive(runtime.Workspace.Config).Ref; }
         catch (Exception) { }
@@ -516,22 +522,31 @@ internal sealed partial class DaemonAdminApi(
         var models = new JsonArray();
         foreach (var model in runtime.Models.All(includeDisabledProviders: true))
         {
+            var capacity = model.Capacity;
             models.Add((JsonNode)new JsonObject
             {
                 ["ref"] = model.Ref,
                 ["active"] = model.Ref.Equals(activeRef, StringComparison.OrdinalIgnoreCase),
+                ["configuredDefault"] = model.Provider.Enabled
+                    && string.Equals(model.Provider.Id, config.Provider, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(model.Model.Id, config.Model, StringComparison.OrdinalIgnoreCase),
                 ["provider"] = model.Provider.Id,
                 ["providerEnabled"] = model.Provider.Enabled,
                 ["id"] = model.Model.Id,
                 ["alias"] = model.Model.Alias,
-                ["contextWindow"] = model.Model.EffectiveContextWindow,
-                ["maxOutput"] = model.Model.EffectiveMaxOutput,
+                ["contextWindow"] = capacity.ContextWindow,
+                ["maxOutput"] = capacity.MaxOutput,
+                ["effectiveContextWindow"] = capacity.ContextWindow,
+                ["effectiveMaxOutput"] = capacity.MaxOutput,
+                ["contextWindowSource"] = CapacitySource(capacity.ContextWindowSource),
+                ["maxOutputSource"] = CapacitySource(capacity.MaxOutputSource),
                 ["contextWindowAuto"] = model.Model.ContextWindowAuto,
                 ["maxOutputAuto"] = model.Model.MaxOutputAuto,
                 ["detectedContextWindow"] = model.Model.DetectedContextWindow,
                 ["detectedMaxOutput"] = model.Model.DetectedMaxOutput,
                 ["tags"] = Strings(model.Model.Tags ?? []),
-                ["requestDefaultReasoningLevel"] = runtime.ConfigStore.Config.Agent.ReasoningLevel.ToWireValue(),
+                ["requestDefaultReasoningLevel"] = ResolveMainDefault(model).ToWireValue(),
+                ["reasoning"] = ResolvedReasoningJson(model.Provider, model.Model),
                 ["capabilities"] = ModelCapabilitiesJson(model.Capabilities, includeVision: true),
             });
         }
@@ -568,7 +583,7 @@ internal sealed partial class DaemonAdminApi(
             Organization = existing?.Organization, Headers = existing?.Headers,
         };
         var models = await runtime.Providers.FetchModelDetailsAsync(provider, OptionalString(draft, "modelListUrl"), ct).ConfigureAwait(false);
-        return new JsonArray(models.Select(model => (JsonNode)ModelDetailJson(model)).ToArray()).ToJsonString();
+        return new JsonArray(models.Select(model => (JsonNode)ModelDetailJson(provider, model, includeCatalog: true)).ToArray()).ToJsonString();
     }
 
     public async Task<string> FetchProviderModelsAsync(JsonObject parameters, CancellationToken ct)
@@ -585,9 +600,11 @@ internal sealed partial class DaemonAdminApi(
             {
                 model.DetectedContextWindow = detected.DetectedContextWindow;
                 model.DetectedMaxOutput = detected.DetectedMaxOutput;
+                model.CatalogCapabilities = detected.CatalogCapabilities;
             }
             else provider.Models.Add(detected);
         }
+        ModelCapabilityResolver.ClearReasoningRejections(provider);
         runtime.ConfigStore.Save();
         return Strings(fetched.Select(model => model.Id)).ToJsonString();
     }
@@ -606,24 +623,12 @@ internal sealed partial class DaemonAdminApi(
 
         if (parameters.ContainsKey("alias"))
             model.Alias = parameters["alias"]?.GetValue<string>()?.Trim() is { Length: > 0 } alias ? alias : null;
-        if (parameters["contextWindow"]?.GetValue<int?>() is { } contextWindow)
-        {
-            if (contextWindow <= 0)
-                throw new DaemonRequestException("params.contextWindow must be positive");
-            model.ContextWindow = contextWindow;
-        }
-        if (parameters["maxOutput"]?.GetValue<int?>() is { } maxOutput)
-        {
-            if (maxOutput <= 0)
-                throw new DaemonRequestException("params.maxOutput must be positive");
-            model.MaxOutput = maxOutput;
-        }
-        model.ContextWindowAuto = parameters["contextWindowAuto"]?.GetValue<bool>() ?? model.ContextWindowAuto;
-        model.MaxOutputAuto = parameters["maxOutputAuto"]?.GetValue<bool>() ?? model.MaxOutputAuto;
+        ApplyModelCapacity(parameters, model);
         ApplyCapabilities(parameters, model.Capabilities);
+        if (parameters["subAgentEnabled"]?.GetValue<bool?>() is { } delegation) model.SubAgentEnabled = delegation;
         provider.Models[index] = model;
         runtime.ConfigStore.Save();
-        var detail = ModelDetailJson(model);
+        var detail = ModelDetailJson(provider, model);
         detail["provider"] = provider.Id;
         detail["alias"] = model.Alias;
         return detail.ToJsonString();
@@ -1027,6 +1032,37 @@ internal sealed partial class DaemonAdminApi(
         return projects.ToJsonString();
     }
 
+    public Task<string> GetProjectContextUsageAsync(JsonObject parameters, IProviderManager providers, CancellationToken ct)
+    {
+        if (parameters["id"] is not JsonValue idValue || !idValue.TryGetValue<string>(out var id)
+            || string.IsNullOrWhiteSpace(id) || id.Length > 128)
+            throw new DaemonRequestException("params.id must be a valid project id.");
+
+        var project = runtime.Projects.Get(id) ?? throw new DaemonRequestException("Project not found.");
+        WorkspaceInfo workspace;
+        try { workspace = ResolveSessionWorkspacePath(project.Path, allowMissingDirectory: false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new DaemonRequestException("Project workspace could not be read.");
+        }
+
+        ModelInfo model;
+        if (parameters.ContainsKey("model"))
+        {
+            if (parameters["model"] is not JsonValue modelValue || !modelValue.TryGetValue<string>(out var modelRef)
+                || string.IsNullOrWhiteSpace(modelRef))
+                throw new DaemonRequestException("params.model must be a non-empty model reference.");
+            model = runtime.Models.Resolve(modelRef.Trim()) is { Provider.Enabled: true } selected
+                ? selected : throw new DaemonRequestException("The requested project model is unknown or disabled.");
+        }
+        else
+        {
+            model = providers.BuildCandidates(workspace.Config).FirstOrDefault()
+                ?? throw new DaemonRequestException("No enabled model is available for this project.");
+        }
+        return ProjectContextUsage.MeasureAsync(runtime, workspace, model, ct);
+    }
+
     public string UpsertProject(JsonObject parameters)
     {
         var path = RequiredString(parameters, "path");
@@ -1075,12 +1111,26 @@ internal sealed partial class DaemonAdminApi(
             SeekClawJsonContext.Default.ListSessionHeader);
     }
 
-    public string GetSession(JsonObject parameters)
+    internal (WorkspaceInfo Workspace, Sessions.AgentSession Session) LoadSession(JsonObject parameters)
     {
         var id = RequiredString(parameters, "id");
         var workspace = SessionWorkspace(parameters);
-        var session = runtime.Sessions.Load(workspace, id)
-                      ?? throw new DaemonRequestException($"Session not found: {id}");
+        try
+        {
+            var session = runtime.Sessions.Load(workspace, id)
+                ?? throw new DaemonRequestException($"Session not found: {id}");
+            return (workspace, session);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new DaemonRequestException(ex.Message);
+        }
+    }
+
+    public string GetSession(JsonObject parameters)
+    {
+        var (workspace, session) = LoadSession(parameters);
+        var id = session.Header.Id;
         var messages = new JsonArray();
         foreach (var message in session.Messages)
         {
@@ -1148,10 +1198,12 @@ internal sealed partial class DaemonAdminApi(
                 ? (worktree["workspacePath"] ?? worktree["path"])?.DeepClone() : JsonValue.Create(workspace.IsGlobal ? null : workspace.Root),
             ["worktree"] = runtime.Worktrees.Get(workspace.Root, id),
             ["archived"] = session.Header.Archived,
+            ["hasStarted"] = session.Header.HasStarted,
             ["modelRef"] = session.Header.ModelRef ?? session.Messages.LastOrDefault(message =>
                 message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.ModelRef))?.ModelRef,
             ["reasoningLevel"] = session.Header.ReasoningLevel.ToWireValue(),
             ["networkEnabled"] = session.Header.NetworkEnabled,
+            ["contextUsage"] = DaemonServer.ContextUsageJson(runtime.Sessions.ReadModelContext(session).ContextUsage),
             ["llmRounds"] = session.Header.LlmRounds,
             ["executionSteps"] = session.Header.ExecutionSteps,
             ["inputTokens"] = session.Header.InputTokens,
@@ -1189,19 +1241,110 @@ internal sealed partial class DaemonAdminApi(
         var networkEnabled = parameters.ContainsKey("networkEnabled")
             ? parameters["networkEnabled"]?.GetValue<bool?>() ?? true
             : (bool?)null;
-        var modelRef = ParseSessionModelRef(parameters["modelRef"]);
+        var changingModel = parameters.ContainsKey("modelRef");
+        var modelRef = changingModel ? ParseSessionModelRef(parameters["modelRef"]) : null;
         try
         {
+            var selectionChange = changingModel || reasoningLevel.HasValue;
+            var session = selectionChange ? runtime.Sessions.Load(workspace, id)
+                ?? throw new DaemonRequestException($"Session {id} not found") : null;
+            var target = session is null ? null : ResolveSelection(workspace,
+                changingModel ? modelRef : session.Header.ModelRef);
+            if (target is not null && reasoningLevel is { } requested)
+                ValidateReasoningSelection(target, requested);
+            if (changingModel && reasoningLevel is null)
+                reasoningLevel = target is null ? ReasoningLevel.Auto : ResolveMainDefault(target);
+
             var header = runtime.Sessions.UpdateMetadata(
                 workspace, id, title: title, reasoningLevel: reasoningLevel,
-                networkEnabled: networkEnabled, modelRef: modelRef,
-                clearModelRef: modelRef is null && parameters.ContainsKey("modelRef"));
+                networkEnabled: networkEnabled, modelRef: modelRef ?? (!changingModel && session is { Header.HasStarted: false }
+                    ? target?.Ref : null),
+                clearModelRef: modelRef is null && changingModel);
+            if (selectionChange && target is not null)
+            {
+                if (!header.HasStarted)
+                    SaveNewSessionDefault(target, reasoningLevel, savePreference: parameters.ContainsKey("reasoningLevel"));
+                else if (changingModel && modelRef is not null)
+                    ObserveBoundModels(modelRef);
+            }
             return JsonSerializer.Serialize(header, SeekClawJsonContext.Default.SessionHeader);
         }
         catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException or ArgumentException)
         {
             throw new DaemonRequestException(ex.Message);
         }
+    }
+
+    internal ModelInfo? ResolveSelection(WorkspaceInfo workspace, string? modelRef) => modelRef is null
+        ? runtime.Providers.BuildCandidates(workspace.Config).FirstOrDefault()
+        : runtime.Models.Resolve(modelRef) is { Provider.Enabled: true } selected ? selected : null;
+
+    internal ReasoningLevel ResolveMainDefault(ModelInfo model) =>
+        ModelCapabilityResolver.ResolveMainDefault(runtime.ConfigStore.Config, model.Provider, model.Model);
+
+    private static void ValidateReasoningSelection(ModelInfo model, ReasoningLevel level)
+    {
+        var ordinary = ModelCapabilityResolver.ResolveReasoning(model.Provider, model.Model).OrdinaryLevels;
+        // None was an explicit choice in older clients. Retain it on the RPC wire.
+        if (level is ReasoningLevel.Ultra or ReasoningLevel.None
+            || (level == ReasoningLevel.Auto ? ordinary.Count == 0 : ordinary.Contains(level))) return;
+        throw new DaemonRequestException($"Reasoning level '{level.ToWireValue()}' is not available for {model.Ref}");
+    }
+
+    public string SwitchDefaultModel(JsonObject parameters)
+    {
+        var reference = RequiredString(parameters, "model");
+        var model = runtime.Models.Resolve(reference) is { Provider.Enabled: true } enabled
+            ? enabled : throw new DaemonRequestException($"Unknown model {reference}");
+        var level = parameters.ContainsKey("reasoningLevel")
+            ? ParseReasoningLevel(parameters["reasoningLevel"], "params.reasoningLevel") : (ReasoningLevel?)null;
+        if (level is { } selected) ValidateReasoningSelection(model, selected);
+        SaveNewSessionDefault(model, level, savePreference: level.HasValue);
+        return $"switched to {model.Ref}";
+    }
+
+    private void SaveNewSessionDefault(ModelInfo model, ReasoningLevel? level, bool savePreference)
+    {
+        var config = runtime.ConfigStore.Config;
+        config.Provider = model.Provider.Id;
+        config.Model = model.Model.Id;
+        if (savePreference && level is { } value)
+            config.ReasoningPreferences[ModelCapabilityResolver.PreferenceKey(model.Provider, model.Model)] = value;
+        runtime.ConfigStore.Save();
+    }
+
+    public string ImportReasoningPreferences(JsonObject parameters)
+    {
+        if (parameters["preferences"] is not JsonObject preferences)
+            throw new DaemonRequestException("params.preferences is required");
+        var config = runtime.ConfigStore.Config;
+        var changed = false;
+        foreach (var (reference, level) in preferences)
+        {
+            if (runtime.Models.Resolve(reference) is not { } model
+                || !reference.Equals(model.Ref, StringComparison.OrdinalIgnoreCase)
+                || level is not JsonValue value || !value.TryGetValue<string>(out var text)
+                || !ReasoningLevelExtensions.TryParse(text, out var selection)) continue;
+            changed |= config.ReasoningPreferences.TryAdd(ModelCapabilityResolver.PreferenceKey(model.Provider, model.Model), selection);
+        }
+        if (changed) runtime.ConfigStore.Save();
+        return ModelCatalog();
+    }
+
+    internal void ObserveBoundModels(string? submittedRef = null)
+    {
+        var unresolved = runtime.Models.All(includeDisabledProviders: true)
+            .Where(model => model.Model.SubAgentEnabled is null).ToArray();
+        if (unresolved.Length == 0) return;
+        var observed = runtime.Sessions.ObservedModelRefs();
+        var changed = false;
+        foreach (var model in unresolved)
+        {
+            if (!observed.Contains(model.Ref) && !model.Ref.Equals(submittedRef, StringComparison.OrdinalIgnoreCase)) continue;
+            model.Model.SubAgentEnabled = true;
+            changed = true;
+        }
+        if (changed) runtime.ConfigStore.Save();
     }
 
     public string TruncateSession(JsonObject parameters)
@@ -1315,7 +1458,7 @@ internal sealed partial class DaemonAdminApi(
         ["apiKey"] = provider.ApiKey,
         ["apiKeyConfigured"] = !string.IsNullOrWhiteSpace(provider.ResolveApiKey()),
         ["models"] = Strings(provider.Models.Select(model => model.Id)),
-        ["modelDetails"] = new JsonArray(provider.Models.Select(m => (JsonNode)ModelDetailJson(m)).ToArray()),
+        ["modelDetails"] = new JsonArray(provider.Models.Select(m => (JsonNode)ModelDetailJson(provider, m)).ToArray()),
         ["enabled"] = provider.Enabled,
         ["priority"] = provider.Priority,
         ["timeoutSeconds"] = provider.TimeoutSeconds,
@@ -1325,15 +1468,88 @@ internal sealed partial class DaemonAdminApi(
         ["active"] = active,
     };
 
-    private static JsonObject ModelDetailJson(ModelConfig model) => new()
+    private static void ApplyModelCapacity(JsonObject input, ModelConfig model)
     {
-        ["id"] = model.Id, ["alias"] = model.Alias ?? "",
-        ["contextWindow"] = model.ContextWindow, ["maxOutput"] = model.MaxOutput,
-        ["contextWindowAuto"] = model.ContextWindowAuto, ["maxOutputAuto"] = model.MaxOutputAuto,
-        ["detectedContextWindow"] = model.DetectedContextWindow, ["detectedMaxOutput"] = model.DetectedMaxOutput,
-        ["vision"] = true,
-        ["capabilities"] = ModelCapabilitiesJson(model.Capabilities),
+        ApplyLimit("contextWindow", model.ContextWindowAuto, value => model.ContextWindow = value,
+            automatic => model.ContextWindowAuto = automatic);
+        ApplyLimit("maxOutput", model.MaxOutputAuto, value => model.MaxOutput = value,
+            automatic => model.MaxOutputAuto = automatic);
+
+        void ApplyLimit(string key, bool wasAutomatic, Action<int> setValue, Action<bool> setMode)
+        {
+            var automatic = input[key + "Auto"]?.GetValue<bool?>();
+            if (automatic == true)
+            {
+                setMode(true);
+                return;
+            }
+            if (input[key]?.GetValue<int?>() is { } value)
+            {
+                if (value <= 0) throw new DaemonRequestException($"params.{key} must be positive");
+                setValue(value);
+                setMode(false);
+            }
+            else if (automatic == false && wasAutomatic)
+                throw new DaemonRequestException($"params.{key} is required for a manual limit");
+        }
+    }
+
+    private static string CapacitySource(ModelCapacitySource source) => source.ToString().ToLowerInvariant();
+
+    private static JsonObject ModelDetailJson(ProviderConfig provider, ModelConfig model, bool includeCatalog = false)
+    {
+        var capacity = ModelCapabilityResolver.ResolveCapacity(provider, model);
+        var result = new JsonObject
+        {
+            ["id"] = model.Id, ["alias"] = model.Alias ?? "",
+            ["contextWindow"] = model.ContextWindow, ["maxOutput"] = model.MaxOutput,
+            ["effectiveContextWindow"] = capacity.ContextWindow, ["effectiveMaxOutput"] = capacity.MaxOutput,
+            ["contextWindowSource"] = CapacitySource(capacity.ContextWindowSource),
+            ["maxOutputSource"] = CapacitySource(capacity.MaxOutputSource),
+            ["contextWindowAuto"] = model.ContextWindowAuto, ["maxOutputAuto"] = model.MaxOutputAuto,
+            ["detectedContextWindow"] = model.DetectedContextWindow, ["detectedMaxOutput"] = model.DetectedMaxOutput,
+            ["vision"] = true,
+            ["subAgentEnabled"] = model.SubAgentEnabled,
+            ["reasoning"] = ResolvedReasoningJson(provider, model),
+            ["capabilities"] = ModelCapabilitiesJson(model.Capabilities),
+        };
+        if (includeCatalog)
+            result["catalogCapabilities"] = model.CatalogCapabilities is { } catalog ? new JsonObject
+            {
+                ["protocol"] = catalog.Protocol,
+                ["supportsReasoning"] = catalog.SupportsReasoning,
+                ["supportedReasoningLevels"] = catalog.SupportedReasoningLevels is { } levels
+                    ? Strings(levels.Select(level => level.ToWireValue())) : null,
+                ["defaultReasoningLevel"] = catalog.DefaultReasoningLevel?.ToWireValue(),
+            } : null;
+        return result;
+    }
+
+    private static ModelCatalogCapabilities ReadCatalogCapabilities(JsonObject node) => new()
+    {
+        Protocol = node["protocol"]?.GetValue<string>(),
+        SupportsReasoning = node["supportsReasoning"]?.GetValue<bool?>(),
+        SupportedReasoningLevels = node["supportedReasoningLevels"] is JsonArray levels
+            ? levels.Select(item => ParseReasoningLevel(item, "catalogCapabilities.supportedReasoningLevels", wireNamesOnly: true)).ToList()
+            : null,
+        DefaultReasoningLevel = node["defaultReasoningLevel"] is { } level
+            ? ParseReasoningLevel(level, "catalogCapabilities.defaultReasoningLevel", wireNamesOnly: true) : null,
     };
+
+    private static JsonObject ResolvedReasoningJson(ProviderConfig provider, ModelConfig model)
+    {
+        var resolved = ModelCapabilityResolver.ResolveReasoning(provider, model);
+        IReadOnlyList<ReasoningLevel> ordinary = resolved.OrdinaryLevels;
+        return new JsonObject
+        {
+            ["ordinaryLevels"] = Strings(ordinary.Select(level => level.ToWireValue())),
+            ["selectionLevels"] = Strings((ordinary.Count == 0 ? new[] { ReasoningLevel.Auto, ReasoningLevel.Ultra }
+                : ordinary.Append(ReasoningLevel.Ultra)).Select(level => level.ToWireValue())),
+            ["configuredDefault"] = resolved.ConfiguredDefault?.ToWireValue(),
+            ["catalogDefault"] = resolved.CatalogDefault?.ToWireValue(),
+            ["source"] = resolved.Source.ToString().ToLowerInvariant(),
+        };
+    }
 
     private static JsonObject ModelCapabilitiesJson(ModelCapabilities capabilities, bool includeVision = false)
     {
@@ -1384,7 +1600,7 @@ internal sealed partial class DaemonAdminApi(
             var defaultLevel = capabilities.DefaultReasoningLevel;
             if (hasDefault)
                 defaultLevel = defaultNode is null ? null : ParseReasoningLevel(defaultNode, defaultPath, wireNamesOnly: true);
-            if (defaultLevel is { } selected && selected != ReasoningLevel.None
+            if (defaultLevel is { } selected && selected is not (ReasoningLevel.None or ReasoningLevel.Ultra)
                 && supported is not null && !supported.Contains(selected))
                 throw new DaemonRequestException($"{defaultPath} must be a supported level, none, or null");
 
@@ -1511,7 +1727,7 @@ internal sealed partial class DaemonAdminApi(
             && (!wireNamesOnly || string.Equals(value?.Trim(), level.ToWireValue(), StringComparison.OrdinalIgnoreCase)))
             return level;
         throw new DaemonRequestException(
-            $"{parameterName} must be one of: none, low, medium, high, max, xhigh, ultra");
+            $"{parameterName} must be one of: auto, none, low, medium, high, xhigh, max, ultra");
     }
 
     private static string? OptionalString(JsonObject parameters, string name)

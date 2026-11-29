@@ -52,6 +52,7 @@ function persistWidth(w: number): void {
 }
 
 const currentWidth = ref<number>(readStoredWidth() ?? props.defaultWidth)
+const sidebar = ref<HTMLElement | null>(null)
 const resizing = ref(false)
 let resizeStartX = 0
 let resizeStartWidth = 0
@@ -76,11 +77,15 @@ function handleResize(event: PointerEvent): void {
     return
   }
 
+  setWidth(nextWidth)
+}
+
+function setWidth(width: number): void {
   const effectiveMax = Math.min(
     props.maxWidth,
     Math.max(props.minWidth, Math.floor(window.innerWidth * 0.55))
   )
-  const clamped = Math.min(effectiveMax, Math.max(props.minWidth, Math.round(nextWidth)))
+  const clamped = Math.min(effectiveMax, Math.max(props.minWidth, Math.round(width)))
   currentWidth.value = clamped
   persistWidth(clamped)
   emit('resize', clamped)
@@ -91,11 +96,18 @@ function startResize(event: PointerEvent): void {
   event.preventDefault()
   resizing.value = true
   resizeStartX = event.clientX
-  resizeStartWidth = currentWidth.value
+  resizeStartWidth = sidebar.value?.offsetWidth ?? currentWidth.value
   document.body.classList.add('is-resizing-sidebar')
   window.addEventListener('pointermove', handleResize)
   window.addEventListener('pointerup', stopResize)
   window.addEventListener('pointercancel', stopResize)
+}
+
+function resizeFromKeyboard(event: KeyboardEvent): void {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  event.preventDefault()
+  const width = sidebar.value?.offsetWidth ?? currentWidth.value
+  setWidth(width + (event.key === 'ArrowLeft' ? -12 : 12))
 }
 
 function resetWidth(): void {
@@ -110,31 +122,27 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="two-pane-layout">
-    <aside
-      class="two-pane-sidebar"
-      :style="{ width: `${currentWidth}px` }"
-      :aria-label="ariaLabel"
-    >
+  <div class="two-pane-layout" :class="{ 'two-pane-layout--with-chrome': $slots.heading }">
+    <aside ref="sidebar" class="two-pane-sidebar" :style="{ width: `${currentWidth}px` }" :aria-label="ariaLabel">
+      <div v-if="$slots.back" class="workspace-page-back">
+        <slot name="back" />
+      </div>
+
       <div class="two-pane-sidebar-content">
         <slot name="sidebar" />
       </div>
 
-      <div
-        class="sidebar-resize-handle"
-        role="separator"
-        aria-orientation="vertical"
-        :aria-label="`${ariaLabel}宽度`"
-        :aria-valuenow="currentWidth"
-        :aria-valuemin="minWidth"
-        :aria-valuemax="maxWidth"
-        :title="canCollapse ? '拖拽调节宽度，拖至最小时隐藏，双击重置' : '拖拽调节宽度，双击重置'"
-        @pointerdown="startResize"
-        @dblclick="resetWidth"
-      />
+      <div class="sidebar-resize-handle" role="separator" tabindex="0" aria-orientation="vertical"
+        :aria-label="`${ariaLabel}宽度`" :aria-valuenow="currentWidth" :aria-valuemin="minWidth" :aria-valuemax="maxWidth"
+        :title="canCollapse ? '拖拽调节宽度，拖至最小时隐藏，双击重置' : '拖拽调节宽度，双击重置'" @keydown="resizeFromKeyboard"
+        @pointerdown="startResize" @dblclick="resetWidth" />
     </aside>
 
     <main class="two-pane-content">
+      <header v-if="$slots.heading" class="workspace-page-heading">
+        <slot name="heading" />
+        <div class="workspace-chrome-drag" aria-hidden="true" />
+      </header>
       <slot />
     </main>
   </div>
@@ -187,6 +195,7 @@ onBeforeUnmount(() => {
   width: 7px;
   cursor: col-resize;
   user-select: none;
+  touch-action: none;
 }
 
 .sidebar-resize-handle::after {
@@ -201,7 +210,8 @@ onBeforeUnmount(() => {
   transition: opacity 140ms ease;
 }
 
-.sidebar-resize-handle:hover::after {
+.sidebar-resize-handle:hover::after,
+.sidebar-resize-handle:focus-visible::after {
   opacity: 1;
 }
 
@@ -228,10 +238,14 @@ onBeforeUnmount(() => {
 
 /* Constrain only the rendered navigation width; the user's stored width is preserved. */
 @container workbench-layout (max-width: 760px) {
-  .two-pane-sidebar { max-width: min(220px, 34cqw); }
+  .two-pane-sidebar {
+    max-width: min(220px, 34cqw);
+  }
 }
 
 @container workbench-layout (max-width: 580px) {
-  .two-pane-sidebar { max-width: min(180px, 34cqw); }
+  .two-pane-sidebar {
+    max-width: min(180px, 34cqw);
+  }
 }
 </style>

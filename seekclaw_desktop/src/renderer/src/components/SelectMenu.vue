@@ -377,8 +377,8 @@ onBeforeUnmount(() => {
   scroll-padding-top: 48px;
   scrollbar-width: thin;
   color: var(--text);
-  background: var(--surface-raised);
-  border: 1px solid var(--border);
+  background: var(--workspace-overlay, var(--surface-raised));
+  border: 1px solid var(--workspace-divider, var(--border));
   border-radius: var(--radius-popover);
   box-shadow: var(--popover-shadow);
 }
@@ -386,10 +386,10 @@ onBeforeUnmount(() => {
 .custom-select-option {
   display: flex;
   width: 100%;
-  min-height: 34px;
+  min-height: 30px;
   align-items: center;
-  gap: 10px;
-  padding: 7px 9px;
+  gap: 8px;
+  padding: 5px 8px;
   color: var(--text-secondary);
   text-align: left;
   background: transparent;

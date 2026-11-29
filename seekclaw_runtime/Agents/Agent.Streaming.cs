@@ -1,14 +1,32 @@
 using System.Text;
-using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Providers;
+using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Tools;
 using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Runtime.Agents;
 
+public sealed record ContextCompactionResult(string Status, string? Detail, long? InputTokens = null, long? SafeInputBudget = null)
+{
+    public ContextUsage? ContextUsage { get; init; }
+}
+
 public sealed partial class Agent
 {
+    private sealed class TurnContextState(SessionModelContext modelContext)
+    {
+        public SessionModelContext ModelContext { get; set; } = modelContext;
+        public bool RecoveryAttempted { get; set; }
+        public bool PendingCompaction { get; set; }
+    }
+
+    private sealed class ContextRequestRejected(string message) : LlmException(message, retryable: false);
+
+    private sealed record CandidateRequest(
+        ModelInfo Model, IReadOnlyList<ITool> Tools, ReasoningLevel Selection, string ProjectionKey,
+        ContextRequestPreparation Preparation);
+
     private async Task<LlmCompletion?> CollectCompletionAsync(
         Func<ModelInfo, LlmRequest> requestFactory, WorkspaceInfo workspace, CancellationToken ct,
         ModelInfo? pinnedModel = null)
@@ -21,73 +39,114 @@ public sealed partial class Agent
         return completion;
     }
 
-    private async Task<(LlmCompletion Completion, ModelInfo Model, LlmException? Failure)> StreamOnceAsync(
-        ModelInfo activeModel,
-        WorkspaceInfo workspace,
-        string systemPrompt,
-        IReadOnlyList<ChatMessage> history,
-        IReadOnlyList<ITool> tools,
-        ReasoningLevel reasoningLevel,
-        bool requiresVision,
-        CancellationToken ct,
-        ModelInfo? pinnedModel,
+    private async Task<CandidateRequest> PrepareCandidateAsync(
+        ModelInfo model, AgentSession session, WorkspaceInfo workspace, ContextCompactionTurn turn,
+        TurnContextState state, ContextCompactionTrigger trigger, ReasoningLevel selection, bool requiresVision,
+        bool allowTools, bool includeGoalTool, bool includeAskUser, Func<string, string>? supplementPrompt,
+        IReadOnlySet<ChatMessage>? turnInstructions, CancellationToken ct)
+    {
+        var config = configStore.Config;
+        var isChild = subAgentScope is { Depth: > 0 };
+        var effectiveNetwork = session.Header.NetworkEnabled && config.Agent.NetworkEnabled;
+        var tools = allowTools && model.Capabilities.ToolCalling
+            ? ActiveTools(workspace, model, effectiveNetwork, session.Header.Id).Where(tool =>
+                (includeGoalTool || tool.Name != SeekClaw.Runtime.Goals.GoalTool.ToolName)
+                && (includeAskUser || tool.Name != Tools.Builtin.AskUserTool.ToolName)).ToList()
+            : [];
+        var systemPrompt = await ComposeSystemPromptAsync(workspace, model, tools, effectiveNetwork, ct).ConfigureAwait(false);
+        systemPrompt = supplementPrompt?.Invoke(systemPrompt) ?? systemPrompt;
+        if (isChild) selection = ModelCapabilityResolver.ResolveChildDefault(model.Provider, model.Model);
+        else if (selection == ReasoningLevel.Ultra) systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools);
+
+        var includeImages = requiresVision && model.Capabilities.Vision;
+        var projectionKey = includeImages ? "with-images" : "without-images";
+        var source = BuildContextCompactionSource(session, includeImages, turnInstructions, turn);
+        var request = new LlmRequest
+        {
+            Provider = model.Provider,
+            Model = model.Model,
+            Messages = source.Messages,
+            System = systemPrompt,
+            Tools = tools.Select(tool => new ToolDefinition(tool.Name, tool.Description, tool.ParameterSchema)).ToList(),
+            Temperature = workspace.Config?.Temperature ?? config.Temperature,
+            MaxTokens = ModelCapabilityResolver.ResolveCapacity(model.Provider, model.Model).MaxOutput,
+            EnableThinking = ReasoningLevelAdapter.Normalize(model.Provider, model.Model, selection)
+                is not (ReasoningLevel.None or ReasoningLevel.Auto),
+            ThinkingBudgetTokens = config.Agent.ThinkingBudgetTokens,
+            ReasoningLevel = selection,
+            OptimizeDeepSeek = config.Routing.DeepSeekOptimizationEnabled,
+        };
+        var preparation = await PrepareContextRequestAsync(request, session, workspace, turn, trigger,
+            source.TranscriptIndices, ct, state.ModelContext.Anchor, state.ModelContext.Folds, projectionKey).ConfigureAwait(false);
+        if (preparation.NewFolds.Count > 0)
+        {
+            state.ModelContext = state.ModelContext with
+            {
+                Folds = preparation.NewFolds.Concat(state.ModelContext.Folds)
+                    .DistinctBy(fold => fold.ResultSequence).ToArray(),
+            };
+            sessionStore.SaveModelContext(session, state.ModelContext);
+        }
+        state.PendingCompaction |= preparation.CheckpointSaved || preparation.NewFolds.Count > 0;
+        return new CandidateRequest(model, tools, selection, projectionKey, preparation);
+    }
+
+    private async Task<(LlmCompletion Completion, ModelInfo Model, LlmException? Failure,
+        IReadOnlyList<ITool> Tools, ReasoningLevel Selection)> StreamOnceAsync(
+        ModelInfo activeModel, AgentSession session, WorkspaceInfo workspace,
+        TurnContextState state, ContextCompactionTurn turn, ReasoningLevel reasoningSelection,
+        bool requiresVision, bool allowTools, bool includeGoalTool, bool includeAskUser,
+        Func<string, string>? supplementPrompt, CancellationToken ct, ModelInfo? pinnedModel,
         IReadOnlySet<ChatMessage> turnInstructions)
     {
-        var invokedModel = activeModel;
-        var config = configStore.Config;
-        var temperature = workspace.Config?.Temperature ?? config.Temperature;
-        var definitions = tools
-            .Select(t => new ToolDefinition(t.Name, t.Description, t.ParameterSchema))
-            .ToList();
-
-        LlmRequest RequestFor(ModelInfo model)
-        {
-            invokedModel = model;
-            return new LlmRequest
-            {
-                Provider = model.Provider,
-                Model = model.Model,
-                // Re-fit for the concrete candidate because automatic failover models can have
-                // a smaller user-declared context window than the initially selected model.
-                Messages = ContextPlanner.FitToWindow(history, model.Model, systemPrompt, turnInstructions),
-                System = systemPrompt,
-                Tools = definitions,
-                Temperature = temperature,
-                MaxTokens = model.Model.EffectiveMaxOutput,
-                EnableThinking = model.Capabilities.SupportedReasoningLevels is not null
-                    ? ReasoningLevelAdapter.Normalize(model.Provider, model.Model, reasoningLevel) != ReasoningLevel.None
-                    : reasoningLevel != ReasoningLevel.None
-                        && (model.Capabilities.Thinking
-                            || model.Capabilities.Reasoning
-                            || ReasoningLevelAdapter.IsDeepSeek(model.Provider, model.Model)),
-                ThinkingBudgetTokens = config.Agent.ThinkingBudgetTokens,
-                ReasoningLevel = reasoningLevel,
-                OptimizeDeepSeek = configStore.Config.Routing.DeepSeekOptimizationEnabled,
-            };
-        }
-
+        var boundModelRef = session.Header.ModelRef ?? pinnedModel?.Ref ?? activeModel.Ref;
+        CandidateRequest? candidate = null;
+        string? announcedModelRef = null;
         LlmCompletion? completion = null;
         var streamedText = new StringBuilder();
         var streamedThinking = new StringBuilder();
         var thinkingOpen = false;
+        var replaying = false;
+        var reportedDetails = new HashSet<string>(StringComparer.Ordinal);
 
-        try
+        void ResetStream(string modelRef, bool recovery = false)
         {
-            Func<ModelInfo, bool>? candidateFilter = requiresVision
-                ? static candidate => candidate.Model.Capabilities.Vision
-                : null;
-            await foreach (var evt in providerManager.StreamAsync(
-                               RequestFor, workspace.Config, ct, candidateFilter, pinnedModel).ConfigureAwait(false))
+            events.Publish(new AssistantStreamResetEvent(
+                modelRef, streamedText.Length, streamedThinking.Length, ContextCompactionRetry: recovery));
+            streamedText.Clear();
+            streamedThinking.Clear();
+            thinkingOpen = false;
+            completion = null;
+        }
+
+        async Task<LlmRequest> PrepareAsync(ModelInfo model, ContextCompactionTrigger trigger, CancellationToken token)
+        {
+            candidate = await PrepareCandidateAsync(model, session, workspace, turn, state, trigger, reasoningSelection,
+                requiresVision, allowTools, includeGoalTool, includeAskUser, supplementPrompt, turnInstructions, token).ConfigureAwait(false);
+            if (!candidate.Preparation.CanSend)
+                throw new ContextRequestRejected(candidate.Preparation.Detail ?? ContextTooLarge);
+            if (candidate.Preparation.Detail is { } detail && reportedDetails.Add(detail))
+                events.Publish(new StatusEvent("Context budget", detail));
+            if (!string.Equals(announcedModelRef, model.Ref, StringComparison.OrdinalIgnoreCase))
+            {
+                announcedModelRef = model.Ref;
+                events.Publish(new ModelInvocationStartedEvent(model.Provider.Id, model.Model.Id, turn.Step ?? 0));
+            }
+            var prepared = candidate.Preparation;
+            return subAgentScope is { Depth: > 0 } ? prepared.Request : prepared.Request with
+            {
+                MainContext = (turn.Step ?? 0, boundModelRef, prepared.Estimate),
+            };
+        }
+
+        async Task ConsumeAsync(IAsyncEnumerable<LlmStreamEvent> stream)
+        {
+            await foreach (var evt in stream.ConfigureAwait(false))
             {
                 switch (evt)
                 {
                     case LlmStreamReset reset:
-                        events.Publish(new AssistantStreamResetEvent(
-                            reset.ModelRef, streamedText.Length, streamedThinking.Length));
-                        streamedText.Clear();
-                        streamedThinking.Clear();
-                        thinkingOpen = false;
-                        completion = null;
+                        ResetStream(reset.ModelRef);
                         break;
                     case LlmThinkingDelta thinking:
                         thinkingOpen = true;
@@ -95,20 +154,12 @@ public sealed partial class Agent
                         events.Publish(new ThinkingDeltaEvent(thinking.Text));
                         break;
                     case LlmTextDelta text:
-                        if (thinkingOpen)
-                        {
-                            thinkingOpen = false;
-                            events.Publish(new ThinkingCompletedEvent());
-                        }
+                        EndThinking();
                         streamedText.Append(text.Text);
                         events.Publish(new AssistantTextDeltaEvent(text.Text));
                         break;
                     case LlmToolCallStarted started:
-                        if (thinkingOpen)
-                        {
-                            thinkingOpen = false;
-                            events.Publish(new ThinkingCompletedEvent());
-                        }
+                        EndThinking();
                         events.Publish(new StatusEvent("Preparing tool call", started.Name));
                         break;
                     case LlmCompleted done:
@@ -117,38 +168,139 @@ public sealed partial class Agent
                 }
             }
         }
+
+        void EndThinking()
+        {
+            if (!thinkingOpen) return;
+            thinkingOpen = false;
+            events.Publish(new ThinkingCompletedEvent());
+        }
+
+        (LlmCompletion, ModelInfo, LlmException?, IReadOnlyList<ITool>, ReasoningLevel) Result(
+            LlmCompletion result, LlmException? error = null) =>
+            (result, candidate?.Model ?? activeModel, error, candidate?.Tools ?? [], candidate?.Selection ?? reasoningSelection);
+
+        try
+        {
+            var isChild = subAgentScope is { Depth: > 0 };
+            Func<ModelInfo, bool>? candidateFilter = requiresVision || isChild
+                ? model => (!requiresVision || model.Capabilities.Vision)
+                    && (!isChild || model.Model.SubAgentEnabled != false || model == pinnedModel
+                        || string.Equals(model.Ref, subAgentScope?.PrimaryModelRef, StringComparison.OrdinalIgnoreCase))
+                : null;
+            try
+            {
+                await ConsumeAsync(providerManager.StreamPreparedAsync(
+                    (model, token) => PrepareAsync(model, ContextCompactionTrigger.Automatic, token),
+                    workspace.Config, ct, candidateFilter, pinnedModel)).ConfigureAwait(false);
+            }
+            catch (LlmContextOverflowException overflow) when (!state.RecoveryAttempted)
+            {
+                state.RecoveryAttempted = true;
+                replaying = true;
+                ResetStream(overflow.Candidate.Ref, recovery: true);
+                var request = await PrepareAsync(overflow.Candidate, ContextCompactionTrigger.Overflow, ct).ConfigureAwait(false);
+                await ConsumeAsync(providerManager.StreamSingleAsync(overflow.Candidate, request, ct)).ConfigureAwait(false);
+            }
+
+            if (completion is { CanCaptureContextUsage: true } done && candidate is not null)
+            {
+                var prepared = candidate.Preparation;
+                var anchor = ContextRequestBudget.CaptureAnchor(prepared.Request, done.Usage, candidate.ProjectionKey);
+                var contextUsage = isChild ? null : done.ContextUsage ?? ContextRequestBudget.CaptureUsage(candidate.Model.Ref,
+                    prepared.Request, prepared.Estimate, done.Usage.GetReported(), boundModelRef);
+                if (anchor is not null || contextUsage is not null)
+                {
+                    state.ModelContext = state.ModelContext with
+                    {
+                        Anchor = anchor ?? state.ModelContext.Anchor,
+                        ContextUsage = contextUsage ?? state.ModelContext.ContextUsage,
+                    };
+                    sessionStore.SaveModelContext(session, state.ModelContext);
+                }
+            }
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Preserve whatever was streamed before the user hit Ctrl+C.
-            return (new LlmCompletion
-            {
-                Text = streamedText.ToString(),
-                Thinking = streamedThinking.ToString(),
-                FinishReason = "cancelled",
-            }, invokedModel, null);
+            return Result(new LlmCompletion { Text = streamedText.ToString(), Thinking = streamedThinking.ToString(), FinishReason = "cancelled" });
         }
-        catch (LlmException ex)
+        catch (LlmContextOverflowException overflow)
         {
-            // Keep partial output for history/UI, but never commit partially streamed
-            // tool arguments or mistake the interrupted response for a successful turn.
-            return (new LlmCompletion
+            if (streamedText.Length > 0 || streamedThinking.Length > 0) ResetStream(overflow.Candidate.Ref);
+            throw new ContextRequestRejected(ContextTooLarge);
+        }
+        catch (LlmException ex) when (ex is not ContextRequestRejected)
+        {
+            if (replaying)
             {
-                Text = streamedText.ToString(),
-                Thinking = streamedThinking.ToString(),
-                FinishReason = "error",
-                ErrorMessage = ex.Message,
-            }, invokedModel, ex);
+                if (streamedText.Length > 0 || streamedThinking.Length > 0) ResetStream(candidate?.Model.Ref ?? activeModel.Ref);
+                throw new ContextRequestRejected(ex.Message);
+            }
+            // Preserve partial output from other transport errors, without dispatching partially streamed tools.
+            return Result(new LlmCompletion
+            {
+                Text = streamedText.ToString(), Thinking = streamedThinking.ToString(), FinishReason = "error", ErrorMessage = ex.Message,
+            }, ex);
         }
         finally
         {
-            if (thinkingOpen) events.Publish(new ThinkingCompletedEvent());
+            EndThinking();
         }
 
-        return (completion ?? new LlmCompletion
+        return Result(completion ?? new LlmCompletion
         {
-            Text = streamedText.ToString(),
-            Thinking = streamedThinking.ToString(),
-            FinishReason = "incomplete",
-        }, invokedModel, null);
+            Text = streamedText.ToString(), Thinking = streamedThinking.ToString(), FinishReason = "incomplete",
+        });
+    }
+
+    /// <summary>Compacts an idle session using the same candidate shape and budget as a conversation request.</summary>
+    public async Task<ContextCompactionResult> CompactSessionAsync(AgentSession session, WorkspaceInfo workspace, CancellationToken ct,
+        WorkspaceInfo? sessionStorageWorkspace = null)
+    {
+        using var lease = turns is null ? null : await turns.TryAcquireAsync(SessionTurnKey(session), ct).ConfigureAwait(false);
+        if (turns is not null && lease is null) return new("busy", "会话正在运行，请在本轮结束后压缩。");
+        var sessionWorkspace = sessionStorageWorkspace ?? workspace;
+        ReloadSessionForTurn(session, sessionWorkspace);
+        if (session.Messages.Count == 0) return new("noop", "当前会话没有可压缩的历史。");
+
+        workspace = worktrees?.Resolve(workspace, session.Header.Id) ?? workspace;
+        try
+        {
+            promptProvider.SetWorkspaceRoot(workspace.IsGlobal ? null : workspace.PromptsDir);
+            skills?.Attach(workspace);
+            if (mcp is not null)
+            {
+                await mcp.PrepareAsync(sessionWorkspace, ct).ConfigureAwait(false);
+                mcp.BeginTurn(session.Header.Id);
+            }
+            var model = session.Header.ModelRef is { } modelRef
+                ? modelRegistry.Resolve(modelRef) is { Provider.Enabled: true } bound ? bound
+                    : throw new LlmException($"Session model '{modelRef}' is not configured or enabled.", retryable: false)
+                : providerManager.ResolveActive(workspace.Config);
+            var selection = session.Header.ModelRef is null
+                ? ModelCapabilityResolver.ResolveMainDefault(configStore.Config, model.Provider, model.Model)
+                : session.Header.ReasoningLevel;
+            var state = new TurnContextState(sessionStore.ReadModelContext(session));
+            var candidate = await PrepareCandidateAsync(model, session, workspace, new ContextCompactionTurn(), state,
+                ContextCompactionTrigger.Manual, selection, requiresVision: false, allowTools: true,
+                includeGoalTool: goals is not null && !session.Header.Archived, includeAskUser: false,
+                supplementPrompt: null, turnInstructions: null, ct).ConfigureAwait(false);
+            var prepared = candidate.Preparation;
+            var contextUsage = prepared.CanSend
+                ? ContextRequestBudget.CaptureUsage(model.Ref, prepared.Request, prepared.Estimate,
+                    boundModelRef: session.Header.ModelRef ?? model.Ref)
+                : null;
+            state.ModelContext = state.ModelContext with { ContextUsage = contextUsage };
+            sessionStore.SaveModelContext(session, state.ModelContext);
+            return new ContextCompactionResult(!prepared.CanSend ? "failed" : state.PendingCompaction ? "compacted" : "noop",
+                prepared.Detail, prepared.Estimate.EstimatedInputTokens, prepared.Estimate.SafeInputBudget)
+            {
+                ContextUsage = contextUsage,
+            };
+        }
+        catch (LlmException failure)
+        {
+            return new("failed", failure.Message);
+        }
     }
 }

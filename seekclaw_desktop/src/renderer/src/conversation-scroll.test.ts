@@ -32,6 +32,20 @@ describe('conversation scroll scheduling', () => {
     expect(scroll.target.scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 240, behavior: 'instant' })
   })
 
+  it('keeps a following viewport at the bottom immediately when its height changes', () => {
+    const scroll = setup()
+    scroll.target.scrollHeight = 380
+    scroll.maintainBottomOnResize()
+    expect(scroll.target.scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 380, behavior: 'instant' })
+  })
+
+  it('preserves the current reading position if the viewport resizes while viewing history', () => {
+    const scroll = setup()
+    scroll.setFollow(false)
+    scroll.maintainBottomOnResize()
+    expect(scroll.target.scrollTo).not.toHaveBeenCalled()
+  })
+
   it('does not pull the user back down if they stop following before the frame', async () => {
     const scroll = setup()
     const pending = scroll.scrollToBottom()

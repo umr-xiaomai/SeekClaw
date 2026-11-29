@@ -87,7 +87,7 @@ public sealed class ToolAndAgentTests
                 Id = "openai",
                 Kind = "openai",
                 BaseUrl = "https://test.local/v1",
-                Models = [new ModelConfig { Id = "text-only", ContextWindow = 8_000, MaxOutput = 256 }],
+                Models = [new ModelConfig { Id = "text-only", ContextWindow = 32_000, MaxOutput = 256 }],
             });
             store.Config.Provider = "openai";
             store.Config.Model = "text-only";
@@ -143,7 +143,7 @@ public sealed class ToolAndAgentTests
                 Id = "openai",
                 Kind = "openai",
                 BaseUrl = "https://test.local/v1",
-                Models = [new ModelConfig { Id = "text-only", ContextWindow = 8_000, MaxOutput = 256 }],
+                Models = [new ModelConfig { Id = "text-only", ContextWindow = 32_000, MaxOutput = 256 }],
             });
             store.Config.Providers.Add(new ProviderConfig
             {
@@ -155,7 +155,7 @@ public sealed class ToolAndAgentTests
                     new ModelConfig
                     {
                         Id = "v1",
-                        ContextWindow = 8_000,
+                        ContextWindow = 32_000,
                         MaxOutput = 256,
                         Capabilities = new ModelCapabilities { Vision = true },
                     },
@@ -208,7 +208,7 @@ public sealed class ToolAndAgentTests
                 Id = "openai",
                 Kind = "openai",
                 BaseUrl = "https://test.local/v1",
-                Models = [new ModelConfig { Id = "text-only", ContextWindow = 8_000, MaxOutput = 256 }],
+                Models = [new ModelConfig { Id = "text-only", ContextWindow = 32_000, MaxOutput = 256 }],
             });
             store.Config.Providers.Add(new ProviderConfig
             {
@@ -220,7 +220,7 @@ public sealed class ToolAndAgentTests
                     new ModelConfig
                     {
                         Id = "v1",
-                        ContextWindow = 8_000,
+                        ContextWindow = 32_000,
                         MaxOutput = 256,
                         Capabilities = new ModelCapabilities { Vision = true },
                     },
