@@ -3,6 +3,7 @@ import type { DaemonState } from '../../shared/ipc'
 import type { ProjectItem, ThreadItem } from './types'
 import { applySessionTitle } from './session-title'
 import { readContextUsage, readTurnUsage } from './context-window'
+import { attachSubAgentHistory } from './subagent-history'
 import {
   hydrateMessages,
   normalizeReasoningLevel,
@@ -126,7 +127,9 @@ export type RuntimeSessionWithUsage = RuntimeSession & { contextUsage?: unknown;
 
 const sessionReloads = new WeakMap<ThreadItem, object>()
 
-export function beginThreadSessionReload(thread: ThreadItem): (saved?: RuntimeSessionWithUsage) => boolean {
+export function beginThreadSessionReload(
+  thread: ThreadItem, scope?: Record<string, unknown>
+): (saved?: RuntimeSessionWithUsage) => boolean {
   const reload = {}
   sessionReloads.set(thread, reload)
   const { sessionId, modelRef, reasoningLevel, stats, contextUsage, turnUsage } = thread
@@ -166,6 +169,7 @@ export function beginThreadSessionReload(thread: ThreadItem): (saved?: RuntimeSe
     thread.modelRef = nextModel
     thread.networkEnabled = saved.networkEnabled ?? true
     thread.stats = nextStats
+    if (scope) attachSubAgentHistory(thread, saved, scope, (method, params) => window.seekclaw.daemon.request(method, params))
     return true
   }
 }
@@ -176,11 +180,12 @@ export async function reloadThreadSession(
   project?: ProjectItem
 ): Promise<void> {
   if (!thread.sessionId || thread.running || !context.daemonState.value.connected) return
-  const apply = beginThreadSessionReload(thread)
+  const scope = sessionScope(thread, project)
+  const apply = beginThreadSessionReload(thread, scope)
   try {
     const response = await window.seekclaw.daemon.request('session.get', {
       id: thread.sessionId,
-      ...sessionScope(thread, project)
+      ...scope
     })
     // 让出事件循环，避免后台同步任务卡顿前台动画与交互
     await new Promise((resolve) => setTimeout(resolve, 0))

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
@@ -97,10 +98,12 @@ public sealed class SubAgentRunner(
                 ["mode"] = context.Workspace.Config?.Mode ?? context.Agent.Mode,
                 ["networkEnabled"] = context.NetworkEnabled && context.Agent.NetworkEnabled,
             };
+            var correlation = RunCorrelation.Create(context);
+            correlation.Write(record, request.Task);
             // Capture the small immutable permission/configuration context; no child depends on its parent's DI lifetime.
             return await taskServices.SubAgents.StartAsync(Parent(context), record, async (steering, token) =>
             {
-                var result = await RunSessionAsync(request, context, session, id, synchronous, token, steering, route).ConfigureAwait(false);
+                var result = await RunSessionAsync(request, context, session, id, synchronous, token, steering, route, correlation).ConfigureAwait(false);
                 return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
                 {
                     InvokedModelRef = result.ModelRef,
@@ -187,9 +190,11 @@ public sealed class SubAgentRunner(
         record["model"] = route.Model.Ref;
         record["ultra"] = ultra;
         record["pinnedModel"] = route.PinModel;
+        var correlation = RunCorrelation.Create(context);
+        correlation.Write(record, request.Task);
         return await taskServices.SubAgents.StartAsync(parent, record, async (steering, token) =>
         {
-            var result = await RunSessionAsync(request, limitedContext, session, id, synchronous: false, token, steering, route).ConfigureAwait(false);
+            var result = await RunSessionAsync(request, limitedContext, session, id, synchronous: false, token, steering, route, correlation).ConfigureAwait(false);
             return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
             {
                 InvokedModelRef = result.ModelRef,
@@ -218,9 +223,26 @@ public sealed class SubAgentRunner(
         return SubAgentModelRouting.Resolve(models, primary, requested, ultra, circuitBreaker);
     }
 
+    private sealed record RunCorrelation(string? BatchId, string? SourceToolId, string RunId)
+    {
+        internal static RunCorrelation Create(ToolContext context)
+        {
+            var sourceToolId = string.IsNullOrWhiteSpace(context.CallId) ? null : context.CallId;
+            return new(context.ToolBatchId, sourceToolId, sourceToolId ?? Guid.NewGuid().ToString("N"));
+        }
+
+        internal void Write(JsonObject record, string task)
+        {
+            record["batchId"] = BatchId;
+            record["sourceToolId"] = SourceToolId;
+            record["runId"] = RunId;
+            record["task"] = task;
+        }
+    }
+
     private async Task<SubAgentTaskResult> RunSessionAsync(SubAgentTaskRequest request, ToolContext context,
         AgentSession? savedSession, string? persistentId, bool synchronous, CancellationToken ct,
-        AgentSteeringQueue? steering = null, SubAgentModelRouting.Route? route = null)
+        AgentSteeringQueue? steering = null, SubAgentModelRouting.Route? route = null, RunCorrelation? correlation = null)
     {
         if (context.SubAgentDepth >= 1)
         {
@@ -239,6 +261,31 @@ public sealed class SubAgentRunner(
         var coordinator = context.Coordinator ?? fileLocks;
         var stopwatch = Stopwatch.StartNew();
         string? invokedModelRef = null;
+        string? streamedModelRef = null;
+        var childSessionId = savedSession?.Header.Id;
+        correlation ??= RunCorrelation.Create(context);
+
+        void Publish(SubAgentActivityEvent activity)
+        {
+            activity = activity with
+            {
+                BatchId = correlation.BatchId,
+                SourceToolId = correlation.SourceToolId,
+                RunId = correlation.RunId,
+                Detached = !synchronous,
+            };
+            context.Events.Publish(activity);
+            if (!synchronous) taskServices?.SubAgents.PublishDetached(Parent(context), activity);
+        }
+
+        void Complete(bool success, string summary, bool cancelled = false, string? output = null) =>
+            Publish(new SubAgentCompletedEvent(subAgentId, def.Role, success, summary, stopwatch.Elapsed, request.Name)
+            {
+                ChildSessionId = childSessionId,
+                ModelRef = invokedModelRef ?? streamedModelRef,
+                Output = OutputPreview(output),
+                Cancelled = cancelled,
+            });
 
         try
         {
@@ -249,8 +296,6 @@ public sealed class SubAgentRunner(
                 PinnedModel = route.PinModel ? route.Model : null,
                 PrimaryModelRef = route.PrimaryModelRef,
             };
-            context.Events.Publish(new SubAgentStartedEvent(
-                subAgentId, def.Role, request.Task, route.Model.Ref, savedSession?.Header.Id, request.Name));
             await using var isolatedRuntime = SeekClawRuntime.CreateIsolated(
                 context.Workspace,
                 coordinator,
@@ -316,26 +361,31 @@ public sealed class SubAgentRunner(
             if (savedSession is null && SubAgentContextBuilder.Build([], request.Task, request.Context) is { } background)
                 isolatedRuntime.Sessions.Append(session, ChatMessage.User(background));
 
-            // Keep child streams under the parent's routing envelope. Consumers can
-            // inspect the child without mixing its tokens into the parent's answer.
-            void Progress(string status, string? detail = null, string? kind = null, string? delta = null) =>
-                context.Events.Publish(new SubAgentProgressEvent(
-                    subAgentId, def.Role, status, detail, kind, delta, session.Header.Id, request.Name));
+            childSessionId = session.Header.Id;
+            Publish(new SubAgentStartedEvent(subAgentId, def.Role, request.Task, route.Model.Ref, childSessionId, request.Name));
+
+            void Progress(string status, string? detail = null, string? kind = null, string? delta = null,
+                string? modelRef = null, SubAgentToolActivity? tool = null) =>
+                Publish(new SubAgentProgressEvent(subAgentId, def.Role, status, detail, kind, delta, childSessionId, request.Name)
+                {
+                    ModelRef = modelRef,
+                    Tool = tool,
+                });
 
             // 4. Forward events from isolated runtime to parent event bus for live UI updates
             using var childSubscription = isolatedRuntime.Events.Subscribe();
-            using var forwardCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
             var forwardTask = Task.Run(async () =>
             {
+                var activeTools = new Dictionary<string, SubAgentToolActivity>(StringComparer.Ordinal);
                 try
                 {
-                    await foreach (var evt in childSubscription.Reader.ReadAllAsync(forwardCts.Token).ConfigureAwait(false))
+                    await foreach (var evt in childSubscription.Reader.ReadAllAsync().ConfigureAwait(false))
                     {
                         switch (evt)
                         {
                             case ModelInvocationStartedEvent model:
-                                Progress("Thinking", kind: "model", delta: $"{model.ProviderId}/{model.ModelId}");
+                                streamedModelRef = $"{model.ProviderId}/{model.ModelId}";
+                                Progress("Thinking", kind: "model", delta: streamedModelRef, modelRef: streamedModelRef);
                                 break;
                             case AssistantTextDeltaEvent text:
                                 Progress("Responding", kind: "text", delta: text.Delta);
@@ -353,10 +403,21 @@ public sealed class SubAgentRunner(
                                 Progress("Guidance received", kind: "guidance", delta: guidance.Instruction);
                                 break;
                             case ToolCallStartedEvent tool:
-                                Progress($"Using {tool.ToolName}", tool.ArgumentSummary, "tool_start");
+                                var started = new SubAgentToolActivity(tool.CallId, tool.ToolName, tool.ArgumentSummary,
+                                    tool.ArgumentsJson, null, "running");
+                                activeTools[tool.CallId] = started;
+                                Progress($"Using {tool.ToolName}", tool.ArgumentSummary, "tool_start", tool: started);
+                                break;
+                            case ToolCallProgressEvent tool:
+                                if (activeTools.TryGetValue(tool.CallId, out var running))
+                                    Progress($"Using {running.Name}", tool.Message, "tool_progress", tool: running);
                                 break;
                             case ToolCallCompletedEvent tool:
-                                Progress($"Used {tool.ToolName}", tool.ResultSummary, "tool_done");
+                                activeTools.Remove(tool.CallId, out var pending);
+                                var completed = new SubAgentToolActivity(tool.CallId, tool.ToolName,
+                                    pending?.Detail ?? tool.ResultSummary, pending?.Input, tool.Output,
+                                    tool.Success ? "done" : "error", pending?.FilePath, pending?.Diff);
+                                Progress($"Used {tool.ToolName}", tool.ResultSummary, "tool_done", tool: completed);
                                 break;
                             case StatusEvent status:
                                 Progress(status.Status, status.Detail);
@@ -365,7 +426,11 @@ public sealed class SubAgentRunner(
                                 Progress(wf.Label, wf.Detail);
                                 break;
                             case FileDiffEvent diff:
-                                context.Events.Publish(diff);
+                                var changed = activeTools.GetValueOrDefault(diff.CallId)
+                                    ?? new SubAgentToolActivity(diff.CallId, null, null, null, null, "running");
+                                changed = changed with { FilePath = diff.FilePath, Diff = diff.UnifiedDiff };
+                                activeTools[diff.CallId] = changed;
+                                Progress("Edited file", diff.FilePath, "file_diff", tool: changed);
                                 break;
                             case UsageRecordedEvent usage:
                                 context.Events.Publish(usage);
@@ -374,7 +439,7 @@ public sealed class SubAgentRunner(
                     }
                 }
                 catch (OperationCanceledException) { }
-            }, forwardCts.Token);
+            });
 
             // 5. Create in-memory session and execute turn. The forwarding task must be
             // stopped in every path, including unexpected exceptions, or it keeps the
@@ -389,7 +454,8 @@ public sealed class SubAgentRunner(
                     ct,
                     steering: steering,
                     turnRequestId: synchronous ? context.TurnRequestId : null,
-                    sessionStorageWorkspace: context.SessionWorkspace ?? context.Workspace).ConfigureAwait(false);
+                    sessionStorageWorkspace: context.SessionWorkspace ?? context.Workspace,
+                    subAgentRunId: correlation.RunId).ConfigureAwait(false);
                 invokedModelRef = turnResult.InvokedModelRef;
                 if (turnResult.Maintenance is { } maintenance) await maintenance.ConfigureAwait(false);
             }
@@ -409,8 +475,6 @@ public sealed class SubAgentRunner(
                 }
                 finally
                 {
-                    // Drain terminal deltas before publishing completion. Cancellation
-                    // still interrupts the reader through the linked token.
                     childSubscription.Dispose();
                     try { await forwardTask.ConfigureAwait(false); } catch { }
                 }
@@ -420,15 +484,13 @@ public sealed class SubAgentRunner(
 
             if (turnResult.Cancelled)
             {
-                context.Events.Publish(new SubAgentCompletedEvent(
-                    subAgentId, def.Role, false, "Sub-agent was cancelled", stopwatch.Elapsed, request.Name));
+                Complete(false, "Sub-agent was cancelled", cancelled: true, output: turnResult.Text);
                 return new SubAgentTaskResult(false, "", "Sub-agent execution was cancelled.", stopwatch.Elapsed) { ModelRef = invokedModelRef };
             }
 
             if (turnResult.Error is not null)
             {
-                context.Events.Publish(new SubAgentCompletedEvent(
-                    subAgentId, def.Role, false, turnResult.Error, stopwatch.Elapsed, request.Name));
+                Complete(false, turnResult.Error, output: turnResult.Text);
                 return new SubAgentTaskResult(false, "", turnResult.Error, stopwatch.Elapsed) { ModelRef = invokedModelRef };
             }
 
@@ -436,29 +498,35 @@ public sealed class SubAgentRunner(
                 ? $"Sub-agent [{def.Role}] completed the task."
                 : turnResult.Text;
 
-            context.Events.Publish(new SubAgentCompletedEvent(
-                subAgentId, def.Role, true, $"Completed in {stopwatch.Elapsed.TotalSeconds:0.1}s", stopwatch.Elapsed, request.Name));
+            Complete(true, $"Completed in {stopwatch.Elapsed.TotalSeconds:0.1}s", output: turnResult.Text);
 
             return new SubAgentTaskResult(true, output, null, stopwatch.Elapsed) { ModelRef = invokedModelRef };
         }
         catch (OperationCanceledException)
         {
             stopwatch.Stop();
-            context.Events.Publish(new SubAgentCompletedEvent(
-                subAgentId, def.Role, false, "Sub-agent was cancelled", stopwatch.Elapsed, request.Name));
+            Complete(false, "Sub-agent was cancelled", cancelled: true);
             return new SubAgentTaskResult(false, "", "Sub-agent execution was cancelled.", stopwatch.Elapsed) { ModelRef = invokedModelRef };
         }
         catch (Exception ex)
         {
             stopwatch.Stop();
-            context.Events.Publish(new SubAgentCompletedEvent(
-                subAgentId, def.Role, false, ex.Message, stopwatch.Elapsed, request.Name));
+            Complete(false, ex.Message);
             return new SubAgentTaskResult(false, "", $"Sub-agent error: {ex.Message}", stopwatch.Elapsed) { ModelRef = invokedModelRef };
         }
         finally
         {
             coordinator.ReleaseAll(childOwner);
         }
+    }
+
+    private static string? OutputPreview(string? output)
+    {
+        const int limit = 8_192;
+        if (string.IsNullOrWhiteSpace(output)) return null;
+        if (output.Length <= limit) return output;
+        var end = char.IsHighSurrogate(output[limit - 2]) ? limit - 2 : limit - 1;
+        return output[..end] + "…";
     }
 
     private static WorkspaceConfig CloneConfig(WorkspaceConfig? config) => config is null ? new WorkspaceConfig()

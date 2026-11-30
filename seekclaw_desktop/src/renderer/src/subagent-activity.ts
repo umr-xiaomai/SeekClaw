@@ -10,6 +10,14 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
+function duration(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function time(value: unknown): number | undefined {
+  return duration(typeof value === 'string' ? Date.parse(value) : value)
+}
+
 function json(value?: string): unknown {
   if (!value) return undefined
   try { return JSON.parse(value) } catch { return undefined }
@@ -47,10 +55,14 @@ export function subAgentsFromTool(tool: ToolActivity): SubAgentActivity[] {
       status: subAgentStatus(record.status),
       task: text(record.task) ?? text(args?.task),
       model: text(record.model) ?? text(args?.model),
+      batchId: text(record.batchId),
+      runId: text(record.runId),
+      startedAt: time(record.startedAt),
+      elapsedMs: duration(record.elapsedMs),
       childSessionId: text(record.childSessionId) ?? text(record.sessionId),
       workspace: text(record.workspace),
       output: text(record.error) ?? text(record.output),
-      sourceToolId: tool.id,
+      sourceToolId: text(record.sourceToolId) ?? tool.callId ?? tool.id,
       live: false
     }]
   })
@@ -84,9 +96,10 @@ export function messageSubAgents(message: ChatMessage): SubAgentActivity[] {
   return agents
 }
 
-function findActivity(messages: ChatMessage[], id: string, requestId?: number): SubAgentActivity | undefined {
+function findActivity(messages: ChatMessage[], id: string, requestId?: number, runId?: string): SubAgentActivity | undefined {
   // Prefer lifecycle events over later status/list snapshots of the same child.
   const known = messages.flatMap((message) => message.subAgents ?? []).filter((agent) => agent.id === id)
+  if (runId) return known.findLast((agent) => agent.runId === runId || agent.sourceToolId === runId)
   if (requestId !== undefined) {
     const matching = known.findLast((agent) => agent.requestId === requestId)
     if (matching) return matching
@@ -143,6 +156,31 @@ function appendLifecycle(
   })
 }
 
+function updateChildTool(activity: SubAgentActivity, value: unknown, kind: string): void {
+  const data = object(value)
+  const id = text(data?.callId) ?? text(data?.id)
+  const name = text(data?.name)
+  if (!data || !id) return
+  const previous = activity.steps?.find(tool => tool.id === id)
+  const toolName = name ?? previous?.name
+  if (!toolName) return
+  const state = data.state === 'done' || data.state === 'error' || data.state === 'interrupted' || data.state === 'running'
+    ? data.state : kind === 'tool_done' ? 'done' : 'running'
+  const tool: ToolActivity = {
+    id, callId: text(data.callId) ?? previous?.callId, name: toolName,
+    state: state === 'running' && previous && previous.state !== 'running' ? previous.state : state,
+    detail: text(data.detail) ?? previous?.detail,
+    input: text(data.input) ?? previous?.input,
+    output: text(data.output) ?? previous?.output,
+    filePath: text(data.filePath) ?? previous?.filePath,
+    diff: typeof data.diff === 'string' && data.diff.trim() ? data.diff : previous?.diff,
+    addedLines: duration(data.addedLines) ?? previous?.addedLines,
+    removedLines: duration(data.removedLines) ?? previous?.removedLines
+  }
+  const steps = activity.steps ?? []
+  activity.steps = previous ? steps.map(step => step.id === id ? tool : step) : [...steps, tool]
+}
+
 export function applySubAgentEvent(
   messages: ChatMessage[], event: DaemonMessage, current?: ChatMessage, allowCreate = true
 ): boolean {
@@ -151,14 +189,19 @@ export function applySubAgentEvent(
   const id = text(broadcast ? event.details?.taskId : event.details?.subAgentId)
   if (!id) return false
   const role = text(event.details?.role)
-  let activity = findActivity(messages, id, broadcast || event.event === 'subagent_start' ? undefined : event.id)
-  const source = current ? sourceTool(current, id, role) : undefined
-  const sourceId = source?.callId ?? source?.id ?? `request:${event.id}`
+  const explicitRunId = text(event.details?.runId)
+  const explicitSourceId = text(event.details?.sourceToolId)
+  const batchId = text(event.details?.batchId)
+  let activity = findActivity(messages, id, broadcast || event.event === 'subagent_start' ? undefined : event.id, explicitRunId)
+  const source = explicitSourceId
+    ? current?.tools?.find(tool => (tool.callId ?? tool.id) === explicitSourceId)
+    : current ? sourceTool(current, id, role) : undefined
+  const sourceId = explicitSourceId ?? source?.callId ?? source?.id ?? `request:${event.id}`
   // A duplicate launch can arrive while a second same-role spawn is pending.
   // Only an explicit send can start another instruction for the same real child.
   const followUp = source && ['send', 'followup'].includes(String(subAgentArguments(source)?.action))
-  const runId = activity?.requestId === event.id && !followUp
-    ? activity.runId ?? sourceId : sourceId
+  const runId = explicitRunId ?? (activity?.requestId === event.id && !followUp
+    ? activity.runId ?? sourceId : sourceId)
   if (event.event === 'subagent_start' && messages.some((message) => message.subAgentEvents?.some((entry) =>
     entry.agentId === id && entry.kind === 'started' && entry.agent.runId === runId))) return true
   // A persistent child can receive a new instruction in a later assistant turn.
@@ -171,6 +214,8 @@ export function applySubAgentEvent(
   }
   if (!activity) return false
   if (role) activity.role = role
+  activity.batchId = batchId ?? activity.batchId
+  activity.sourceToolId = explicitSourceId ?? activity.sourceToolId
   activity.childSessionId = text(event.details?.childSessionId) ?? activity.childSessionId
   activity.workspace = text(event.details?.workspace) ?? activity.workspace
   activity.name = text(event.details?.name) ?? activity.name ?? (source ? text(subAgentArguments(source)?.name) : undefined)
@@ -186,19 +231,23 @@ export function applySubAgentEvent(
   } else if (event.event === 'subagent_start') {
     activity.runId = runId
     activity.requestId = event.id
-    activity.sourceToolId = source?.id ?? activity.sourceToolId
+    activity.sourceToolId = explicitSourceId ?? source?.id ?? activity.sourceToolId
     activity.status = 'running'
     activity.live = true
     activity.task = text(event.data)
     activity.progress = undefined
     activity.detail = undefined
     activity.output = undefined
+    activity.startedAt = time(event.details?.startedAt) ?? Date.now()
     activity.elapsedMs = undefined
     activity.model = text(event.details?.model)
     appendLifecycle(messages, activity, 'started', current)
   } else if (event.event === 'subagent_progress') {
-    // Forwarded progress can arrive after its task's terminal event.
     const kind = text(event.details?.kind)
+    if (kind === 'model') activity.model = text(event.details?.model) ?? text(event.details?.delta) ?? activity.model
+    if (kind === 'tool_start' || kind === 'tool_done' || kind === 'tool_progress' || kind === 'file_diff') {
+      updateChildTool(activity, event.details?.tool, kind)
+    }
     if (activity.status === 'running' && (!kind || kind === 'tool_start' || kind === 'tool_done')) {
       activity.live = true
       activity.progress = text(event.data)
@@ -206,11 +255,12 @@ export function applySubAgentEvent(
     }
   } else {
     activity.status = event.details?.success === true ? 'completed'
-      : /cancelled|canceled/i.test(event.data) ? 'cancelled' : 'failed'
+      : event.details?.cancelled === true || /cancelled|canceled/i.test(event.data) ? 'cancelled' : 'failed'
     activity.live = false
-    activity.output = text(event.data)
-    const elapsedMs = event.details?.elapsedMs
-    activity.elapsedMs = typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : undefined
+    activity.model = text(event.details?.model) ?? activity.model
+    activity.output = text(event.details?.output) ?? text(event.data)
+    activity.elapsedMs = duration(event.details?.elapsedMs) ?? activity.elapsedMs
+    activity.steps = activity.steps?.map(tool => tool.state === 'running' ? { ...tool, state: 'interrupted' } : tool)
     appendLifecycle(messages, activity, activity.status, current)
   }
   return true

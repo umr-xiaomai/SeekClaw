@@ -113,7 +113,14 @@ public sealed record VerificationCompletedEvent(bool Success, string Summary, in
 /// <summary>Emitted when a scheduled task enters the one-minute pre-run window.</summary>
 public sealed record ScheduledTaskUpdatedEvent : RuntimeEvent;
 
-public sealed record SubAgentTaskChangedEvent(string ParentSessionId, string TaskId, string Status) : RuntimeEvent;
+public sealed record SubAgentTaskChangedEvent(string ParentSessionId, string TaskId, string Status) : RuntimeEvent
+{
+    public string? RunId { get; init; }
+    public string? BatchId { get; init; }
+    public string? SourceToolId { get; init; }
+    public string? ChildSessionId { get; init; }
+    public string? ModelRef { get; init; }
+}
 
 public sealed record ScheduledTaskUpcomingEvent(
     string TaskId,
@@ -142,13 +149,26 @@ public sealed record ComputerActionEvent(
 
 // ---------------------------------------------------------------- sub-agents
 
+public abstract record SubAgentActivityEvent : RuntimeEvent
+{
+    public string? BatchId { get; init; }
+    public string? SourceToolId { get; init; }
+    public string? RunId { get; init; }
+    internal bool Detached { get; init; }
+}
+
+internal sealed record DetachedSubAgentEvent(string ParentSessionId, SubAgentActivityEvent Activity) : RuntimeEvent;
+
+public sealed record SubAgentToolActivity(string CallId, string? Name, string? Detail, string? Input,
+    string? Output, string State, string? FilePath = null, string? Diff = null);
+
 public sealed record SubAgentStartedEvent(
     string SubAgentId,
     string Role,
     string TaskPrompt,
     string? ModelRef = null,
     string? ChildSessionId = null,
-    string? Name = null) : RuntimeEvent;
+    string? Name = null) : SubAgentActivityEvent;
 
 public sealed record SubAgentProgressEvent(
     string SubAgentId,
@@ -158,7 +178,11 @@ public sealed record SubAgentProgressEvent(
     string? Kind = null,
     string? Delta = null,
     string? ChildSessionId = null,
-    string? Name = null) : RuntimeEvent;
+    string? Name = null) : SubAgentActivityEvent
+{
+    public string? ModelRef { get; init; }
+    public SubAgentToolActivity? Tool { get; init; }
+}
 
 public sealed record SubAgentCompletedEvent(
     string SubAgentId,
@@ -166,7 +190,13 @@ public sealed record SubAgentCompletedEvent(
     bool Success,
     string Summary,
     TimeSpan Elapsed,
-    string? Name = null) : RuntimeEvent;
+    string? Name = null) : SubAgentActivityEvent
+{
+    public string? ModelRef { get; init; }
+    public string? ChildSessionId { get; init; }
+    public string? Output { get; init; }
+    public bool Cancelled { get; init; }
+}
 
 // ---------------------------------------------------------------- diagnostics
 

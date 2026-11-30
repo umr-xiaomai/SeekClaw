@@ -63,6 +63,8 @@ public sealed class SessionMessage
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ContextCompacted { get; set; }
     public List<SessionToolCall>? ToolCalls { get; set; }
+    public string? ToolBatchId { get; set; }
+    public string? SubAgentRunId { get; set; }
     /// <summary>Set when Role == "tool".</summary>
     public string? ToolCallId { get; set; }
     public string? ToolName { get; set; }

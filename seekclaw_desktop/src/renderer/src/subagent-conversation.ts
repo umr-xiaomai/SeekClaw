@@ -163,7 +163,9 @@ export function createSubAgentConversationSource(api: ConversationApi, changed: 
     const parent = event.event === 'subagent.updated' ? details.parentSessionId : event.sessionId
     const id = event.event === 'subagent.updated' ? details.taskId : details.subAgentId
     if (parent !== selection.parentSessionId || id !== selection.agent.id) return
-    if (event.event !== 'subagent.updated' && selection.agent.requestId !== undefined
+    const runId = stringValue(details.runId)
+    if (runId && selection.agent.runId && runId !== selection.agent.runId) return
+    if (!runId && event.event !== 'subagent.updated' && selection.agent.requestId !== undefined
       && event.id !== selection.agent.requestId) return
     if (event.event === 'subagent_progress') {
       const kind = stringValue(details.kind)

@@ -36,6 +36,30 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
     public JsonArray List(string parent) => new(records.List("subagent", parent)
         .Select(r => (JsonNode)Get(parent, r["id"]!.GetValue<string>())).ToArray());
 
+    internal void PublishDetached(string parent, SubAgentActivityEvent activity) =>
+        events?.Publish(new DetachedSubAgentEvent(parent, activity));
+
+    private static readonly string[] ActivityFields =
+        ["role", "name", "task", "model", "batchId", "sourceToolId", "runId", "status", "startedAt", "updatedAt"];
+
+    internal JsonArray ListActivity(string parent) => new(List(parent).Cast<JsonObject>()
+        .SelectMany(record => record["runs"] is JsonArray runs
+            ? runs.OfType<JsonObject>().Select(run => (JsonObject)run.DeepClone()).Append(Activity(record)) : [Activity(record)])
+        .Cast<JsonNode>().ToArray());
+
+    private static JsonObject Activity(JsonObject record)
+    {
+        var activity = new JsonObject
+        {
+            ["id"] = record["id"]?.DeepClone(),
+            ["subAgentId"] = record["id"]?.DeepClone(),
+            ["childSessionId"] = record["sessionId"]?.DeepClone(),
+        };
+        foreach (var field in ActivityFields)
+            if (record[field] is { } value) activity[field] = value.DeepClone();
+        return activity;
+    }
+
     public Task<JsonObject> StartAsync(string parent, JsonObject record,
         Func<CancellationToken, Task<AgentTurnResult>> run, CancellationToken ct) =>
         StartAsync(parent, record, (_, token) => run(token), ct);
@@ -66,7 +90,8 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
         lock (_state)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (records.Get("subagent", id) is { } existing && existing["parent"]?.GetValue<string>() != parent)
+            var existing = records.Get("subagent", id);
+            if (existing is not null && existing["parent"]?.GetValue<string>() != parent)
                 throw new InvalidOperationException("Sub-agent task belongs to another conversation.");
             if (_running.TryGetValue(id, out var active) && !active.Task.IsCompleted)
                 throw new InvalidOperationException("Sub-agent is already running; wait or cancel it before sending another instruction.");
@@ -77,6 +102,13 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
             if (!_slots.Wait(0))
                 throw new InvalidOperationException("Sub-agent concurrency limit reached.");
             record = (JsonObject)record.DeepClone();
+            if (existing is not null)
+            {
+                var runs = existing["runs"]?.DeepClone().AsArray() ?? new JsonArray();
+                runs.Add((JsonNode)Activity(existing));
+                record["runs"] = runs;
+            }
+            record["startedAt"] = DateTimeOffset.UtcNow.ToString("O");
             record["parent"] = parent; record["status"] = "running";
             record["instance"] = _instance; record["processId"] = Environment.ProcessId;
             using (var process = System.Diagnostics.Process.GetCurrentProcess())
@@ -115,7 +147,14 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
                             if (_running.TryRemove(KeyValuePair.Create(id, running)))
                                 cancellation.Dispose();
                         }
-                        events?.Publish(new SubAgentTaskChangedEvent(parent, id, record["status"]!.GetValue<string>()));
+                        events?.Publish(new SubAgentTaskChangedEvent(parent, id, record["status"]!.GetValue<string>())
+                        {
+                            RunId = record["runId"]?.GetValue<string>(),
+                            BatchId = record["batchId"]?.GetValue<string>(),
+                            SourceToolId = record["sourceToolId"]?.GetValue<string>(),
+                            ChildSessionId = record["sessionId"]?.GetValue<string>(),
+                            ModelRef = record["model"]?.GetValue<string>(),
+                        });
                     }
                 }
             }, CancellationToken.None);

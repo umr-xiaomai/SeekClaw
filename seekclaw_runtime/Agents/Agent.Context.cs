@@ -29,6 +29,8 @@ public sealed partial class Agent
                     ViewedImages = message.ViewedImages,
                     ContextCompacted = message.ContextCompacted,
                     ToolCalls = message.ToolCalls,
+                    ToolBatchId = message.ToolBatchId,
+                    SubAgentRunId = message.SubAgentRunId,
                     ToolCallId = message.ToolCallId,
                     ToolName = message.ToolName,
                     ToolSuccess = message.ToolSuccess,

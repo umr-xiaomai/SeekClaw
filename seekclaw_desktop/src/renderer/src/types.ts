@@ -45,7 +45,10 @@ export interface SubAgentActivity {
   progress?: string
   detail?: string
   model?: string
+  batchId?: string
+  startedAt?: number
   elapsedMs?: number
+  steps?: ToolActivity[]
   output?: string
   sourceToolId?: string
   /** Real persisted child session, when supplied by the runtime. */

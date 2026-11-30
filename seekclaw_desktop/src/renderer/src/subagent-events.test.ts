@@ -23,6 +23,34 @@ function setup(readSubAgentStatus?: DaemonEventContext['readSubAgentStatus']) {
 }
 
 describe('sub-agent lifecycle event routing', () => {
+  it('replays early child packets on their dispatch and routes late updates without mixing overlapping tool IDs', () => {
+    const { owner, unrelated, handler } = setup()
+    const parent = owner.messages[0]!
+    const base = { id: 0, sessionId: 'parent-session' }
+    const details = (id: string, source: string) => ({ parentSessionId: 'parent-session', subAgentId: id,
+      batchId: 'batch', sourceToolId: source, runId: source, role: 'coder' })
+    const a = details('a', 'spawn')
+    const b = details('b', 'second')
+    handler({ ...base, event: 'subagent_start', data: 'First child', details: a })
+    handler({ ...base, event: 'subagent_start', data: 'Second child', details: b })
+    handler({ ...base, event: 'subagent_progress', data: 'Using exec_command', details: { ...b, kind: 'tool_start',
+      tool: { callId: 'same', name: 'exec_command', state: 'running' } } })
+    handler({ id: 10, sessionId: 'parent-session', requestMethod: 'chat', event: 'tool_start', data: 'subagent',
+      details: { callId: 'second', argumentsJson: '{"action":"spawn","role":"coder"}' } })
+    owner.running = false
+    owner.requestId = undefined
+    handler({ ...base, event: 'subagent_progress', data: 'Model', details: { ...a, kind: 'model', model: 'actual/reader' } })
+    handler({ ...base, event: 'subagent_progress', data: 'Used edit_file', details: { ...a, kind: 'tool_done',
+      tool: { callId: 'same', name: 'edit_file', state: 'done', filePath: 'reader.ts', diff: '+first' } } })
+    handler({ ...base, event: 'subagent_done', data: 'Done', details: { ...a, success: true, output: 'first finding' } })
+    expect(parent.subAgents).toMatchObject([
+      { id: 'a', model: 'actual/reader', status: 'completed', output: 'first finding', steps: [{ name: 'edit_file', diff: '+first' }] },
+      { id: 'b', status: 'running', steps: [{ name: 'exec_command', state: 'running' }] }
+    ])
+    expect(parent.tools?.every(tool => !tool.diff)).toBe(true)
+    expect(unrelated.messages).toEqual([])
+  })
+
   it('shows a child while its parent is still thinking without ending the parent turn', () => {
     const { owner, handler, drain } = setup()
     handler({ id: 10, event: 'subagent_start', data: 'Polish the composer', requestMethod: 'chat', sessionId: 'parent-session', details: { subAgentId: 'child', role: 'coder' } })

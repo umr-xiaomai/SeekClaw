@@ -1186,9 +1186,11 @@ internal sealed partial class DaemonAdminApi(
                     SeekClawJsonContext.Compact.IReadOnlyListConversationWidget),
             };
             if (message.ContextCompacted) payload["contextCompacted"] = true;
+            if (message.ToolBatchId is { } batchId) payload["toolBatchId"] = batchId;
+            if (message.SubAgentRunId is { } runId) payload["subAgentRunId"] = runId;
             messages.Add((JsonNode)payload);
         }
-        return new JsonObject
+        var response = new JsonObject
         {
             ["id"] = session.Header.Id,
             ["title"] = session.Header.Title,
@@ -1216,7 +1218,10 @@ internal sealed partial class DaemonAdminApi(
             ["createdAt"] = session.Header.CreatedAt,
             ["updatedAt"] = session.Header.UpdatedAt,
             ["messages"] = messages,
-        }.ToJsonString();
+        };
+        var subAgentTasks = runtime.SubAgentTasks.ListActivity(id);
+        if (subAgentTasks.Count > 0) response["subAgentTasks"] = subAgentTasks;
+        return response.ToJsonString();
     }
 
     internal string? ParseSessionModelRef(JsonNode? node)

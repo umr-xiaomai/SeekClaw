@@ -30,7 +30,8 @@ public sealed partial class Agent
         Func<string, IReadOnlyList<string>, CancellationToken, Task<string>>? askUser,
         CancellationToken ct,
         GoalExecution? goal,
-        IReadOnlyList<ITool> advertisedTools)
+        IReadOnlyList<ITool> advertisedTools,
+        string? toolBatchId)
     {
         var parsedArguments = ToolArguments.Parse(call.ArgumentsJson);
         var effectiveArgumentsJson = parsedArguments.Obj is not null ? parsedArguments.Json : call.ArgumentsJson;
@@ -143,6 +144,7 @@ public sealed partial class Agent
             Agent = configStore.Config.Agent,
             MaxOutputChars = ContextPlanner.ToolOutputBudget(model.Model, configStore.Config.Agent),
             CallId = call.Id,
+            ToolBatchId = toolBatchId,
             SessionId = sessionId,
             GoalExecution = goal,
             TurnRequestId = turnRequestId,

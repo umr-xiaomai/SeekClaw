@@ -17,6 +17,7 @@ public sealed class ToolContext
     /// <summary>Adaptive per-call output budget (characters), derived from the model context window.</summary>
     public int MaxOutputChars { get; init; } = 30_000;
     public string CallId { get; init; } = "";
+    public string? ToolBatchId { get; init; }
     public string SessionId { get; init; } = "";
     internal GoalExecution? GoalExecution { get; init; }
     public string? TurnRequestId { get; init; }

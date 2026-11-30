@@ -5,14 +5,14 @@ import { messageMatches } from '../app-helpers'
 import { collectTurnDiff, type ToolDiffPreview } from '../conversation-diffs'
 import { type ConversationProcessItem, type ConversationTurnProjection } from '../conversation-process'
 import { animateReverseLineCollapse, captureCollapseSnapshot, type CollapseSnapshot, type ReverseCollapseController } from '../reverse-collapse'
-import { messageSubAgents } from '../subagent-activity'
+import { groupSubAgentRuns, isDelegation, isSubAgentPoll, type SubAgentExecutionBatch } from '../subagent-groups'
 import { extractThinkingHeading } from '../thinking-status'
-import type { ChatMessage, ImageReference, SubAgentActivity, SubAgentLifecycleEvent, ToolActivity } from '../types'
+import type { ChatMessage, ImageReference, SubAgentActivity, ToolActivity } from '../types'
 import ConversationMessage from './ConversationMessage.vue'
 import ConversationCompactionNotice from './ConversationCompactionNotice.vue'
 import ConversationWidgets from './ConversationWidgets.vue'
 import ProcessActivityGroup from './ProcessActivityGroup.vue'
-import SubAgentActivityList from './SubAgentActivityList.vue'
+import SubAgentExecutionGroup from './SubAgentExecutionGroup.vue'
 import ToolCallRow from './ToolCallRow.vue'
 import ViewedImagesActivity from './ViewedImagesActivity.vue'
 import { groupCompletedFileEdits, phaseStatusText, preparingToolLabel, type DisplayToolActivity } from './tool-presentation'
@@ -35,6 +35,7 @@ const props = withDefaults(defineProps<{
   expanded?: boolean
   /** Open activity disclosures, retained when a virtualized turn leaves the viewport. */
   activityDisclosures?: ReadonlySet<string>
+  subAgentDisclosures?: ReadonlyMap<string, boolean>
   /** Read-only rendering (e.g. sub-agent view) keeps copy actions while hiding mutations. */
   readOnly?: boolean
   /** Render the user turn prompt as a compact collapsible disclosure. */
@@ -48,6 +49,8 @@ const emit = defineEmits<{
   retry: [message: ChatMessage]
   edit: [message: ChatMessage]
   openSubAgent: [activity: SubAgentActivity]
+  loadSubAgent: [activity: SubAgentActivity]
+  setSubAgentDisclosure: [id: string, expanded: boolean]
   openBrowserResult: [tool: ToolActivity]
   'update:expanded': [expanded: boolean]
   setActivityDisclosure: [id: string, expanded: boolean]
@@ -64,25 +67,13 @@ function setActivityDisclosure(id: string, expanded: boolean): void {
   emit('setActivityDisclosure', id, expanded)
 }
 const isExpanded = computed(() => Boolean(props.query.trim()) || (props.expanded ?? uncontrolledExpanded.value))
-function isSettledStatus(status: SubAgentActivity['status']): boolean {
-  return status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'interrupted'
-}
-
-function mergeLatestAgent(latest: Map<string, SubAgentActivity>, agent: SubAgentActivity): void {
-  const existing = latest.get(agent.id)
-  if (existing && isSettledStatus(existing.status)
-    && !agent.live && (agent.status === 'running' || agent.status === 'starting')) {
-    return
-  }
-  latest.set(agent.id, agent)
-}
+const turnMessages = computed(() => [...props.turn.process, ...(props.turn.response ? [props.turn.response] : [])]
+  .map(item => item.message))
+const batches = computed(() => groupSubAgentRuns(turnMessages.value))
+const allEvents = computed(() => turnMessages.value.flatMap(message => message.subAgentEvents ?? []))
 
 function visibleNonSubAgentTools(message: ChatMessage) {
-  const represented = new Set([
-    ...(message.subAgents ?? []),
-    ...messageSubAgents(message)
-  ].map((agent) => agent.sourceToolId).filter(Boolean))
-  return (message.tools ?? []).filter((tool) => !represented.has(tool.id))
+  return (message.tools ?? []).filter(tool => !isDelegation(tool) && !isSubAgentPoll(tool))
 }
 
 const turnDiff = computed(() => {
@@ -102,37 +93,10 @@ function hasVisibleMessage(item: ConversationProcessItem): boolean {
     || message.images?.length || message.files?.length || item.widgets.length)
 }
 
-const agents = computed(() => {
-  const latest = new Map<string, SubAgentActivity>()
-  const items = [...props.turn.process, ...(props.turn.response ? [props.turn.response] : [])]
-  for (const item of items) {
-    for (const agent of messageSubAgents(item.message)) mergeLatestAgent(latest, agent)
-  }
-  // A later status tool may contain an older launch snapshot. Actual lifecycle
-  // events remain authoritative across the whole turn, as they are within a message.
-  for (const item of items) {
-    for (const agent of item.message.subAgents ?? []) mergeLatestAgent(latest, agent)
-  }
-  const representedTools = new Set([...latest.values()].filter((agent) => !agent.id.startsWith('tool:'))
-    .map((agent) => agent.sourceToolId).filter(Boolean))
-  for (const [id, agent] of latest) {
-    if (id.startsWith('tool:') && agent.sourceToolId && representedTools.has(agent.sourceToolId)) latest.delete(id)
-  }
-  return [...latest.values()]
-})
-const allEvents = computed(() => {
-  const seen = new Set<string>()
-  const items = [...props.turn.process, ...(props.turn.response ? [props.turn.response] : [])]
-  return items.flatMap((item) => item.message.subAgentEvents ?? []).filter((event) => {
-    if (seen.has(event.id)) return false
-    seen.add(event.id)
-    return true
-  })
-})
 type ActivityStep = { kind: 'activity'; id: string; tools: DisplayToolActivity[]; reasoning: string[] }
 type MessageStep = { kind: 'message'; id: string; item: ConversationProcessItem }
-type LifecycleStep = { kind: 'lifecycle'; id: string; events: SubAgentLifecycleEvent[] }
-type ProcessStep = ActivityStep | MessageStep | LifecycleStep
+type BatchStep = { kind: 'batch'; id: string; batch: SubAgentExecutionBatch }
+type ProcessStep = ActivityStep | MessageStep | BatchStep
   | { kind: 'viewed-images'; id: string; images: ImageReference[] }
   | { kind: 'context-compaction'; id: string; pending?: boolean }
 
@@ -142,7 +106,6 @@ const processSteps = computed(() => {
   let lastActivity: ActivityStep | undefined
   let anchor = props.turn.id
   let pendingReasoning: string[] = []
-  const seenEvents = new Set<string>()
 
   function startSegmentAfter(id: string): void {
     anchor = id
@@ -173,47 +136,30 @@ const processSteps = computed(() => {
     }
   }
 
-  function addLifecycle(events: SubAgentLifecycleEvent[] | undefined): void {
-    if (!events?.length) return
-    const previous = steps.at(-1)
-    if (previous?.kind === 'lifecycle') {
-      previous.events.push(...events)
-      return
-    }
-    const id = `lifecycle:${events[0]!.id}`
-    steps.push({ kind: 'lifecycle', id, events })
+  function addBatch(batch: SubAgentExecutionBatch): void {
+    const id = `subagent-batch:${batch.id}`
+    steps.push({ kind: 'batch', id, batch })
     startSegmentAfter(id)
   }
 
-  function addMessageActivities(message: ChatMessage, tools: ToolActivity[], response = false): void {
+  function addMessageActivities(message: ChatMessage, tools: ToolActivity[]): void {
     addReasoning(message)
-    if (!message.subAgentEvents?.length) {
+    const atMessage = batches.value.filter(batch => batch.messageId === message.id)
+    if (!atMessage.length) {
       for (const tool of tools) addTool(tool)
       return
     }
-
-    const allTools = message.tools ?? []
     const visibleTools = new Set(tools)
-    const eventsAtTool = new Map<number, SubAgentLifecycleEvent[]>()
-    let lastIndex = -1
-    for (const event of message.subAgentEvents) {
-      if (seenEvents.has(event.id)) continue
-      seenEvents.add(event.id)
-      const toolId = event.afterToolId === undefined && event.kind === 'started'
-        ? event.agent.sourceToolId : event.afterToolId
-      const index = toolId ? allTools.findIndex((tool) => tool.id === toolId || tool.callId === toolId) : -1
-      // Old responses appended events after their tools without recording an anchor.
-      const fallbackIndex = response && event.afterToolId === undefined ? allTools.length - 1 : -1
-      lastIndex = Math.max(lastIndex, index < 0 ? fallbackIndex : index)
-      const events = eventsAtTool.get(lastIndex) ?? []
-      events.push(event)
-      eventsAtTool.set(lastIndex, events)
-    }
-    addLifecycle(eventsAtTool.get(-1))
-    allTools.forEach((tool, index) => {
+    const placed = new Set<string>()
+    for (const tool of message.tools ?? []) {
       if (visibleTools.has(tool)) addTool(tool)
-      addLifecycle(eventsAtTool.get(index))
-    })
+      for (const batch of atMessage) {
+        if (batch.toolId !== tool.id) continue
+        addBatch(batch)
+        placed.add(batch.id)
+      }
+    }
+    for (const batch of atMessage) if (!placed.has(batch.id)) addBatch(batch)
   }
 
   // The runtime records these events immediately before invoking the model.
@@ -244,16 +190,10 @@ const processSteps = computed(() => {
     const message = props.turn.response.message
     addModelNotices(message)
     // Older sessions can persist a final answer in a message that also has tools.
-    addMessageActivities(message, responseTools.value, true)
+    addMessageActivities(message, responseTools.value)
   }
 
-  if (!props.turn.running && pendingReasoning.length) {
-    if (lastActivity) {
-      lastActivity.reasoning.push(...pendingReasoning)
-    } else {
-      steps.push({ kind: 'activity', id: `reasoning:${props.turn.id}`, tools: [], reasoning: pendingReasoning })
-    }
-  }
+  if (!props.turn.running && lastActivity && pendingReasoning.length) lastActivity.reasoning.push(...pendingReasoning)
   if (props.turn.running && props.contextCompaction === 'running') {
     const id = `context-compacted:${props.assistantId ?? props.turn.id}`
     steps.push({ kind: 'context-compaction', id, pending: true })
@@ -281,11 +221,8 @@ function setSingleToolDisclosure(step: ActivityStep, tool: ToolActivity, expande
   setActivityDisclosure(`tool:${tool.id}`, expanded)
 }
 
-const hasHistory = computed(() => processSteps.value.length > 0 || agents.value.length > 0)
-const hasLiveSubAgents = computed(() =>
-  agents.value.some((agent) => agent.status === 'starting' || (agent.status === 'running' && agent.live))
-)
-const showSubAgentsOutside = computed(() => !props.turn.running && !isExpanded.value && hasLiveSubAgents.value)
+const hasHistory = computed(() => processSteps.value.some(step => step.kind !== 'batch') || (props.turn.running && batches.value.length > 0))
+const showBatchesOutside = computed(() => !props.turn.running && (!isExpanded.value || !hasHistory.value))
 const completedAt = ref<number | null>(null)
 function formatTurnDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 500) return ''
@@ -324,8 +261,10 @@ const liveStatus = computed(() => {
   if (p) return { label: p, thinking: false }
   if (current?.preparingTool) return { label: preparingToolLabel(current.preparingTool), thinking: false }
   if (current?.state === 'thinking' && (current.thinkingActive ?? true)) {
-    return { label: extractThinkingHeading(current.thinking) ?? '正在思考', thinking: true }
+    const heading = extractThinkingHeading(current.thinking)
+    return { label: heading && !/^(思考|thinking)$/i.test(heading) ? heading : '正在思考', thinking: true }
   }
+  if (batches.value.some(batch => batch.agents.some(agent => agent.live && agent.status === 'running'))) return null
   if (props.turn.response && current?.id === props.turn.response.message.id && current.content.trim()) return null
   return { label: '正在思考', thinking: true }
 })
@@ -472,8 +411,11 @@ function onToggle(event: Event): void {
           <ConversationCompactionNotice v-else-if="step.kind === 'context-compaction'"
             :message="step.pending ? (phase === '正在压缩并重试' ? phase : '正在压缩上下文') : '上下文已自动压缩'"
             :pending="step.pending" />
-          <SubAgentActivityList v-else-if="step.kind === 'lifecycle'" :agents="agents" :events="step.events"
-            :show-summary="false" @open-sub-agent="emit('openSubAgent', $event)" />
+          <SubAgentExecutionGroup v-else-if="step.kind === 'batch'" :group="step.batch" :disclosures="subAgentDisclosures"
+            @set-disclosure="(id, open) => emit('setSubAgentDisclosure', id, open)"
+            @load-sub-agent="emit('loadSubAgent', $event)" @open-sub-agent="emit('openSubAgent', $event)"
+            @open-diff="(path, diff) => emit('openDiff', path, diff)"
+            @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
           <ConversationMessage v-else :message="step.item.message" :image-sources="imageSources" :widgets="step.item.widgets"
             :session-id="sessionId" :workspace="workspace" :streaming="isStreaming(step.item.message)"
             :smooth-output="!query.trim()" :show-footer="showsFooter(step.item)" :is-intermediate="step.item.isIntermediate"
@@ -482,15 +424,18 @@ function onToggle(event: Event): void {
             @branch="emit('branch', $event)" @retry="emit('retry', $event)" @edit="emit('edit', $event)"
             @open-sub-agent="emit('openSubAgent', $event)" />
         </div>
-        <SubAgentActivityList v-if="allEvents.length === 0 && agents.length > 0" :agents="agents"
-          @open-sub-agent="emit('openSubAgent', $event)" />
       </div>
     </details>
 
     <div ref="wipeHostRef" class="collapse-wipe-host" aria-hidden="true" />
 
-    <SubAgentActivityList v-if="showSubAgentsOutside" :agents="agents" :events="allEvents"
-      @open-sub-agent="emit('openSubAgent', $event)" />
+    <template v-if="showBatchesOutside">
+      <SubAgentExecutionGroup v-for="batch in batches" :key="batch.id" :group="batch" :disclosures="subAgentDisclosures"
+        @set-disclosure="(id, open) => emit('setSubAgentDisclosure', id, open)"
+        @load-sub-agent="emit('loadSubAgent', $event)" @open-sub-agent="emit('openSubAgent', $event)"
+        @open-diff="(path, diff) => emit('openDiff', path, diff)"
+        @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
+    </template>
 
     <div v-if="turn.response" class="turn-response-host">
       <ConversationMessage :message="turn.response.message" :image-sources="imageSources"

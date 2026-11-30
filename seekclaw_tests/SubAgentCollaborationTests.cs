@@ -6,6 +6,8 @@ using SeekClaw.Runtime;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Data;
+using SeekClaw.Runtime.Daemon;
+using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Providers;
@@ -115,6 +117,12 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal(childId, resumed["sessionId"]!.GetValue<string>());
         await Finished(runtime, parent.Header.Id, id);
         Assert.Equal(3, factory.Requests.Count);
+        var activities = runtime.SubAgentTasks.ListActivity(parent.Header.Id);
+        Assert.Equal(2, activities.Count);
+        Assert.Equal((string?)started["runId"], (string?)activities[0]!["runId"]);
+        Assert.Equal((string?)resumed["runId"], (string?)activities[1]!["runId"]);
+        Assert.NotEqual((string?)started["runId"], (string?)resumed["runId"]);
+        Assert.All(activities, activity => Assert.Equal(childId, (string?)activity!["childSessionId"]));
         Assert.All(factory.Requests, request =>
         {
             Assert.DoesNotContain(request.Tools, tool => tool.Name is "write_file" or "edit_file" or "web_search" or "web_fetch");
@@ -528,6 +536,116 @@ public sealed class SubAgentCollaborationTests : IDisposable
         var transcript = runtime.Sessions.Load(runtime.Workspace, childId)!;
         Assert.Contains(transcript.Messages, message => message.Role == ChatRole.Tool && !message.ToolSuccess
             && message.Text.Contains("Unknown tool: subagent", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ParallelDispatch_CorrelatesOwnedToolsAndPersistedBatchesAcrossTurns()
+    {
+        var config = Config();
+        config.Config.Agent.Mode = "auto";
+        var parentCalls = 0;
+        var factory = new ScriptedFactory((index, request, _) =>
+        {
+            if (request.Tools.Any(tool => tool.Name == "invoke_subagent"))
+                return Task.FromResult(Interlocked.Increment(ref parentCalls) % 2 == 1
+                    ? new LlmCompletion { ToolCalls = [
+                        new("dispatch-a", "invoke_subagent", """{"role":"coder","task":"Write alpha"}"""),
+                        new("dispatch-b", "invoke_subagent", """{"role":"coder","task":"Write beta"}""")] }
+                    : new LlmCompletion { Text = "Parent finished" });
+            var path = request.Messages.Last(message => message.Role == ChatRole.User).Text.EndsWith("alpha", StringComparison.Ordinal)
+                ? "alpha.txt" : "beta.txt";
+            return Task.FromResult(request.Messages.Any(message => message.Role == ChatRole.Tool)
+                ? new LlmCompletion { Text = "Child finished " + new string('x', 8_200) }
+                : new LlmCompletion { ToolCalls = [new("child-write", "write_file",
+                    new JsonObject { ["path"] = path, ["content"] = $"test output {index}" }.ToJsonString())] });
+        });
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        using var subscription = runtime.Events.Subscribe();
+        foreach (var instruction in new[] { "First dispatch", "Second dispatch" })
+            Assert.Null((await runtime.Agent.RunTurnAsync(parent, runtime.Workspace, instruction, CancellationToken.None)).Error);
+
+        var events = new List<RuntimeEvent>();
+        while (subscription.Reader.TryRead(out var evt)) events.Add(evt);
+        Assert.DoesNotContain(events, evt => evt is FileDiffEvent);
+        var starts = events.OfType<SubAgentStartedEvent>().ToArray();
+        Assert.Equal(4, starts.Length);
+        Assert.Equal(2, starts.Select(evt => evt.BatchId).Distinct().Count());
+        Assert.All(starts.GroupBy(evt => evt.BatchId), batch => Assert.Equal(2, batch.Count()));
+
+        var api = new DaemonAdminApi(runtime, runtime.Workspace, new FileLockCoordinator());
+        JsonNode GetSession(string id) => JsonNode.Parse(api.GetSession(new JsonObject { ["id"] = id }))!;
+        var history = GetSession(parent.Header.Id);
+        var records = history["subAgentTasks"]!.AsArray();
+        Assert.Equal(4, records.Count);
+        foreach (var start in starts)
+        {
+            Assert.Equal(start.SourceToolId, start.RunId);
+            var record = Assert.Single(records, record => (string?)record!["subAgentId"] == start.SubAgentId)!;
+            Assert.Equal(start.BatchId, (string?)record["batchId"]);
+            Assert.Equal(start.RunId, (string?)record["runId"]);
+            Assert.Equal(start.ChildSessionId, (string?)record["childSessionId"]);
+            Assert.Equal("completed", (string?)record["status"]);
+            Assert.False(record.AsObject().ContainsKey("output"));
+            var batchMessage = Assert.Single(history["messages"]!.AsArray(), message => (string?)message!["toolBatchId"] == start.BatchId)!;
+            Assert.Contains(batchMessage["toolCalls"]!.AsArray(), call => (string?)call!["id"] == start.SourceToolId);
+            var child = GetSession(start.ChildSessionId!);
+            Assert.Contains(child["messages"]!.AsArray(), message => (string?)message!["subAgentRunId"] == start.RunId);
+            var progress = events.OfType<SubAgentProgressEvent>().Where(evt => evt.SubAgentId == start.SubAgentId).ToArray();
+            var toolEvents = progress.Where(evt => evt.Tool is not null).ToArray();
+            Assert.Equal(new[] { "tool_start", "file_diff", "tool_done" }, toolEvents.Select(evt => evt.Kind));
+            Assert.All(toolEvents, evt =>
+            {
+                var payload = DaemonServer.SubAgentPayload(evt).Details;
+                Assert.Equal(start.BatchId, (string?)payload["batchId"]);
+                Assert.Equal(start.RunId, (string?)payload["runId"]);
+                Assert.Equal(start.ChildSessionId, (string?)payload["childSessionId"]);
+                Assert.Equal("child-write", (string?)payload["tool"]!["callId"]);
+            });
+            var finishedTool = toolEvents[^1].Tool!;
+            Assert.Equal(start.TaskPrompt.EndsWith("alpha", StringComparison.Ordinal) ? "alpha.txt" : "beta.txt", finishedTool.FilePath);
+            Assert.Contains("+test output", finishedTool.Diff);
+            Assert.Equal("done", finishedTool.State);
+            var done = Assert.Single(events.OfType<SubAgentCompletedEvent>(), evt => evt.SubAgentId == start.SubAgentId);
+            Assert.Equal(start.ChildSessionId, done.ChildSessionId);
+            Assert.Equal("test/model", done.ModelRef);
+            var donePayload = DaemonServer.SubAgentPayload(done).Details;
+            Assert.False((bool?)donePayload["cancelled"]);
+            var output = (string?)donePayload["output"];
+            Assert.StartsWith("Child finished ", output);
+            Assert.Equal(8_192, output!.Length);
+            Assert.EndsWith("…", output);
+            Assert.Equal(start.Timestamp.ToUnixTimeMilliseconds(), (long?)DaemonServer.SubAgentPayload(start).Details["startedAt"]);
+        }
+    }
+
+    [Fact]
+    public async Task CancelledSubAgent_PublishesDistinctCancellationAndRunIdentity()
+    {
+        var entered = Signal();
+        var release = Signal();
+        var factory = new ScriptedFactory(async (_, _, ct) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return new LlmCompletion { Text = "Unexpected completion" };
+        });
+        await using var runtime = Runtime(Config(), factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        using var subscription = runtime.Events.Subscribe();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var task = await runtime.SubAgentRunner.StartAsync(new("researcher", "Inspect the files"), Context(runtime, parent), timeout.Token);
+        await entered.Task.WaitAsync(timeout.Token);
+        var record = await runtime.SubAgentTasks.CancelAsync(parent.Header.Id, (string)task["id"]!, timeout.Token);
+        Assert.Equal("cancelled", (string?)record["status"]);
+        var events = new List<RuntimeEvent>();
+        while (subscription.Reader.TryRead(out var evt)) events.Add(evt);
+        var done = Assert.Single(events.OfType<SubAgentCompletedEvent>());
+        var details = DaemonServer.SubAgentPayload(done).Details;
+        Assert.True((bool?)details["cancelled"]);
+        Assert.False((bool?)details["success"]);
+        Assert.Equal((string?)task["runId"], (string?)details["runId"]);
+        Assert.Equal("test/model", (string?)details["model"]);
     }
 
     private static ProviderConfig RoutingProvider(string id, params ModelConfig[] models) => new()

@@ -1039,6 +1039,8 @@ public sealed partial class SessionStore : ISessionStore
             Name = call.Name,
             ArgumentsJson = call.ArgumentsJson,
         }).ToList(),
+        ToolBatchId = message.ToolBatchId,
+        SubAgentRunId = message.SubAgentRunId,
         ToolCallId = message.ToolCallId,
         ToolName = message.ToolName,
         ToolSuccess = message.Role == ChatRole.Tool ? message.ToolSuccess : null,
@@ -1075,6 +1077,8 @@ public sealed partial class SessionStore : ISessionStore
                 image.Id, image.Name)).ToList(),
             ToolCalls = record.ToolCalls?.Select(call =>
                 new ToolCallRequest(call.Id, call.Name, call.ArgumentsJson)).ToList(),
+            ToolBatchId = record.ToolBatchId,
+            SubAgentRunId = record.SubAgentRunId,
             ToolCallId = record.ToolCallId,
             ToolName = record.ToolName,
             ToolSuccess = record.ToolSuccess ?? true,

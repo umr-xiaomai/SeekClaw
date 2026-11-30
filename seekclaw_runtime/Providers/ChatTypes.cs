@@ -39,6 +39,7 @@ public sealed class ChatMessage
     /// <summary>A context checkpoint was saved before this assistant message.</summary>
     public bool ContextCompacted { get; init; }
     public IReadOnlyList<ToolCallRequest>? ToolCalls { get; set; }
+    public string? ToolBatchId { get; init; }
     /// <summary>Set when Role == Tool.</summary>
     public string? ToolCallId { get; init; }
     public string? ToolName { get; init; }
@@ -63,10 +64,14 @@ public sealed class ChatMessage
     public static ChatMessage User(string text, IReadOnlyList<ChatImageAttachment>? images = null) =>
         User(text, images, startsTurn: false);
 
-    internal static ChatMessage User(string text, IReadOnlyList<ChatImageAttachment>? images, bool startsTurn) => new()
+    public string? SubAgentRunId { get; init; }
+
+    internal static ChatMessage User(string text, IReadOnlyList<ChatImageAttachment>? images, bool startsTurn,
+        string? subAgentRunId = null) => new()
     {
         Role = ChatRole.User,
         StartsTurn = startsTurn,
+        SubAgentRunId = subAgentRunId,
         Text = text,
         Images = images is { Count: > 0 } ? images : null,
     };

@@ -193,11 +193,11 @@ describe('conversation process presentation', () => {
     expect(collapsed).not.toContain('测试工程师正在工作')
     expect(collapsed).not.toContain('测试工程师已完成工作')
     const expanded = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn, expanded: true }) }))
-    expect(expanded).toContain('测试工程师已完成工作')
+    expect(expanded).toContain('1 个智能体 已完成')
     expect(expanded).not.toContain('测试工程师已启动')
   })
 
-  it('hides completed sub-agent lifecycle rows when collapsed after turn end and reveals each once when expanded', async () => {
+  it('restores a settled child as one compact group and reveals one row when opened', async () => {
     const source = items()
     const agent: SubAgentActivity = { id: 'child-1', role: 'tester', status: 'completed', live: false }
     source[1]!.message.subAgents = [agent]
@@ -209,10 +209,10 @@ describe('conversation process presentation', () => {
     const collapsed = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn }) }))
     expect(collapsed).not.toContain('data-subagent-event-id=')
     expect(collapsed).toContain('项目检查结果已准备好')
-    const expanded = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn, expanded: true }) }))
-    expect(expanded.match(/data-subagent-event-id=/g)).toHaveLength(2)
-    expect(expanded).toContain('测试工程师开始工作')
-    expect(expanded).toContain('测试工程师已完成')
+    const expanded = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn, expanded: true, subAgentDisclosures: new Map([['message:step-1', true]]) }) }))
+    expect(expanded.match(/data-agent-id="child-1"/g)).toHaveLength(1)
+    expect(expanded).not.toContain('开始工作')
+    expect(expanded).toContain('测试工程师')
   })
 
   it('renders inline Codex sub-agent lifecycle with lead-in commentary and shimmering thinking (no spinner)', async () => {
@@ -248,7 +248,7 @@ describe('conversation process presentation', () => {
     expect(html).toContain('我来做个简单演示')
     expect(html).toContain('Demo explainer')
     expect(html).toContain('Demo scenario')
-    expect(html).toContain('Demo scenario已完成')
+    expect(html).toContain('2 个智能体 · 1 个运行中')
     expect(html).toContain('thinking-shimmer')
     expect(html).toContain('正在思考')
     expect(html.match(/thinking-shimmer/g)).toHaveLength(1)
@@ -273,7 +273,7 @@ describe('conversation process presentation', () => {
 
     const { turns: [turn] } = buildConversationProjection(messages, { running: true, assistantId: message.id })
     const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: turn! }) }))
-    const timeline = ['我先检查项目。', '已读取', '检查员开始工作', '已编辑', '检查员已完成', 'pnpm test']
+    const timeline = ['我先检查项目。', '已读取', '1 个智能体 已完成', 'pnpm test']
     const positions = timeline.map((text) => html.indexOf(text))
     expect(positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1]!))).toBe(true)
   })
@@ -495,9 +495,9 @@ describe('conversation process presentation', () => {
     const turn = projectConversationTurns(polled)[0]!
     const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn, expanded: true }) }))
     expect(html.match(/>读取并探索了 2 项<\/span>/g)).toHaveLength(1)
-    expect(html.match(/>研究员已完成工作</g)).toHaveLength(1)
+    expect(html.match(/1 个智能体 已完成/g)).toHaveLength(1)
     expect(html).not.toContain('研究员已启动')
-    expect(html.match(/class="process-step"/g)).toHaveLength(2)
+    expect(html.match(/class="process-step"/g)).toHaveLength(3)
     expect(html).toContain('aria-label="重新生成"')
   })
 
@@ -586,8 +586,8 @@ describe('conversation process presentation', () => {
       widgets: [],
       showFooter: false
     }
-    const a1: SubAgentActivity = { id: 'sa-1', role: 'researcher', status: 'running', live: false }
-    const a2: SubAgentActivity = { id: 'sa-2', role: 'researcher', status: 'running', live: false }
+    const a1: SubAgentActivity = { id: 'sa-1', role: 'researcher', batchId: 'confirmed-batch', status: 'running', live: false }
+    const a2: SubAgentActivity = { id: 'sa-2', role: 'researcher', batchId: 'confirmed-batch', status: 'running', live: false }
     const turnItems: ConversationProcessItem[] = [
       { message: { id: 'u1', role: 'user', content: '分析架构', createdAt: 0 }, widgets: [], showFooter: false },
       {
@@ -619,8 +619,8 @@ describe('conversation process presentation', () => {
     const turnHtml = await renderToString(createSSRApp({
       render: () => h(ConversationProcess, { turn: projectConversationTurns(turnItems)[0]!, expanded: true })
     }))
-    expect(turnHtml.match(/class="process-step"/g)).toHaveLength(1)
-    expect(turnHtml).toContain('agent-lifecycle-group')
+    expect(turnHtml.match(/class="subagent-execution-group"/g)).toHaveLength(1)
+    expect(turnHtml).toContain('2 个智能体')
   })
 
   it('supports shared read-only sub-agent mode with compact task disclosure and copy-only footer', async () => {

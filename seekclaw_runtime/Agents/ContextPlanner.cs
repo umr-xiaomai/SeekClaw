@@ -321,6 +321,8 @@ public static class ContextPlanner
         ErrorMessage = message.ErrorMessage,
         ViewedImages = message.ViewedImages,
         ToolCalls = message.ToolCalls,
+        ToolBatchId = message.ToolBatchId,
+        SubAgentRunId = message.SubAgentRunId,
         ToolCallId = message.ToolCallId,
         ToolName = message.ToolName,
         ToolSuccess = message.ToolSuccess,

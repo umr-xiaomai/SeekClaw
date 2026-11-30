@@ -74,7 +74,8 @@ public sealed partial class Agent(
         Func<string, IReadOnlyList<string>, CancellationToken, Task<string>>? askUser = null,
         bool allowGoalManagement = true,
         bool resumeGoal = false,
-        WorkspaceInfo? sessionStorageWorkspace = null)
+        WorkspaceInfo? sessionStorageWorkspace = null,
+        string? subAgentRunId = null)
     {
         var sessionWorkspace = sessionStorageWorkspace ?? workspace;
         using var turnLease = turns is null ? null : await turns.AcquireAsync(SessionTurnKey(session), ct).ConfigureAwait(false);
@@ -98,7 +99,7 @@ public sealed partial class Agent(
         var userMessage = resumeGoal
             ? ChatMessage.User(">>> [System Directive: The user resumed the stored conversation goal. Continue from the saved progress.]",
                 images: null, startsTurn: true)
-            : ChatMessage.User(userInput, images, startsTurn: true);
+            : ChatMessage.User(userInput, images, startsTurn: true, subAgentRunId: subAgentRunId);
         // Everything appended from here on belongs to this turn; earlier entries are history.
         sessionStore.Append(session, userMessage, suggestInputTitle: !resumeGoal);
         var turnMessageIndex = session.Messages.Count - 1;
@@ -285,6 +286,7 @@ public sealed partial class Agent(
                     FinishReason = completion.FinishReason,
                     ErrorMessage = completion.ErrorMessage,
                     ToolCalls = completion.ToolCalls.Count > 0 ? completion.ToolCalls : null,
+                    ToolBatchId = completion.ToolCalls.Count > 0 ? Guid.NewGuid().ToString("N") : null,
                     ContextCompacted = contextState.PendingCompaction,
                     ViewedImages = step == 1
                         ? userMessage.Images?.Select(image => new ChatImageReference(image.Id, image.Name)).ToList()
@@ -360,7 +362,7 @@ public sealed partial class Agent(
                         try
                         {
                             var answer = await ExecuteToolAsync(questionCall, workspace, sessionWorkspace, invokedModel, invokedSelection,
-                                session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools).ConfigureAwait(false);
+                                session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
                             sessionStore.Append(session, answer.Message);
                             if (answer.Message.ToolSuccess)
                             {
@@ -410,7 +412,7 @@ public sealed partial class Agent(
                             {
                                 foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
                                 var batchResults = await Task.WhenAll(readOnlyBatch.Select(c =>
-                                    ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools))).ConfigureAwait(false);
+                                    ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId))).ConfigureAwait(false);
                                 for (var i = 0; i < batchResults.Length; i++)
                                 {
                                     var result = batchResults[i];
@@ -432,7 +434,7 @@ public sealed partial class Agent(
                             PublishWorkflow(step, "tool", call.Name);
                             var started = Stopwatch.GetTimestamp();
                             var singleResult = await ExecuteToolAsync(
-                                preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools).ConfigureAwait(false);
+                                preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
                             var elapsed = Stopwatch.GetElapsedTime(started);
                             mutated |= singleResult.ToolMutated;
                             var singleMessage = AppendRepeatToolReminderIfNeeded(
@@ -450,7 +452,7 @@ public sealed partial class Agent(
                     {
                         foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
                         var batchResults = await Task.WhenAll(readOnlyBatch.Select(c =>
-                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools))).ConfigureAwait(false);
+                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId))).ConfigureAwait(false);
                         for (var i = 0; i < batchResults.Length; i++)
                         {
                             var result = batchResults[i];

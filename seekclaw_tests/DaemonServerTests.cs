@@ -29,6 +29,32 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     public DaemonServerTests() => Directory.CreateDirectory(_tempDir);
 
     [Fact]
+    public async Task DetachedSubAgent_ProgressRoutesToParentAfterChatCompletes()
+    {
+        var connection = await StartServerAsync((_, _, _, _) => Task.FromResult(new AgentTurnResult("ok", false, null)));
+        await connection.SendAsync(1, "chat", new JsonObject { ["message"] = "test" });
+        var done = await connection.ReadUntilAsync(item => (string?)item["event"] == "done");
+        var parent = (string?)done["sessionId"];
+        Assert.False(string.IsNullOrWhiteSpace(parent));
+        _runtime!.SubAgentTasks.PublishDetached(parent!, new SubAgentProgressEvent("child", "coder", "Used edit_file",
+            Kind: "tool_done", ChildSessionId: "child-session")
+        {
+            BatchId = "batch",
+            SourceToolId = "dispatch",
+            RunId = "dispatch",
+            Tool = new("tool", "edit_file", "file.txt", "{}", "Updated", "done", "file.txt", "+new"),
+        });
+        var progress = await connection.ReadUntilAsync(item => (string?)item["event"] == "subagent_progress");
+        Assert.Equal(0L, (long?)progress["id"]);
+        Assert.Equal(parent, (string?)progress["sessionId"]);
+        var details = progress["details"]!;
+        Assert.Equal(parent, (string?)details["parentSessionId"]);
+        Assert.Equal("dispatch", (string?)details["runId"]);
+        Assert.Equal("child-session", (string?)details["childSessionId"]);
+        Assert.Equal("+new", (string?)details["tool"]?["diff"]);
+    }
+
+    [Fact]
     public async Task StreamRecovery_EventsRemainNonterminal_AndSessionGetRestoresFailure()
     {
         var connection = await StartServerAsync((session, _, _, _) =>

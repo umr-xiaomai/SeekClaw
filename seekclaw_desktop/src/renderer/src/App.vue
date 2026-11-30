@@ -111,6 +111,7 @@ import {
   refreshProjectSessions as refreshProjectSessionsFromStore,
   reloadThreadSession as reloadThreadSessionFromStore
 } from './session-sync'
+import { expandSubAgentHistory } from './subagent-history'
 import { effectiveReasoningLevel, supportedReasoningLevels } from './model-reasoning'
 import { buildContextWindowView, findContextWindowCapacity, readContextUsage, type ContextWindowView } from './context-window'
 import { createThreadActions } from './thread-actions'
@@ -469,6 +470,14 @@ const turnHeights = shallowReactive(new Map<string, number>())
 const expandedProcesses = shallowReactive(new Map<string, boolean>())
 const emptyActivityDisclosures: ReadonlySet<string> = new Set()
 const turnActivityDisclosures = shallowReactive(new Map<string, ReadonlySet<string>>())
+const turnSubAgentDisclosures = shallowReactive(new Map<string, ReadonlyMap<string, boolean>>())
+
+function setTurnSubAgentDisclosure(turnId: string, id: string, expanded: boolean): void {
+  const key = turnViewKey(turnId)
+  const next = new Map(turnSubAgentDisclosures.get(key))
+  next.set(id, expanded)
+  turnSubAgentDisclosures.set(key, next)
+}
 
 function turnViewKey(turnId: string): string {
   return `${activeThreadId.value}:${turnId}`
@@ -1768,6 +1777,11 @@ async function reloadThreadSession(thread: ThreadItem, project?: ProjectItem): P
   await reloadThreadSessionFromStore(sessionSyncContext, thread, project)
 }
 
+function loadSubAgentHistory(agent: SubAgentActivity): void {
+  const thread = activeThread.value
+  if (thread && daemonState.value.connected) void expandSubAgentHistory(thread, agent)
+}
+
 async function selectThread(id: string): Promise<void> {
   // 切换离开未开始的空草稿会话时，自动清理该草稿
   const current = activeThread.value
@@ -1797,7 +1811,7 @@ async function selectThread(id: string): Promise<void> {
     if (project) await ensureRuntimeProject(project)
     const scope = sessionScope(thread, project)
     if (thread.sessionId && !thread.running) {
-      const applySavedSession = beginThreadSessionReload(thread)
+      const applySavedSession = beginThreadSessionReload(thread, scope)
       const response = await window.seekclaw.daemon.request('session.get', {
         id: thread.sessionId,
         ...scope
@@ -3652,9 +3666,12 @@ watch(theme, applyTheme)
                   :assistant-id="activeThread.assistantId" :query="conversationQuery"
                   :expanded="expandedProcesses.get(turnViewKey(turn.id)) ?? false"
                   :activity-disclosures="turnActivityDisclosures.get(turnViewKey(turn.id)) ?? emptyActivityDisclosures"
+                  :sub-agent-disclosures="turnSubAgentDisclosures.get(turnViewKey(turn.id))"
+                  @set-sub-agent-disclosure="(id, open) => setTurnSubAgentDisclosure(turn.id, id, open)"
                   @update:expanded="expandedProcesses.set(turnViewKey(turn.id), $event)"
                   @set-activity-disclosure="(id, expanded) => setTurnActivityDisclosure(turn.id, id, expanded)"
                   @open-sub-agent="openSubAgent"
+                  @load-sub-agent="loadSubAgentHistory"
                   @open-browser-result="openBrowserResult"
                   @open-diff-preview="openDiffPreview"
                   @open-diff="openToolDiff" @branch="branchFromMessage" @retry="regenerateMessage" @edit="onEditUserMessage" />

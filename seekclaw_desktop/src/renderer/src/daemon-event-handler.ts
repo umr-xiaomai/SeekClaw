@@ -81,6 +81,15 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
     message.state = 'error'
   }
 
+  const pendingChildEvents = new WeakMap<ThreadItem, DaemonMessage[]>()
+
+  function routeDetachedChild(thread: ThreadItem, event: DaemonMessage): boolean {
+    const sourceId = event.details?.sourceToolId
+    const message = typeof sourceId === 'string' ? thread.messages.findLast(item =>
+      item.tools?.some(tool => tool.id === sourceId || tool.callId === sourceId)) : undefined
+    return applySubAgentEvent(thread.messages, event, message, Boolean(message))
+  }
+
   function latestChild(thread: ThreadItem, id: string): SubAgentActivity | undefined {
     return thread.messages.flatMap((message) => message.subAgents ?? []).findLast((agent) => agent.id === id)
       ?? thread.messages.flatMap(messageSubAgents).findLast((agent) => agent.id === id)
@@ -165,6 +174,17 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
     if (!thread) return
 
     if (event.event === 'subagent_start' || event.event === 'subagent_progress' || event.event === 'subagent_done') {
+      if (typeof event.details?.parentSessionId === 'string') {
+        if (event.details.parentSessionId !== thread.sessionId) return
+        if (routeDetachedChild(thread, event)) {
+          if (thread.id === activeThreadId.value) void scrollToBottom()
+        } else if (thread.running && typeof event.details.sourceToolId === 'string') {
+          const pending = pendingChildEvents.get(thread) ?? []
+          if (pending.length < 256) pending.push(event)
+          pendingChildEvents.set(thread, pending)
+        }
+        return
+      }
       const currentRequest = !isFinishedRequest(thread, event.id)
         && (!isChatRequest || thread.requestId === undefined || thread.requestId === event.id)
       // Completion may race the parent's terminal response. It may update an
@@ -366,6 +386,16 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
           input: typeof event.details?.argumentsJson === 'string' ? event.details.argumentsJson : undefined,
           state: 'running'
         })
+        const pending = pendingChildEvents.get(thread)
+        if (pending && eventCallId) {
+          const remaining = pending.filter(childEvent => {
+            if (childEvent.details?.sourceToolId !== eventCallId) return true
+            routeDetachedChild(thread, childEvent)
+            return false
+          })
+          if (remaining.length) pendingChildEvents.set(thread, remaining)
+          else pendingChildEvents.delete(thread)
+        }
         break
       }
       case 'tool_done': {

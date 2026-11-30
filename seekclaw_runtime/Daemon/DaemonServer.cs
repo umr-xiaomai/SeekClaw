@@ -1285,10 +1285,27 @@ public sealed partial class DaemonServer : IAsyncDisposable
     {
         await foreach (var evt in reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
+            if (evt is DetachedSubAgentEvent detached)
+            {
+                var (name, data, activityDetails) = SubAgentPayload(detached.Activity);
+                activityDetails["parentSessionId"] = detached.ParentSessionId;
+                await BroadcastAsync(0, name, data, ct, activityDetails, detached.ParentSessionId).ConfigureAwait(false);
+                continue;
+            }
             if (evt is SubAgentTaskChangedEvent child)
             {
-                await BroadcastAsync(0, "subagent.updated", child.TaskId, ct,
-                    new JsonObject { ["parentSessionId"] = child.ParentSessionId, ["taskId"] = child.TaskId, ["status"] = child.Status }).ConfigureAwait(false);
+                var childDetails = new JsonObject
+                {
+                    ["parentSessionId"] = child.ParentSessionId,
+                    ["taskId"] = child.TaskId,
+                    ["status"] = child.Status,
+                };
+                if (child.RunId is { } runId) childDetails["runId"] = runId;
+                if (child.BatchId is { } batchId) childDetails["batchId"] = batchId;
+                if (child.SourceToolId is { } sourceToolId) childDetails["sourceToolId"] = sourceToolId;
+                if (child.ChildSessionId is { } childSessionId) childDetails["childSessionId"] = childSessionId;
+                if (child.ModelRef is { } model) childDetails["model"] = model;
+                await BroadcastAsync(0, "subagent.updated", child.TaskId, ct, childDetails).ConfigureAwait(false);
                 continue;
             }
             if (evt is ScheduledTaskUpdatedEvent)
@@ -1326,7 +1343,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
         string eventName,
         string data,
         CancellationToken ct,
-        JsonObject? details = null)
+        JsonObject? details = null,
+        string? sessionId = null)
     {
         List<ClientSink> clients;
         lock (_clientsGate) clients = _clients.Values.ToList();
@@ -1338,7 +1356,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
             sendCts.CancelAfter(TimeSpan.FromSeconds(2));
             try
             {
-                await WriteAsync(client.Writer, client.WriterGate, id, eventName, data, sendCts.Token, details: details)
+                await WriteAsync(client.Writer, client.WriterGate, id, eventName, data, sendCts.Token, sessionId, details)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException or TimeoutException)
@@ -1818,41 +1836,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         ["steps"] = JsonNode.Parse(plan.StepsJson),
                         ["explanation"] = plan.Explanation,
                     }),
-                SubAgentStartedEvent subStart => (
-                    Name: (string?)"subagent_start",
-                    Data: subStart.TaskPrompt,
-                    Details: new JsonObject
-                    {
-                        ["subAgentId"] = subStart.SubAgentId,
-                        ["role"] = subStart.Role,
-                        ["name"] = subStart.Name,
-                        ["model"] = subStart.ModelRef,
-                        ["childSessionId"] = subStart.ChildSessionId,
-                    }),
-                SubAgentProgressEvent subProg => (
-                    Name: (string?)"subagent_progress",
-                    Data: subProg.Status,
-                    Details: new JsonObject
-                    {
-                        ["subAgentId"] = subProg.SubAgentId,
-                        ["role"] = subProg.Role,
-                        ["name"] = subProg.Name,
-                        ["detail"] = subProg.Detail,
-                        ["kind"] = subProg.Kind,
-                        ["delta"] = subProg.Delta,
-                        ["childSessionId"] = subProg.ChildSessionId,
-                    }),
-                SubAgentCompletedEvent subDone => (
-                    Name: (string?)"subagent_done",
-                    Data: subDone.Summary,
-                    Details: new JsonObject
-                    {
-                        ["subAgentId"] = subDone.SubAgentId,
-                        ["role"] = subDone.Role,
-                        ["name"] = subDone.Name,
-                        ["success"] = subDone.Success,
-                        ["elapsedMs"] = subDone.Elapsed.TotalMilliseconds,
-                    }),
+                SubAgentActivityEvent { Detached: false } activity => SubAgentPayload(activity),
                 WarningEvent warning => (
                     Name: (string?)"warning",
                     Data: warning.Message,
@@ -1861,6 +1845,59 @@ public sealed partial class DaemonServer : IAsyncDisposable
             };
             if (payload.Name is not null)
                 await WriteAsync(writer, writerGate, id, payload.Name, payload.Data, ct, sessionId, payload.Details).ConfigureAwait(false);
+        }
+    }
+
+    internal static (string Name, string Data, JsonObject Details) SubAgentPayload(SubAgentActivityEvent activity)
+    {
+        var details = new JsonObject();
+        if (activity.BatchId is { } batchId) details["batchId"] = batchId;
+        if (activity.SourceToolId is { } sourceToolId) details["sourceToolId"] = sourceToolId;
+        if (activity.RunId is { } runId) details["runId"] = runId;
+
+        void SetIdentity(string id, string role, string? name, string? childSessionId, string? model)
+        {
+            details["subAgentId"] = id;
+            details["role"] = role;
+            details["name"] = name;
+            if (childSessionId is not null) details["childSessionId"] = childSessionId;
+            if (model is not null) details["model"] = model;
+        }
+
+        switch (activity)
+        {
+            case SubAgentStartedEvent started:
+                SetIdentity(started.SubAgentId, started.Role, started.Name, started.ChildSessionId, started.ModelRef);
+                details["startedAt"] = started.Timestamp.ToUnixTimeMilliseconds();
+                return ("subagent_start", started.TaskPrompt, details);
+            case SubAgentProgressEvent progress:
+                SetIdentity(progress.SubAgentId, progress.Role, progress.Name, progress.ChildSessionId, progress.ModelRef);
+                details["detail"] = progress.Detail;
+                details["kind"] = progress.Kind;
+                details["delta"] = progress.Delta;
+                if (progress.Tool is { } tool)
+                    details["tool"] = new JsonObject
+                    {
+                        ["id"] = tool.CallId,
+                        ["callId"] = tool.CallId,
+                        ["name"] = tool.Name,
+                        ["detail"] = tool.Detail,
+                        ["input"] = tool.Input,
+                        ["output"] = tool.Output,
+                        ["state"] = tool.State,
+                        ["filePath"] = tool.FilePath,
+                        ["diff"] = tool.Diff,
+                    };
+                return ("subagent_progress", progress.Status, details);
+            case SubAgentCompletedEvent done:
+                SetIdentity(done.SubAgentId, done.Role, done.Name, done.ChildSessionId, done.ModelRef);
+                details["success"] = done.Success;
+                details["cancelled"] = done.Cancelled;
+                if (done.Output is { } output) details["output"] = output;
+                details["elapsedMs"] = done.Elapsed.TotalMilliseconds;
+                return ("subagent_done", done.Summary, details);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(activity));
         }
     }
 
