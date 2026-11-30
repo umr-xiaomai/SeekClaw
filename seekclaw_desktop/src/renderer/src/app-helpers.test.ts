@@ -291,7 +291,7 @@ describe('loadStoredSidebarWidth', () => {
   })
 })
 
-describe('hydrated tool diff line counts and queued attachment summary', () => {
+describe('hydrated tool diff line counts', () => {
   it('hydrates addedLines and removedLines from persisted toolDiff', () => {
     const messages = hydrateMessages({
       id: 'session-diff',
@@ -316,23 +316,6 @@ describe('hydrated tool diff line counts and queued attachment summary', () => {
       addedLines: 2,
       removedLines: 1
     })
-  })
-
-  it('builds queued attachment badge summary only when text coexists with attachments', async () => {
-    const { queuedMessageAttachmentSummary } = await import('./app-helpers')
-    expect(queuedMessageAttachmentSummary({
-      id: 'q1',
-      content: '看看这两个文件',
-      images: [{ id: 'i1', name: 'a.png', mediaType: 'image/png', data: '', sizeBytes: 10 }],
-      files: [{ id: 'f1', name: 'b.ts', path: '/b.ts', sizeBytes: 20, extension: 'ts' }],
-      createdAt: 1
-    })).toBe('1 图 · 1 文件')
-    expect(queuedMessageAttachmentSummary({
-      id: 'q2',
-      content: '',
-      images: [{ id: 'i1', name: 'a.png', mediaType: 'image/png', data: '', sizeBytes: 10 }],
-      createdAt: 1
-    })).toBe('')
   })
 })
 

@@ -420,15 +420,6 @@ export function queuedMessagePreview(message: QueuedMessage): string {
   return message.images.length > 1 ? `发送 ${message.images.length} 张图片` : '发送图片'
 }
 
-export function queuedMessageAttachmentSummary(message: QueuedMessage): string {
-  const text = message.content.trim()
-  if (!text) return ''
-  const parts: string[] = []
-  if (message.images.length > 0) parts.push(`${message.images.length} 图`)
-  if (message.files?.length) parts.push(`${message.files.length} 文件`)
-  return parts.join(' · ')
-}
-
 export function queuedImageUrl(image?: ImageAttachment): string {
   return image ? `data:${image.mediaType};base64,${image.data}` : ''
 }

@@ -2160,17 +2160,6 @@ body.is-resizing-sidebar .app-body {
   white-space: nowrap;
 }
 
-.pending-message-badge {
-  flex: 0 0 auto;
-  padding: 2px 7px;
-  font-size: 11px;
-  color: var(--text-muted);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
 .pending-message-actions {
   display: flex;
   flex: 0 0 auto;

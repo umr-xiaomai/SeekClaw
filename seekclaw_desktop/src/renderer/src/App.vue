@@ -97,7 +97,6 @@ import {
   pathName,
   plainImages,
   queuedImageUrl,
-  queuedMessageAttachmentSummary,
   queuedMessagePreview,
   samePath,
   sessionScope,
@@ -3785,9 +3784,6 @@ watch(theme, applyTheme)
                   <img v-if="queued.images.length" class="pending-message-image" :src="queuedImageUrl(queued.images[0])"
                     :alt="queued.images[0]?.name || '图片'">
                   <span class="pending-message-text">{{ queuedMessagePreview(queued) }}</span>
-                  <span v-if="queuedMessageAttachmentSummary(queued)" class="pending-message-badge">
-                    {{ queuedMessageAttachmentSummary(queued) }}
-                  </span>
                 </div>
                 <div class="pending-message-actions">
                   <button
