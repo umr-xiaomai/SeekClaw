@@ -170,6 +170,16 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   ]
   let configuredDefault = standardModel
   let acpStatus = { enabled: nativeOnly, available: nativeOnly }
+  let savedAcpStatus = acpStatus
+  let pendingAcpSave
+  const acpRestartAttempts = []
+  const acpRelaunches = []
+  handle('acp:set-enabled-and-restart', async enabled => {
+    acpRestartAttempts.push(enabled)
+    if (pendingAcpSave) await pendingAcpSave
+    savedAcpStatus = { ...acpStatus, enabled, available: enabled || acpStatus.available }
+    acpRelaunches.push(enabled)
+  })
   const acpReply = '来自离线 ACP 的响应'
   const acpResetPrompt = 'ACP reset to defaults'
   const acpResetReply = '已恢复 ACP 默认选项'
@@ -295,11 +305,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       return result(status)
     }
     if (method === 'acp.update') {
-      acpStatus = { ...acpStatus, ...params }
-      // Enabling ACP probes the saved executable before publishing the status.
-      if (params.enabled) acpStatus = {
-        ...acpStatus, available: true, resolvedExecutablePath: acpStatus.executablePath, version: '1.5.20'
-      }
+      assert.equal(Object.hasOwn(params, 'enabled'), false, 'ACP toggle must use the restart IPC')
+      savedAcpStatus = acpStatus = { ...acpStatus, ...params }
       window.webContents.send('daemon:event', { id: 0, event: 'acp.changed', data: '', details: acpStatus })
       return result(acpStatus)
     }
@@ -2344,6 +2351,46 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const section = '[aria-label="Antigravity ACP"]'
       const path = `${section} input[type=text]`
       const toggle = `${section} input[type=checkbox]`
+      const confirmation = '.confirmation-dialog'
+      const toggleChecked = () => evaluate(s => document.querySelector(s)?.checked, toggle)
+      async function openRestartConfirmation(enabled) {
+        await until(() => evaluate(s => document.querySelector(s)?.disabled === false, toggle), 'ACP toggle available')
+        await evaluate(s => document.querySelector(s).click(), toggle)
+        await until(() => findText(`${confirmation} button`, enabled ? '重启并启用' : '重启并关闭'), 'ACP restart confirmation')
+        assert.match(await evaluate(s => document.querySelector(s).textContent, `${confirmation} p`), /正在运行的任务可能受影响/)
+        assert.equal(await toggleChecked(), !enabled, 'Toggle retains the current mode until restart')
+      }
+      async function cancelAcpRestart(enabled, useEscape = false) {
+        const start = requests.length
+        const attempts = acpRestartAttempts.length
+        const relaunches = acpRelaunches.length
+        await openRestartConfirmation(enabled)
+        if (useEscape) {
+          await evaluate(() => {
+            window.addEventListener('keydown', event => {
+              if (event.key === 'Escape') document.body.dataset.escapedPastConfirmation = 'true'
+            }, { once: true })
+          })
+          await pressEscape()
+          assert.equal(await evaluate(() => document.body.dataset.escapedPastConfirmation), undefined)
+        } else await click(`${confirmation} button`, '取消')
+        await until(async () => !await visible(confirmation), 'Cancellation closes only the confirmation')
+        assert.equal(await toggleChecked(), !enabled)
+        assert.deepEqual(requests.slice(start).filter(request => request.method === 'acp.update'), [])
+        assert.equal(acpRestartAttempts.length, attempts)
+        assert.equal(acpRelaunches.length, relaunches)
+      }
+      async function confirmAcpRestart(enabled) {
+        const relaunches = acpRelaunches.length
+        await openRestartConfirmation(enabled)
+        await click(`${confirmation} button`, enabled ? '重启并启用' : '重启并关闭')
+        await until(() => acpRelaunches.length === relaunches + 1, 'Relaunch requested after saving ACP selection')
+        assert.equal(acpRelaunches.at(-1), enabled)
+        assert.equal(await toggleChecked(), !enabled, 'The old renderer does not apply the new selection')
+        acpStatus = savedAcpStatus
+        await window.loadFile(join(out, 'renderer', 'index.html'))
+        await until(() => visible(selectors.composer), 'Renderer loaded after simulated relaunch')
+      }
       await until(() => visible(path), 'ACP connection settings')
       assert.equal(await evaluate(s => document.querySelector(s).checked, toggle), false)
       const candidate = join(workspace, 'fake-agy.exe')
@@ -2360,8 +2407,22 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       await click(`${section} button`, '保存')
       await until(() => findText(`${section} small`, '版本 1.5.20'), 'saved path re-probed')
       assert.equal(acpStatus.executablePath, candidate)
-      await evaluate(s => document.querySelector(s).click(), toggle)
-      await until(() => evaluate(s => document.querySelector(s)?.checked, toggle), 'ACP toggle enabled')
+      await cancelAcpRestart(true)
+      await openRestartConfirmation(true)
+      let failAcpSave
+      pendingAcpSave = new Promise((_resolve, reject) => { failAcpSave = reject })
+      try {
+        await click(`${confirmation} button`, '重启并启用')
+        await until(() => acpRestartAttempts.at(-1) === true, 'Confirm starts saving')
+        assert.deepEqual(acpRelaunches, [], 'The app stays open while the save is in flight')
+        assert.equal(await toggleChecked(), false)
+        failAcpSave(new Error('离线测试：保存失败'))
+        await until(() => evaluate(s => document.querySelector(s)?.textContent.includes('离线测试：保存失败'), `${section} [role=status]`), 'Save failure is visible')
+        assert.deepEqual(acpRelaunches, [])
+        assert.equal(await toggleChecked(), false)
+      } finally { pendingAcpSave = undefined }
+      await confirmAcpRestart(true)
+      await click(selectors.settings)
       await click('.settings-nav-item', '外观')
       assert.equal(await evaluate(s => document.querySelector(s) !== null, statsToggle), false)
       assert.equal(await readStatsPreference(), null)
@@ -2601,8 +2662,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       }
       await click(selectors.settings)
       await click('.settings-nav-item', '连接')
-      await evaluate(s => document.querySelector(s).click(), toggle)
-      await until(() => evaluate(s => document.querySelector(s)?.checked === false, toggle), 'ACP toggle disabled')
+      await cancelAcpRestart(false, true)
+      await confirmAcpRestart(false)
+      await click(selectors.settings)
       await click('.settings-nav-item', '外观')
       await until(() => visible(statsToggle), 'stats switch restored')
       assert.equal(await evaluate(s => document.querySelector(s).checked, statsToggle), true)
@@ -2619,10 +2681,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.equal(await readStatsPreference(), 'false')
       await click('.settings-nav-item', '连接')
       acpQuotaSnapshot = acpQuotaUnavailable
-      await evaluate(s => document.querySelector(s).click(), toggle)
-      await until(() => evaluate(s => document.querySelector(s)?.checked, toggle), 'ACP re-enabled with stats preference off')
+      await confirmAcpRestart(true)
+      await click(selectors.settings)
+      await click('.settings-nav-item', '连接')
       await click(selectors.closeSettings)
-      await until(() => findText(`${modeButton} .custom-select-value`, 'Default'), 'per-thread mode preserved')
+      await until(() => findText(`${modeButton} .custom-select-value`, 'Plan'), 'ACP picker restored after relaunch')
       await checkFooter()
       assert.equal(await readStatsPreference(), 'false')
       await until(() => visible(quotaTrigger), 'quota trigger is available after re-enabling ACP')
@@ -2634,8 +2697,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
 
       await click(selectors.settings)
       await click('.settings-nav-item', '连接')
-      await evaluate(s => document.querySelector(s).click(), toggle)
-      await until(() => evaluate(s => document.querySelector(s)?.checked === false, toggle), 'ACP disabled with stats preference off')
+      await confirmAcpRestart(false)
+      await click(selectors.settings)
       await click('.settings-nav-item', '外观')
       await until(() => visible(statsToggle), 'stats switch restored with preference off')
       assert.equal(await evaluate(s => document.querySelector(s).checked, statsToggle), false)
@@ -2644,7 +2707,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.equal(await hasRoundStats(), false)
       assert.ok(await titleVisible(acpAcceptedTitle))
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
-      console.log('PASS: ACP draft selectors, defaults, first-turn overrides, model quotas, context usage, titles, preferences, narrow approvals and crash recovery')
+      console.log('PASS: ACP restart confirmation, save failures, draft selectors, defaults, first-turn overrides, model quotas, context usage, titles, preferences, narrow approvals and crash recovery')
       return
     }
     activeScenario = 'inline context compaction'

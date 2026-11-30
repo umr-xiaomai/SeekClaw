@@ -12,6 +12,7 @@ const pathDescriptionId = `${pathId}-description`
 const path = ref(props.status?.executablePath ?? '')
 const operation = ref('')
 const feedback = ref('')
+const restartScheduled = ref(false)
 const draftProbe = ref<AcpStatus>()
 const detected = computed(() => draftProbe.value ?? props.status)
 const disabled = computed(() => !props.connected || !!operation.value || props.status?.switching === true)
@@ -31,15 +32,24 @@ async function run(label: string, action: () => Promise<void>): Promise<void> {
   feedback.value = ''
   try { await action() }
   catch (error) { feedback.value = error instanceof Error ? error.message : String(error) }
-  finally { operation.value = '' }
+  finally { if (!restartScheduled.value) operation.value = '' }
 }
 
 function toggle(event: Event): void {
   const input = event.target as HTMLInputElement
   const enabled = input.checked
   input.checked = props.status?.enabled === true
-  void run('正在切换对话后端，等待现有任务结束…', async () => {
-    emit('change', await request('acp.update', { enabled }))
+  if (enabled === input.checked) return
+  const label = enabled ? '启用' : '关闭'
+  void run('等待重启确认…', async () => {
+    if (!await confirmAction({
+      title: `${label} Antigravity ACP？`,
+      message: `SeekClaw 需要重启以${label} Antigravity ACP。正在运行的任务可能受影响。`,
+      confirmLabel: `重启并${label}`
+    })) return
+    operation.value = '正在等待现有任务结束并保存设置，随后将自动重启…'
+    await desktop.setEnabledAndRestart(enabled)
+    restartScheduled.value = true
   })
 }
 
@@ -92,7 +102,7 @@ async function openOfficialPage(page: 'login' | 'download'): Promise<void> {
 <template>
   <section class="settings-group" aria-label="Antigravity ACP">
     <label class="provider-enabled-row">
-      <span><strong>Antigravity ACP</strong><small>开启后，本机所有会话从下一轮开始统一使用 Antigravity CLI。</small></span>
+      <span><strong>Antigravity ACP</strong><small>开启或关闭后需要重启。启用时，本机所有会话统一使用 Antigravity CLI。</small></span>
       <input class="sr-only" type="checkbox" :checked="status?.enabled === true"
         :disabled="disabled || !status" @change="toggle" />
       <span class="toggle-switch" aria-hidden="true"><span /></span>

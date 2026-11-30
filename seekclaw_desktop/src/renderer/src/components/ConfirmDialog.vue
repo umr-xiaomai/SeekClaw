@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { CircleAlert, X } from '@lucide/vue'
+import { onMounted, onUnmounted } from 'vue'
 import { confirmationState, settleConfirmation } from '../confirmation'
+
+function cancelOnEscape(event: KeyboardEvent): void {
+  if (!confirmationState.open || event.key !== 'Escape' || event.isComposing) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  settleConfirmation(false)
+}
+
+onMounted(() => window.addEventListener('keydown', cancelOnEscape, true))
+onUnmounted(() => window.removeEventListener('keydown', cancelOnEscape, true))
 </script>
 
 <template>

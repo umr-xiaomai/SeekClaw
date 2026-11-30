@@ -3,6 +3,7 @@ import { chmodSync, existsSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { basename, extname, join, resolve } from 'node:path'
 import { release } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, shell, Tray } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import icon from '../../resources/logo.png?asset'
@@ -39,7 +40,12 @@ let browserConnectionGeneration = 0
 let tray: Tray | null = null
 let isQuitting = false
 let managedDaemon: ChildProcess | null = null
-let runtimeShutdownStarted = false
+let runtimeShutdownPending = false
+let acpRestartState: (() => 'saving' | 'restarting' | undefined) | undefined
+const acpRestartBlockedMethods = new Set([
+  'chat', 'agent.runTurn', 'agent/runTurn', 'session.new', 'session.resume', 'session.fork',
+  'session.compact', 'prompt.optimize', 'schedule.run'
+])
 
 function buildAppInfo(): Omit<AppInfo, 'runtimeMode'> {
   return {
@@ -240,10 +246,7 @@ function createTray(): void {
       { type: 'separator' },
       {
         label: '退出',
-        click: () => {
-          isQuitting = true
-          app.quit()
-        }
+        click: () => app.quit()
       }
     ])
 
@@ -659,10 +662,24 @@ function registerIpc(): void {
   }
 
   if (__SEEKCLAW_ENABLE_ACP__) {
-    const register = import.meta.glob<(requireFrame: typeof requirePrimaryFrame) => void>(
+    const register = import.meta.glob<(
+      requireFrame: typeof requirePrimaryFrame,
+      request: DaemonClient['request'],
+      canRestart: () => boolean
+    ) => NonNullable<typeof acpRestartState>>(
       './antigravity-ipc.ts', { eager: true, import: 'registerAntigravityIpc' }
     )['./antigravity-ipc.ts']
-    register?.(requirePrimaryFrame)
+    const rendererUrl = new URL(is.dev && process.env.ELECTRON_RENDERER_URL
+      ? process.env.ELECTRON_RENDERER_URL
+      : pathToFileURL(join(__dirname, '../renderer/index.html')))
+    acpRestartState = register?.((event) => {
+      const window = requirePrimaryFrame(event)
+      const currentUrl = new URL(window.webContents.mainFrame.url)
+      currentUrl.hash = rendererUrl.hash
+      if (currentUrl.href !== rendererUrl.href)
+        throw new Error('This operation is available only to the SeekClaw Desktop application page.')
+      return window
+    }, (method, params, options) => daemon.request(method, params, options), () => !isQuitting)
   }
 
   ipcMain.handle('daemon:connect', async () => {
@@ -685,7 +702,12 @@ function registerIpc(): void {
     'daemon:request',
     async (event, method: string, params?: Record<string, unknown>, options?: DaemonRequestOptions) => {
       requirePrimaryFrame(event)
+      if (method === 'acp.update' && params && Object.hasOwn(params, 'enabled'))
+        throw new Error('启用或关闭 ACP 需要通过桌面设置确认重启。')
       if (method === 'chat') await attachBrowser()
+      // Check after the last await so a delayed chat cannot enter the newly saved backend.
+      if (acpRestartState?.() && (acpRestartBlockedMethods.has(method) || isAcpMethod(method)))
+        throw new Error('SeekClaw 正在切换 ACP 并准备重启。')
       const response = await daemon.request(method, stampClientSurface(params, 'desktop'), options)
       if (method === 'agent.approve' || method === 'agent.approval')
         pendingApprovals.acknowledge(params?.approvalId)
@@ -732,7 +754,9 @@ function registerIpc(): void {
     }
 
     showScheduleNativeNotification(message)
-    mainWindow?.webContents.send('daemon:event', message)
+    // Keep the old renderer on its original backend until the restart.
+    if (message.event !== 'acp.changed' || !acpRestartState?.())
+      mainWindow?.webContents.send('daemon:event', message)
     lanWebServer.broadcastDaemonEvent(message)
   })
   daemon.on('state', (state) => {
@@ -747,7 +771,7 @@ if (!hasSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    showMainWindow()
+    if (!isQuitting) showMainWindow()
   })
 
   app.whenReady().then(async () => {
@@ -761,12 +785,18 @@ if (!hasSingleInstanceLock) {
     nativeTheme.on('updated', syncNativeWindowTheme)
 
     app.on('activate', () => {
-      showMainWindow()
+      if (!isQuitting) showMainWindow()
     })
   })
 }
 
 app.on('before-quit', (event) => {
+  if (runtimeShutdownPending || acpRestartState?.() === 'saving') {
+    event.preventDefault()
+    return
+  }
+  // The second before-quit runs after the managed Runtime has been stopped.
+  if (isQuitting) return
   isQuitting = true
   pendingApprovals.clear()
   destroyComputerOverlay()
@@ -776,13 +806,16 @@ app.on('before-quit', (event) => {
     tray.destroy()
     tray = null
   }
-  if (!managedDaemon || runtimeShutdownStarted) {
+  if (!managedDaemon) {
     daemon.disconnect()
     return
   }
   event.preventDefault()
-  runtimeShutdownStarted = true
-  void stopManagedDaemon().finally(() => app.quit())
+  runtimeShutdownPending = true
+  void stopManagedDaemon().finally(() => {
+    runtimeShutdownPending = false
+    app.quit()
+  })
 })
 
 app.on('window-all-closed', () => {
