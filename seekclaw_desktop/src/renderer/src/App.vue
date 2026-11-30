@@ -714,9 +714,9 @@ const activeModelCatalogItem = computed(() =>
   modelCatalog.value.find((model) => model.ref === activeModel.value)
 )
 const composerModels = computed(() => {
-  const separator = activeModel.value.indexOf('/')
+  const separator = defaultModel.value.indexOf('/')
   if (separator < 1) return []
-  const providerPrefix = activeModel.value.slice(0, separator + 1)
+  const providerPrefix = defaultModel.value.slice(0, separator + 1)
   return models.value.filter((model) => model.startsWith(providerPrefix))
 })
 const activeModelSupportsImages = computed(() =>
