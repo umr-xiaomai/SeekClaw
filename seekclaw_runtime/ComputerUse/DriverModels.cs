@@ -17,7 +17,14 @@ public sealed record DriverCapabilities(
     bool CanScroll,
     bool IsNonIntrusive,
     string PlatformName,
-    string DriverDescription);
+    string DriverDescription)
+{
+    public bool CanDrag { get; init; }
+}
+
+/// <summary>A desktop drag in physical screen pixels, optionally bound to the screenshot target and geometry.</summary>
+public readonly record struct DesktopDragRequest(
+    (int X, int Y) Start, (int X, int Y) Destination, string? ForegroundIdentity = null, ScreenMetrics? Geometry = null);
 
 public sealed record UiElementInfo(
     string Id,

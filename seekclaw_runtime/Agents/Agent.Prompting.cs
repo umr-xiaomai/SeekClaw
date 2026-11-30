@@ -40,7 +40,7 @@ public sealed partial class Agent
             WorkspaceConfig = workspace.Config,
         };
         var basePrompt = await promptComposer.ComposeAsync(context, ct).ConfigureAwait(false);
-        return basePrompt;
+        return UiToolRouting.AppendInstructions(basePrompt, tools);
     }
 
     internal static Dictionary<string, string> BuildSystemPromptVariables(WorkspaceInfo workspace, ModelInfo model,
@@ -113,6 +113,7 @@ public sealed partial class Agent
         // discovery order is not a semantic concern, so canonicalize it for cache stability.
         return available.Where(tool => tool switch
             {
+                Browser.BrowserTool browser => !string.IsNullOrWhiteSpace(sessionId) && browser.IsAvailable,
                 McpToolAdapter adapter => adapter.IsLoaded(sessionId),
                 McpToolSearchTool search => search.IsAvailable(workspace, networkEnabled),
                 _ => true,

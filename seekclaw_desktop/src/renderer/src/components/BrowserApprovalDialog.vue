@@ -205,7 +205,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 }
 
 .browser-approval-kv code {
-  font-family: var(--font-mono);
   font-size: 11.5px;
 }
 

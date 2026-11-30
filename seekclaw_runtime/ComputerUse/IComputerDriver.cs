@@ -32,6 +32,9 @@ public interface IComputerDriver : IAsyncDisposable
     Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct) =>
         InputController.ClickAsync(x, y, button, clickCount, ct);
 
+    Task<ActionResult> DragAsync(DesktopDragRequest drag, CancellationToken ct) =>
+        InputController.DragAsync(drag, ct);
+
     Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct) =>
         InputController.MoveMouseAsync(x, y, ct);
 

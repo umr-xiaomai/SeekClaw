@@ -4,8 +4,9 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { extname, join, normalize, resolve, sep } from 'node:path'
+import { isAcpMethod, isLocalAcpEvent, stampClientSurface } from '../shared/acp.js'
 import type { BrowserCommand } from '../shared/browser.js'
-import type { AppInfo, DaemonRequestOptions, DaemonState, RevertDiffItem } from '../shared/ipc.js'
+import type { AppInfo, DaemonMessage, DaemonRequestOptions, DaemonState, RevertDiffItem } from '../shared/ipc.js'
 import type {
   RemoteBrowserInput,
   ServerFilePickerKind,
@@ -446,7 +447,8 @@ export class LanWebServer {
     await this.start()
   }
 
-  broadcastDaemonEvent(message: unknown): void {
+  broadcastDaemonEvent(message: DaemonMessage): void {
+    if (isLocalAcpEvent(message)) return
     this.broadcastWs({ type: 'daemon:event', payload: message })
   }
 
@@ -720,7 +722,7 @@ export class LanWebServer {
     }
 
     if (method === 'GET' && pathname === '/api/daemon/pending-approvals') {
-      sendJson(res, 200, this.options.pendingApprovals.snapshot())
+      sendJson(res, 200, this.options.pendingApprovals.snapshot().filter((pending) => !isLocalAcpEvent(pending)))
       return
     }
 
@@ -734,10 +736,21 @@ export class LanWebServer {
         sendJson(res, 400, { error: '缺少 daemon method 参数' })
         return
       }
+      if (isAcpMethod(body.method)) {
+        sendJson(res, 403, { error: 'Antigravity ACP 仅可从本机 SeekClaw Desktop 使用。' })
+        return
+      }
+      if ((body.method === 'agent.approve' || body.method === 'agent.approval')
+        && this.options.pendingApprovals.snapshot().some((pending) => isLocalAcpEvent(pending)
+          && (body.params?.approvalId === pending.details?.approvalId
+            || (typeof body.params?.callId === 'string' && body.params.callId === pending.details?.callId)))) {
+        sendJson(res, 403, { error: '请在本机 SeekClaw Desktop 中处理 Antigravity 审批。' })
+        return
+      }
       if (body.method === 'chat') {
         await this.options.ensureBrowserAttached().catch(() => undefined)
       }
-      const response = await this.options.daemon.request(body.method, body.params, body.options)
+      const response = await this.options.daemon.request(body.method, stampClientSurface(body.params, 'lan'), body.options)
       if (body.method === 'agent.approve' || body.method === 'agent.approval') {
         this.options.pendingApprovals.acknowledge(body.params?.approvalId)
       }
@@ -809,9 +822,7 @@ export class LanWebServer {
       const body = await readJsonBody<{ sessionId: string; workspace?: string; global?: boolean }>(req)
       const response = await this.options.daemon.request('browser.scope', body)
       const { scope, sessionId } = JSON.parse(response.data) as { scope: string; sessionId: string }
-      const state = browser.ensure(scope, sessionId)
-      if (!state.tabs.length) await browser.execute(scope, sessionId, { action: 'open' })
-      sendJson(res, 200, browser.state(scope))
+      sendJson(res, 200, await browser.openPanel(scope, sessionId))
       return
     }
     if (method === 'GET' && pathname === '/api/browser/state') {
@@ -821,7 +832,7 @@ export class LanWebServer {
         return
       }
       const sessionId = _url.searchParams.get('sessionId') || ''
-      sendJson(res, 200, browser.stateForSession(sessionId))
+      sendJson(res, 200, browser.stateForSession(sessionId, 'panel'))
       return
     }
     if (method === 'POST' && pathname === '/api/browser/command') {
@@ -831,13 +842,13 @@ export class LanWebServer {
         return
       }
       const body = await readJsonBody<{ scope: string; command: BrowserCommand }>(req)
-      const state = browser.state(body.scope)
+      const state = browser.state(body.scope, 'panel')
       try {
         await browser.execute(body.scope, state.sessionId, body.command)
       } catch (error) {
         browser.recordCommandError(body.scope, body.command, error)
       }
-      sendJson(res, 200, browser.state(body.scope))
+      sendJson(res, 200, browser.state(body.scope, 'panel'))
       return
     }
     if (method === 'POST' && pathname === '/api/browser/pause') {
@@ -847,7 +858,7 @@ export class LanWebServer {
         return
       }
       const body = await readJsonBody<{ scope: string; paused: boolean }>(req)
-      sendJson(res, 200, browser.pause(body.scope, !!body.paused))
+      sendJson(res, 200, browser.pause(body.scope, !!body.paused, 'panel'))
       return
     }
 
@@ -1018,7 +1029,7 @@ export class LanWebServer {
     this.emitStatus()
     ws.sendJson({ type: 'daemon:state', payload: this.options.daemon.state })
     ws.sendJson({ type: 'web-server:status', payload: this.getStatus() })
-    for (const pending of this.options.pendingApprovals.snapshot()) {
+    for (const pending of this.options.pendingApprovals.snapshot().filter((message) => !isLocalAcpEvent(message))) {
       ws.sendJson({ type: 'daemon:event', payload: pending })
     }
   }

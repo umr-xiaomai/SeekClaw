@@ -370,7 +370,6 @@ onBeforeUnmount(() => {
 .combobox-option-label small {
   font-size: 11.5px;
   color: var(--text-muted);
-  font-family: var(--font-mono, monospace);
 }
 
 .combobox-option-check {

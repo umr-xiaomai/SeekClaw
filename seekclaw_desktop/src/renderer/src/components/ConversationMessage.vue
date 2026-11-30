@@ -412,7 +412,7 @@ const isVisible = computed(() => {
 .system-card-text {
   margin: 0;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: inherit;
   font-size: 11.5px;
   line-height: 1.6;
   white-space: pre-wrap;

@@ -3,22 +3,24 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import type {
   BrowserApprovalDecision,
   BrowserApprovalRequest,
   BrowserCommand,
   BrowserPanelLayout,
+  BrowserPresentation,
   ConversationBrowserState
 } from '../shared/browser.js'
 import type { RemoteBrowserFrame, RemoteBrowserInput } from '../shared/web-server.js'
 import {
   browserCursorHideScript,
   browserCursorMoveScript,
-  type VirtualCursorEffect,
-  type VirtualCursorMode
+  type VirtualCursorEffect
 } from './browser-cursor.js'
 import { browserPageScript } from './browser-page.js'
 import { browserBounds, browserUrl } from './browser-policy.js'
+import { createBrowserWindow, type BrowserWindowOptions } from './browser-window.js'
 
 interface ConsoleLogEntry {
   level: string
@@ -59,19 +61,30 @@ interface Tab {
   error?: string
   targetUrl?: string
   ready: Promise<void>
-  hostWindow?: 'main' | 'remote'
+  presentation: BrowserPresentation
+  hostWindow?: BrowserWindow
   screencastKey?: string
-  cursor?: { x: number; y: number }
+  cursor?: BrowserPoint
+  faviconUrl?: string
+  faviconSource?: string
+  faviconRequest?: AbortController
+  documentRevision: number
+  agentPopupSignal?: AbortSignal
   consoleLogs: ConsoleLogEntry[]
   networkLogs: NetworkLogEntry[]
   pendingNetwork: Map<string, NetworkLogEntry>
 }
 
+interface BrowserPoint { x: number; y: number }
+type MouseButton = 'left' | 'right' | 'middle'
+
 interface BrowserSession {
   scope: string
   sessionId: string
   tabs: Map<string, Tab>
-  activeTabId?: string
+  selected: Partial<Record<BrowserPresentation, string>>
+  agentTabId?: string
+  standalone?: { window: BrowserWindow; ready: Promise<void>; layout: BrowserPanelLayout | null; overlay: boolean }
   paused: boolean
   busy: boolean
   queue: Promise<unknown>
@@ -91,8 +104,12 @@ interface RemoteViewer {
 
 export type BrowserApprovalHandler = (req: BrowserApprovalRequest) => Promise<BrowserApprovalDecision>
 
+const PAGE_INPUT_ACTIONS = new Set(['click', 'right_click', 'double_click', 'hover', 'drag', 'fill', 'type', 'select_option', 'press', 'scroll'])
+const POPUP_SOURCE_ACTIONS = new Set([...PAGE_INPUT_ACTIONS, 'open', 'navigate', 'back', 'forward', 'reload', 'evaluate'])
+
 const MAX_LOG_ENTRIES = 200
 const MAX_DOWNLOAD_ENTRIES = 50
+const MAX_FAVICON_BYTES = 128 * 1024
 const MAX_EVALUATE_BYTES = 32 * 1024
 
 function pushCapped<T>(list: T[], entry: T, limit: number): void {
@@ -180,6 +197,7 @@ function normalizePermissionName(raw: string, mediaTypes?: string[]): string {
   if (lower === 'notifications' || lower === 'notification') return 'notifications'
   if (lower === 'clipboard-read' || lower === 'clipboard-sanitized-write' || lower === 'clipboard') return 'clipboard-read'
   if (lower === 'display-capture' || lower === 'screen' || lower === 'desktopcapture') return 'display-capture'
+  if (lower === 'pointerlock' || lower === 'pointer-lock') return 'pointerlock'
   if (lower === 'midi' || lower === 'midisysex') return 'midi'
   return lower
 }
@@ -312,7 +330,7 @@ function resolveKeySpec(rawKey: string, extraModifiers?: string[]): { key: KeyDe
 /** Real Chromium views, with browser-local input. No OS input injection or window activation. */
 export class ConversationBrowser {
   private readonly sessions = new Map<string, BrowserSession>()
-  private readonly requests = new Map<string, { scope: string; controller: AbortController; agent: boolean }>()
+  private readonly requests = new Map<string, { scope: string; controller: AbortController; agent: boolean; tab?: Tab }>()
   private readonly remoteStreams = new Map<string, Map<string, RemoteViewer>>()
   private remoteBackingWindow: BrowserWindow | null = null
   private layout: BrowserPanelLayout | null = null
@@ -322,7 +340,8 @@ export class ConversationBrowser {
   constructor(
     private readonly window: BrowserWindow,
     private readonly changed: (state: ConversationBrowserState) => void,
-    private readonly approvalHandler?: BrowserApprovalHandler
+    private readonly approvalHandler?: BrowserApprovalHandler,
+    private readonly windowOptions?: BrowserWindowOptions
   ) {}
 
   private async askApproval(owner: BrowserSession, req: BrowserApprovalRequest): Promise<BrowserApprovalDecision> {
@@ -373,12 +392,11 @@ export class ConversationBrowser {
     if (this.disposed) return
     const owner = this.sessions.get(scope)
     if (!owner) return
-    const tab = owner.tabs.get(owner.activeTabId || '')
+    const tab = owner.tabs.get(owner.selected.panel || '')
     if (!tab) return
     await tab.ready
     if (this.disposed || tab.view.webContents.isDestroyed()) return
-    const debuggerApi = tab.view.webContents.debugger
-    if (!debuggerApi.isAttached()) debuggerApi.attach('1.3')
+    const debuggerApi = this.debuggerFor(tab.view.webContents)
 
     const clampCoord = (value: number): number =>
       Number.isFinite(value) ? Math.max(0, Math.min(10000, Math.round(value))) : 0
@@ -393,7 +411,7 @@ export class ConversationBrowser {
           y: clampCoord(input.y),
           button: input.button ?? 'none',
           clickCount: input.type === 'mouseMoved' ? undefined : (input.clickCount ?? 1),
-          buttons: input.button === 'left' ? 1 : input.button === 'right' ? 2 : input.button === 'middle' ? 4 : 0
+          buttons: input.type === 'mouseReleased' ? 0 : input.button === 'left' ? 1 : input.button === 'right' ? 2 : input.button === 'middle' ? 4 : 0
         })
         break
       case 'mouseWheel':
@@ -424,15 +442,16 @@ export class ConversationBrowser {
     }
   }
 
-  state(scope: string): ConversationBrowserState {
+  state(scope: string, presentation?: BrowserPresentation): ConversationBrowserState {
     const owner = this.owner(scope)
     return {
       scope,
       sessionId: owner.sessionId,
       paused: owner.paused,
       busy: owner.busy,
-      activeTabId: owner.activeTabId,
-      tabs: [...owner.tabs.values()].map(tab => {
+      activeTabId: presentation ? owner.selected[presentation] : this.agentTab(owner)?.id,
+      tabCount: owner.tabs.size,
+      tabs: [...owner.tabs.values()].filter(tab => !presentation || tab.presentation === presentation).map(tab => {
         const page = tab.view.webContents
         const rawUrl = page.getURL()
         const url = tab.error
@@ -444,20 +463,23 @@ export class ConversationBrowser {
           : (!rawTitle || rawTitle === 'about:blank' ? '新标签页' : rawTitle)
         return {
           id: tab.id,
+          presentation: tab.presentation,
           title,
           url,
           loading: page.isLoading(),
           canGoBack: page.navigationHistory.canGoBack(),
           canGoForward: page.navigationHistory.canGoForward(),
+          agentControlled: Boolean(tab.cursor) && !owner.paused,
+          faviconUrl: tab.faviconUrl,
           error: tab.error
         }
       })
     }
   }
 
-  stateForSession(sessionId: string): ConversationBrowserState | null {
+  stateForSession(sessionId: string, presentation?: BrowserPresentation): ConversationBrowserState | null {
     const owner = [...this.sessions.values()].find(item => item.sessionId === sessionId)
-    return owner ? this.state(owner.scope) : null
+    return owner ? this.state(owner.scope, presentation) : null
   }
 
   ensure(scope: string, sessionId: string): ConversationBrowserState {
@@ -473,6 +495,7 @@ export class ConversationBrowser {
         scope,
         sessionId,
         tabs: new Map(),
+        selected: {},
         paused: false,
         busy: false,
         queue: Promise.resolve(),
@@ -486,18 +509,37 @@ export class ConversationBrowser {
     return this.state(scope)
   }
 
-  async execute(scope: string, sessionId: string, command: BrowserCommand, requestId?: string): Promise<Record<string, unknown>> {
+  async openPanel(scope: string, sessionId: string): Promise<ConversationBrowserState> {
+    this.ensure(scope, sessionId)
+    if (!this.owner(scope).selected.panel) await this.enqueue(scope, sessionId, { action: 'open' }, { ensurePanel: true })
+    return this.state(scope, 'panel')
+  }
+
+  async execute(
+    scope: string, sessionId: string, command: BrowserCommand, requestId?: string
+  ): Promise<Record<string, unknown>> {
+    return this.enqueue(scope, sessionId, command, { requestId })
+  }
+
+  private async enqueue(scope: string, sessionId: string, command: BrowserCommand, {
+    requestId, uiPresentation = 'panel', sourceIsOpen, ensurePanel = false
+  }: {
+    requestId?: string; uiPresentation?: BrowserPresentation; sourceIsOpen?: () => boolean; ensurePanel?: boolean
+  }): Promise<Record<string, unknown>> {
     this.ensure(scope, sessionId)
     const owner = this.owner(scope)
     const controller = new AbortController()
     const operationId = requestId || randomUUID()
-    this.requests.set(operationId, { scope, controller, agent: !!requestId })
+    const request: { scope: string; controller: AbortController; agent: boolean; tab?: Tab } = { scope, controller, agent: !!requestId }
+    this.requests.set(operationId, request)
     const operation = owner.queue.catch(() => undefined).then(async () => {
       this.check(owner, controller.signal, !!requestId)
+      if (sourceIsOpen && !sourceIsOpen()) throw new Error('浏览器操作来源已关闭')
+      if (ensurePanel && owner.selected.panel) return {}
       owner.busy = true
       this.publish(owner)
       try {
-        return await this.run(owner, command, controller.signal, !!requestId)
+        return await this.run(owner, command, controller.signal, !!requestId, uiPresentation, tab => { request.tab = tab })
       } finally {
         owner.busy = false
         this.publish(owner)
@@ -515,20 +557,19 @@ export class ConversationBrowser {
     this.requests.get(requestId)?.controller.abort()
   }
 
-  pause(scope: string, paused: boolean): ConversationBrowserState {
+  pause(scope: string, paused: boolean, presentation?: BrowserPresentation): ConversationBrowserState {
     const owner = this.owner(scope)
     owner.paused = paused
     if (paused) {
       for (const request of this.requests.values()) {
         if (request.scope === scope && request.agent) request.controller.abort()
       }
-      const activeTab = owner.tabs.get(owner.activeTabId || '')
-      if (activeTab && !activeTab.view.webContents.isDestroyed()) {
-        void activeTab.view.webContents.executeJavaScriptInIsolatedWorld(999, [{ code: browserCursorHideScript() }]).catch(() => undefined)
-      }
+    }
+    for (const tab of owner.tabs.values()) {
+      if (tab.cursor) void this.renderVirtualCursor(owner, tab)
     }
     this.publish(owner)
-    return this.state(scope)
+    return this.state(scope, presentation)
   }
 
   cancelAgentRequests(): void {
@@ -547,11 +588,12 @@ export class ConversationBrowser {
     this.applyLayout()
   }
 
-  recordCommandError(scope: string, command: BrowserCommand, error: unknown): void {
+  recordCommandError(scope: string, command: BrowserCommand, error: unknown, presentation: BrowserPresentation = 'panel'): void {
     const owner = this.sessions.get(scope)
     if (!owner) return
-    const tab = owner.tabs.get(command.tab_id || owner.activeTabId || '')
-    if (!tab) return
+    if (command.action === 'open') return // Navigation records errors on the newly created tab.
+    const tab = owner.tabs.get(command.tab_id || owner.selected[presentation] || '')
+    if (tab?.presentation !== presentation) return
     if (typeof command.url === 'string' && command.url.trim()) {
       tab.targetUrl = command.url.trim()
     }
@@ -595,28 +637,18 @@ export class ConversationBrowser {
     return { width: Math.max(280, width), height: Math.max(220, height) }
   }
 
-  private attachViewToHost(tab: Tab, host: 'main' | 'remote', backingWindow?: BrowserWindow): void {
-    if (tab.hostWindow === host) return
-    try {
-      if (!this.window.isDestroyed()) this.window.contentView.removeChildView(tab.view)
-    } catch {
-      // ignore
-    }
-    try {
-      if (this.remoteBackingWindow && !this.remoteBackingWindow.isDestroyed()) {
-        this.remoteBackingWindow.contentView.removeChildView(tab.view)
-      }
-    } catch {
-      // ignore
-    }
+  private detachView(tab: Tab): void {
+    const previous = tab.hostWindow
+    tab.hostWindow = undefined
+    if (previous && !previous.isDestroyed()) previous.contentView.removeChildView(tab.view)
+  }
 
-    if (host === 'main' && !this.window.isDestroyed()) {
-      this.window.contentView.addChildView(tab.view)
-      tab.hostWindow = 'main'
-    } else if (host === 'remote' && backingWindow && !backingWindow.isDestroyed()) {
-      backingWindow.contentView.addChildView(tab.view)
-      tab.hostWindow = 'remote'
-    }
+  private attachViewToHost(tab: Tab, host: BrowserWindow): void {
+    if (tab.hostWindow === host) return
+    this.detachView(tab)
+    if (host.isDestroyed()) return
+    host.contentView.addChildView(tab.view)
+    tab.hostWindow = host
   }
 
   private applyLayout(): void {
@@ -624,32 +656,45 @@ export class ConversationBrowser {
     for (const owner of this.sessions.values()) {
       const remoteViewport = this.remoteViewportFor(owner.scope)
       for (const tab of owner.tabs.values()) {
+        if (tab.presentation === 'window') {
+          const standalone = owner.standalone
+          const layout = standalone?.layout
+          const host = standalone?.window
+          if (host && !host.isDestroyed() && layout?.visible && !standalone?.overlay && owner.selected.window === tab.id && !tab.error) {
+            this.attachViewToHost(tab, host)
+            tab.view.setBounds(browserBounds(layout.bounds, host.webContents.getZoomFactor(), host.getContentBounds()))
+            tab.view.setVisible(true)
+          } else {
+            tab.view.setVisible(false)
+          }
+          continue
+        }
         const showDesktop = Boolean(
           this.layout?.visible
           && this.layout.bounds.width > 0
           && this.layout.bounds.height > 0
           && !this.modalVisible
           && this.layout.scope === owner.scope
-          && owner.activeTabId === tab.id
+          && owner.selected.panel === tab.id
           && !tab.error
         )
         const showRemote = Boolean(
           !showDesktop
           && remoteViewport
-          && owner.activeTabId === tab.id
+          && owner.selected.panel === tab.id
           && !tab.error
         )
         if (showDesktop && this.layout) {
-          this.attachViewToHost(tab, 'main')
+          this.attachViewToHost(tab, this.window)
           tab.view.setBounds(browserBounds(this.layout.bounds, this.window.webContents.getZoomFactor(), this.window.getContentBounds()))
           tab.view.setVisible(true)
         } else if (showRemote && remoteViewport) {
           const backing = this.ensureRemoteBackingWindow(remoteViewport.width, remoteViewport.height)
-          this.attachViewToHost(tab, 'remote', backing)
+          this.attachViewToHost(tab, backing)
           tab.view.setBounds({ x: 0, y: 0, width: remoteViewport.width, height: remoteViewport.height })
           tab.view.setVisible(true)
         } else {
-          this.attachViewToHost(tab, 'main')
+          this.attachViewToHost(tab, this.window)
           tab.view.setVisible(false)
         }
       }
@@ -664,7 +709,7 @@ export class ConversationBrowser {
         const currentUrl = tab.view.webContents.isDestroyed() ? 'about:blank' : tab.view.webContents.getURL()
         const shouldStream = Boolean(
           viewport
-          && owner.activeTabId === tab.id
+          && owner.selected.panel === tab.id
           && !tab.error
           && (!isBlankOrErrorUrl(currentUrl) || (tab.targetUrl && tab.targetUrl !== 'about:blank'))
         )
@@ -692,6 +737,11 @@ export class ConversationBrowser {
     }
   }
 
+  private agentTab(owner: BrowserSession): Tab | undefined {
+    // Keep a closed agent target stale, so a later unaddressed input cannot land in another tab.
+    return owner.tabs.get(owner.agentTabId ?? owner.selected.panel ?? owner.selected.window ?? '')
+  }
+
   private owner(scope: string): BrowserSession {
     const owner = this.sessions.get(scope)
     if (!owner) throw new Error('尚未打开此会话的浏览器')
@@ -705,7 +755,9 @@ export class ConversationBrowser {
 
   private publish(owner: BrowserSession): void {
     if (!this.disposed && !this.window.isDestroyed()) {
-      this.changed(this.state(owner.scope))
+      this.changed(this.state(owner.scope, 'panel'))
+      const standalone = owner.standalone?.window
+      if (standalone && !standalone.isDestroyed()) standalone.webContents.send('browser-window:changed', this.state(owner.scope, 'window'))
       this.syncRemoteScreencasts()
     }
   }
@@ -717,6 +769,7 @@ export class ConversationBrowser {
     isolatedSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
       const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes
       const normalized = normalizePermissionName(permission, mediaTypes)
+      if (normalized === 'pointerlock') { callback(false); return }
       const url = details?.requestingUrl || webContents.getURL() || 'about:blank'
       const origin = originForUrl(url)
       const cacheKey = `${origin}::${normalized}`
@@ -753,6 +806,7 @@ export class ConversationBrowser {
         ? [(details as { mediaType?: string }).mediaType!]
         : undefined
       const normalized = normalizePermissionName(permission, mediaTypes)
+      if (normalized === 'pointerlock') return false
       const origin = requestingOrigin || originForUrl(webContents?.getURL?.() || '')
       return owner.permissionDecisions.get(`${origin}::${normalized}`) === true
     })
@@ -852,8 +906,49 @@ export class ConversationBrowser {
     })
   }
 
-  private newTab(owner: BrowserSession): Tab {
+  private ensureStandalone(owner: BrowserSession): BrowserWindow {
+    if (owner.standalone) return owner.standalone.window
+    if (!this.windowOptions) throw new Error('独立浏览器窗口暂不可用')
+    const host = createBrowserWindow(this.windowOptions, {
+      state: () => this.state(owner.scope, 'window'),
+      command: async command => {
+        try {
+          await this.enqueue(owner.scope, owner.sessionId, command, {
+            uiPresentation: 'window', sourceIsOpen: () => owner.standalone === standalone
+          })
+        } catch (error) {
+          if (owner.standalone === standalone) this.recordCommandError(owner.scope, command, error, 'window')
+          throw error
+        }
+        return this.state(owner.scope, 'window')
+      },
+      layout: layout => {
+        standalone.layout = layout?.scope === owner.scope ? layout : null
+        this.applyLayout()
+      },
+      overlay: visible => {
+        standalone.overlay = visible
+        this.applyLayout()
+      },
+      resize: () => this.applyLayout(),
+      closed: () => {
+        if (owner.standalone !== standalone) return
+        owner.standalone = undefined
+        for (const tab of [...owner.tabs.values()]) {
+          if (tab.presentation === 'window') this.closeTab(owner, tab)
+        }
+      }
+    })
+    const standalone = { ...host, layout: null as BrowserPanelLayout | null, overlay: false }
+    // If WebContentsView construction fails, avoid an unhandled rejection from the shell.
+    void standalone.ready.catch(() => undefined)
+    owner.standalone = standalone
+    return standalone.window
+  }
+
+  private newTab(owner: BrowserSession, presentation: BrowserPresentation): Tab {
     if (owner.tabs.size >= 6) throw new Error('每个会话最多打开 6 个标签页')
+    const host = presentation === 'window' ? this.ensureStandalone(owner) : this.window
     const partition = `persist:seekclaw-browser-${owner.scope}`
     const isolatedSession = session.fromPartition(partition)
     this.configureSession(owner, isolatedSession)
@@ -875,14 +970,15 @@ export class ConversationBrowser {
       id: randomUUID(),
       view,
       ready: Promise.resolve(),
-      hostWindow: 'main',
+      presentation,
+      documentRevision: 0,
       consoleLogs: [],
       networkLogs: [],
       pendingNetwork: new Map()
     }
     owner.tabs.set(tab.id, tab)
-    owner.activeTabId = tab.id
-    this.window.contentView.addChildView(view)
+    owner.selected[presentation] = tab.id
+    this.attachViewToHost(tab, host)
     view.setBounds({ x: 0, y: 48, width: 1000, height: 700 })
     view.setVisible(false)
 
@@ -900,8 +996,16 @@ export class ConversationBrowser {
     page.on('will-attach-webview', event => event.preventDefault())
     page.setWindowOpenHandler(({ url }) => {
       try {
-        browserUrl(url)
-        if (!owner.paused) void this.execute(owner.scope, owner.sessionId, { action: 'open', url }).catch(() => undefined)
+        const safeUrl = browserUrl(url)
+        // Electron reports the source WebContents, but no originating input
+        // event. Only a matching in-flight agent action supplies provenance.
+        const source = tab.agentPopupSignal
+        if (this.disposed || !owner.tabs.has(tab.id) || (source && (source.aborted || owner.paused))) return { action: 'deny' }
+        void this.enqueue(owner.scope, owner.sessionId, { action: 'open', url: safeUrl, presentation }, {
+          requestId: source ? randomUUID() : undefined,
+          uiPresentation: presentation,
+          sourceIsOpen: () => owner.tabs.has(tab.id) && !source?.aborted
+        }).catch(() => undefined)
       } catch {
         /* External protocols and local files stay blocked. */
       }
@@ -909,22 +1013,31 @@ export class ConversationBrowser {
     })
     page.on('did-start-loading', () => this.publish(owner))
     page.on('did-stop-loading', () => {
-      if (tab.cursor && !owner.paused && !this.disposed && !page.isDestroyed()) {
-        void page.executeJavaScriptInIsolatedWorld(999, [{
-          code: browserCursorMoveScript({
-            x: tab.cursor.x,
-            y: tab.cursor.y,
-            fromX: tab.cursor.x,
-            fromY: tab.cursor.y,
-            durationMs: 0
-          })
-        }]).catch(() => undefined)
-      }
       this.publish(owner)
+      // Chromium may omit the favicon event when a reload reports the same URL.
+      // Only fall back to icons explicitly declared by this committed document.
+      if (!tab.faviconSource && !tab.error && !isBlankOrErrorUrl(page.getURL())) {
+        const revision = tab.documentRevision
+        void page.executeJavaScriptInIsolatedWorld(999, [{
+          code: browserPageScript({ action: 'favicon_links' }, '')
+        }]).then((icons: unknown) => {
+          if (this.disposed || tab.documentRevision !== revision || !owner.tabs.has(tab.id) || tab.faviconSource || !Array.isArray(icons)) return
+          this.setFaviconCandidates(owner, tab, isolatedSession, icons)
+        }).catch(() => undefined)
+      }
+    })
+    page.on('dom-ready', () => { if (tab.cursor) void this.renderVirtualCursor(owner, tab) })
+    page.on('did-start-navigation', (event) => {
+      if (event.isMainFrame && !event.isSameDocument) {
+        tab.documentRevision++
+        tab.faviconRequest?.abort()
+      }
     })
     page.on('page-title-updated', () => this.publish(owner))
+    page.on('page-favicon-updated', (_event, favicons) => this.setFaviconCandidates(owner, tab, isolatedSession, favicons))
     page.on('did-navigate', () => {
       const currentUrl = page.getURL()
+      this.clearFavicon(tab)
       if (!isBlankOrErrorUrl(currentUrl)) {
         tab.targetUrl = currentUrl
         tab.error = undefined
@@ -938,41 +1051,26 @@ export class ConversationBrowser {
         if (!isBlankOrErrorUrl(validatedURL)) {
           tab.targetUrl = validatedURL
         }
+        this.clearFavicon(tab)
         tab.error = `${description} (${code})`
         this.applyLayout()
         this.publish(owner)
       }
     })
     page.on('render-process-gone', () => {
+      this.clearFavicon(tab)
       tab.error = '页面进程已退出，请刷新重试'
       this.publish(owner)
     })
     page.on('will-prevent-unload', event => event.preventDefault())
 
-    page.on('console-message', (eventOrArgs: unknown, level?: number, message?: string, line?: number, sourceId?: string) => {
-      let levelText = 'info'
-      let text = ''
-      let src: string | undefined
-      let lineNo: number | undefined
-      if (eventOrArgs && typeof eventOrArgs === 'object' && 'message' in (eventOrArgs as Record<string, unknown>)) {
-        const ev = eventOrArgs as { level?: string; message?: string; sourceId?: string; lineNumber?: number }
-        levelText = String(ev.level ?? 'info').toLowerCase()
-        text = String(ev.message ?? '')
-        src = ev.sourceId
-        lineNo = ev.lineNumber
-      } else {
-        const numeric = typeof level === 'number' ? level : 1
-        levelText = numeric === 0 ? 'verbose' : numeric === 2 ? 'warning' : numeric >= 3 ? 'error' : 'info'
-        text = String(message ?? '')
-        src = sourceId
-        lineNo = line
-      }
-      if (!text) return
+    page.on('console-message', ({ level, message, sourceId, lineNumber }) => {
+      if (!message) return
       pushCapped(tab.consoleLogs, {
-        level: levelText,
-        message: text.slice(0, 2000),
-        source: src,
-        line: lineNo,
+        level,
+        message: message.slice(0, 2000),
+        source: sourceId,
+        line: lineNumber,
         timestamp: Date.now()
       }, MAX_LOG_ENTRIES)
     })
@@ -986,7 +1084,7 @@ export class ConversationBrowser {
             void page.debugger.sendCommand('Page.screencastFrameAck', { sessionId: frameParams.sessionId }).catch(() => undefined)
           }
           const viewers = this.remoteStreams.get(owner.scope)
-          if (!viewers || viewers.size === 0 || owner.activeTabId !== tab.id || !frameParams.data) return
+          if (!viewers || viewers.size === 0 || owner.selected.panel !== tab.id || !frameParams.data) return
           const payload: RemoteBrowserFrame = {
             scope: owner.scope,
             tabId: tab.id,
@@ -1078,84 +1176,159 @@ export class ConversationBrowser {
     return tab
   }
 
-  private async moveVirtualCursor(
-    tab: Tab,
-    agent: boolean,
-    x: number,
-    y: number,
-    mode: VirtualCursorMode = 'arrow',
-    effect: VirtualCursorEffect = 'none',
-    durationMs?: number
-  ): Promise<void> {
-    if (!agent || this.disposed || tab.view.webContents.isDestroyed()) return
-    const clampedX = Math.max(0, Math.min(10000, Math.round(x)))
-    const clampedY = Math.max(0, Math.min(10000, Math.round(y)))
-    const fromX = tab.cursor?.x
-    const fromY = tab.cursor?.y
-    tab.cursor = { x: clampedX, y: clampedY }
-    await tab.view.webContents.executeJavaScriptInIsolatedWorld(999, [{
-      code: browserCursorMoveScript({
-        x: clampedX,
-        y: clampedY,
-        fromX,
-        fromY,
-        mode,
-        effect,
-        durationMs
-      })
-    }]).catch(() => undefined)
+  private setFaviconCandidates(owner: BrowserSession, tab: Tab, isolatedSession: Electron.Session, candidates: string[]): void {
+    const source = candidates.find(url => /^https?:\/\//i.test(url) || /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon)[;,]/i.test(url))
+    if (source === tab.faviconSource) return
+    this.clearFavicon(tab)
+    tab.faviconSource = source
+    this.publish(owner)
+    if (source) void this.loadFavicon(owner, tab, isolatedSession, source)
   }
 
-  private async locateElement(
-    page: Electron.WebContents,
-    elementId: string,
-    snapshotId?: string
-  ): Promise<{ x: number; y: number; tag: string; isTextInput: boolean; isSelect: boolean; draggable: boolean }> {
-    const res = await page.executeJavaScriptInIsolatedWorld(999, [{
-      code: browserPageScript({ action: 'locate', element_id: elementId, snapshot_id: snapshotId }, randomUUID())
-    }]) as { browser_error?: string; x?: number; y?: number; tag?: string; isTextInput?: boolean; isSelect?: boolean; draggable?: boolean }
-    if (res?.browser_error) throw new Error(String(res.browser_error))
-    return {
-      x: typeof res?.x === 'number' ? res.x : 100,
-      y: typeof res?.y === 'number' ? res.y : 100,
-      tag: String(res?.tag ?? ''),
-      isTextInput: Boolean(res?.isTextInput),
-      isSelect: Boolean(res?.isSelect),
-      draggable: Boolean(res?.draggable)
+  private clearFavicon(tab: Tab): void {
+    tab.faviconRequest?.abort()
+    tab.faviconRequest = undefined
+    tab.faviconSource = undefined
+    tab.faviconUrl = undefined
+  }
+
+  private async loadFavicon(owner: BrowserSession, tab: Tab, isolatedSession: Electron.Session, source: string): Promise<void> {
+    const request = new AbortController()
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(4000)])
+    const revision = tab.documentRevision
+    const page = tab.view.webContents
+    tab.faviconRequest = request
+    const current = () => !signal.aborted && !this.disposed && owner.tabs.get(tab.id) === tab &&
+      tab.faviconRequest === request && tab.documentRevision === revision && !page.isDestroyed()
+    try {
+      if (source.length > MAX_FAVICON_BYTES * 2) return
+      const response = /^data:/i.test(source)
+        ? await fetch(source, { signal })
+        : await isolatedSession.fetch(browserUrl(source), {
+          signal,
+          credentials: originForUrl(source) === originForUrl(page.getURL()) ? 'include' : 'omit',
+          redirect: 'error'
+        })
+      if (!response.ok || !response.body) return
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let size = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          size += value.length
+          if (size > MAX_FAVICON_BYTES || !current()) return
+          chunks.push(value)
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined)
+      }
+      if (!current()) return
+      const icon = await page.executeJavaScriptInIsolatedWorld(999, [{
+        code: browserPageScript({ action: 'favicon_png', bytes: Buffer.concat(chunks).toString('base64') }, '')
+      }])
+      if (current() && typeof icon === 'string' && /^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(icon) && icon.length < 12_000) {
+        tab.faviconUrl = icon
+        this.publish(owner)
+      }
+    } catch {
+      // Invalid, unavailable, oversized or stale favicon: the renderer uses its fallback icon.
     }
   }
 
-  private async run(owner: BrowserSession, command: BrowserCommand, signal: AbortSignal, agent: boolean): Promise<Record<string, unknown>> {
+  private async renderVirtualCursor(owner: BrowserSession, tab: Tab, effect?: VirtualCursorEffect): Promise<void> {
+    const page = tab.view.webContents
+    if (this.disposed || page.isDestroyed() || !tab.cursor) return
+    const code = owner.paused ? browserCursorHideScript() : browserCursorMoveScript(tab.cursor.x, tab.cursor.y, effect)
+    await page.executeJavaScriptInIsolatedWorld(999, [{ code }]).catch(() => undefined)
+  }
+
+  private async claimCursor(owner: BrowserSession, tab: Tab): Promise<void> {
+    if (tab.cursor) return
+    tab.cursor = { x: 100, y: 100 }
+    this.publish(owner)
+    await this.renderVirtualCursor(owner, tab)
+  }
+
+  private async locateElement(
+    page: Electron.WebContents, elementId: string, snapshotId?: string, scroll = true
+  ): Promise<BrowserPoint> {
+    const result = await page.executeJavaScriptInIsolatedWorld(999, [{
+      code: browserPageScript({ action: 'locate', element_id: elementId, snapshot_id: snapshotId, scroll }, randomUUID())
+    }]) as Partial<BrowserPoint> & { browser_error?: string }
+    if (result?.browser_error) throw new Error(result.browser_error)
+    if (typeof result?.x !== 'number' || typeof result.y !== 'number') throw new Error('无法定位页面元素')
+    return this.point(result.x, result.y)
+  }
+
+  private point(x = 100, y = 100): BrowserPoint {
+    if (![x, y].every(value => Number.isFinite(value) && value >= 0 && value <= 10000)) {
+      throw new Error('Invalid browser coordinates')
+    }
+    return { x: Math.round(x), y: Math.round(y) }
+  }
+
+  private async run(
+    owner: BrowserSession, command: BrowserCommand, signal: AbortSignal, agent: boolean,
+    uiPresentation: BrowserPresentation, bind: (tab: Tab) => void
+  ): Promise<Record<string, unknown>> {
     const actions = new Set([
       'open', 'tabs', 'select', 'navigate', 'snapshot', 'screenshot',
       'click', 'right_click', 'double_click', 'hover', 'drag',
-      'fill', 'select_option', 'press', 'scroll',
+      'fill', 'type', 'select_option', 'press', 'scroll',
       'evaluate', 'console', 'network',
       'request_permission', 'download', 'downloads',
       'back', 'forward', 'reload', 'close'
     ])
     if (!actions.has(command.action)) throw new Error('Unsupported browser action')
-    if (command.action === 'tabs') return { ...this.state(owner.scope) }
-
-    let tab: Tab | undefined
-    if (command.action === 'open') {
-      tab = this.newTab(owner)
-      await tab.ready
-      if (command.url) tab.targetUrl = String(command.url)
-      const url = browserUrl(command.url || 'about:blank')
-      await this.navigate(owner, tab, url, signal)
-    } else {
-      tab = owner.tabs.get(command.tab_id || owner.activeTabId || '')
-      if (!tab) throw new Error('标签页不存在，请先 open 或 tabs')
+    if (command.presentation !== undefined && (command.action !== 'open' || !['panel', 'window'].includes(command.presentation))) {
+      throw new Error('presentation 仅用于 open，必须是 panel 或 window')
     }
+    if (command.action === 'tabs') return { ...this.state(owner.scope, agent ? undefined : uiPresentation) }
+
+    const presentation = agent ? command.presentation ?? 'panel' : uiPresentation
+    if (!agent && command.presentation !== undefined && command.presentation !== uiPresentation) {
+      throw new Error('无法从此界面打开其他浏览器宿主')
+    }
+    // Validate before creating a tab or showing a window.
+    if (command.action === 'open') browserUrl(command.url || 'about:blank')
+    const tab = command.action === 'open'
+      ? this.newTab(owner, presentation)
+      : command.tab_id ? owner.tabs.get(command.tab_id)
+        : agent ? this.agentTab(owner) : owner.tabs.get(owner.selected[uiPresentation] || '')
+    if (!tab || (!agent && tab.presentation !== uiPresentation)) throw new Error('标签页不存在，请先 open 或 tabs')
+    bind(tab)
+    if (agent) owner.agentTabId = tab.id
+    owner.selected[tab.presentation] = tab.id
+    this.applyLayout()
+    this.publish(owner)
     await tab.ready
+    if (tab.presentation === 'window') await owner.standalone?.ready
     this.check(owner, signal, agent)
+    if (agent && POPUP_SOURCE_ACTIONS.has(command.action)) tab.agentPopupSignal = signal
+    try {
+      const result = await this.runTabCommand(owner, tab, command, signal, agent)
+      return command.action === 'close' ? result : { ...result, presentation: tab.presentation }
+    } finally {
+      tab.agentPopupSignal = undefined
+    }
+  }
+
+  private async runTabCommand(
+    owner: BrowserSession, tab: Tab, command: BrowserCommand, signal: AbortSignal, agent: boolean
+  ): Promise<Record<string, unknown>> {
+    if (command.action === 'open') {
+      if (agent) await this.claimCursor(owner, tab)
+      this.check(owner, signal, agent)
+      if (command.url) tab.targetUrl = String(command.url)
+      await this.navigate(owner, tab, browserUrl(command.url || 'about:blank'), signal)
+    }
     const page = tab.view.webContents
-    owner.activeTabId = tab.id
 
     if (command.action === 'close') {
       this.closeTab(owner, tab)
-      return { ...this.state(owner.scope) }
+      return { ...this.state(owner.scope, agent ? undefined : tab.presentation) }
     }
     if (command.action === 'console') {
       const levelFilter = command.level?.trim().toLowerCase()
@@ -1194,6 +1367,7 @@ export class ConversationBrowser {
       if (!rawPerm) throw new Error('请指定要申请的权限类型（例如 camera, microphone, geolocation, notifications）')
       const normalized = normalizePermissionName(rawPerm)
       const currentUrl = page.getURL() || tab.targetUrl || 'about:blank'
+      if (normalized === 'pointerlock') return { tab_id: tab.id, url: currentUrl, granted: false }
       const origin = originForUrl(currentUrl)
       const decision = await this.askApproval(owner, {
         id: randomUUID(),
@@ -1265,17 +1439,20 @@ export class ConversationBrowser {
       return { tab_id: tab.id, approved: true, ...record }
     }
 
+    if (agent) await this.claimCursor(owner, tab)
+    this.check(owner, signal, agent)
+
     if (command.action === 'navigate') {
       tab.targetUrl = String(command.url ?? '')
       await this.navigate(owner, tab, browserUrl(command.url), signal)
     }
     if (command.action === 'back' && page.navigationHistory.canGoBack()) {
       tab.error = undefined
-      page.navigationHistory.goBack()
+      await this.waitForNavigation(page, signal, () => page.navigationHistory.goBack())
     }
     if (command.action === 'forward' && page.navigationHistory.canGoForward()) {
       tab.error = undefined
-      page.navigationHistory.goForward()
+      await this.waitForNavigation(page, signal, () => page.navigationHistory.goForward())
     }
     if (command.action === 'reload') {
       tab.error = undefined
@@ -1283,7 +1460,7 @@ export class ConversationBrowser {
       if (isBlankOrErrorUrl(currentUrl) && tab.targetUrl && tab.targetUrl !== 'about:blank') {
         await this.navigate(owner, tab, browserUrl(tab.targetUrl), signal)
       } else {
-        page.reload()
+        await this.waitForNavigation(page, signal, () => page.reload())
       }
     }
     this.applyLayout()
@@ -1359,92 +1536,120 @@ export class ConversationBrowser {
       }
     }
 
-    if (command.action === 'press') {
-      await this.input(page, command)
-    } else if (command.action === 'scroll') {
-      const sx = command.x ?? tab.cursor?.x ?? 200
-      const sy = command.y ?? tab.cursor?.y ?? 200
-      const deltaY = Math.max(-3000, Math.min(3000, command.delta_y ?? 600))
-      await this.moveVirtualCursor(tab, agent, sx, sy, 'scroll', deltaY < 0 ? 'scroll_up' : 'scroll_down')
-      await this.input(page, { ...command, x: sx, y: sy })
-    } else if (command.action === 'hover') {
-      const coords = command.element_id
-        ? await this.locateElement(page, command.element_id, command.snapshot_id)
-        : { x: command.x ?? 100, y: command.y ?? 100, isTextInput: false }
-      await this.moveVirtualCursor(tab, agent, coords.x, coords.y, coords.isTextInput ? 'text' : 'arrow', 'hover')
-      await this.dispatchMouseMove(page, coords.x, coords.y, 'none', 0)
-    } else if (command.action === 'right_click' || (command.action === 'click' && command.button === 'right')) {
-      const coords = command.element_id
-        ? await this.locateElement(page, command.element_id, command.snapshot_id)
-        : { x: command.x ?? 100, y: command.y ?? 100 }
-      await this.moveVirtualCursor(tab, agent, coords.x, coords.y, 'arrow', 'right_click')
-      await this.dispatchMouseClick(page, coords.x, coords.y, 'right', 1)
-    } else if (command.action === 'double_click' || (command.action === 'click' && (command.click_count ?? 1) >= 2)) {
-      const coords = command.element_id
-        ? await this.locateElement(page, command.element_id, command.snapshot_id)
-        : { x: command.x ?? 100, y: command.y ?? 100, isTextInput: false }
-      await this.moveVirtualCursor(tab, agent, coords.x, coords.y, coords.isTextInput ? 'text' : 'arrow', 'double_click')
-      await this.dispatchMouseClick(page, coords.x, coords.y, 'left', 1)
-      await this.dispatchMouseClick(page, coords.x, coords.y, 'left', 2)
-    } else if (command.action === 'drag') {
-      const start = command.element_id
-        ? await this.locateElement(page, command.element_id, command.snapshot_id)
-        : { x: command.x ?? 100, y: command.y ?? 100, draggable: false }
-      const end = command.target_element_id
-        ? await this.locateElement(page, command.target_element_id, command.snapshot_id)
-        : { x: command.to_x ?? start.x + 100, y: command.to_y ?? start.y }
-      if (![start.x, start.y, end.x, end.y].every((v) => Number.isFinite(v) && v >= 0 && v <= 10000)) {
-        throw new Error('Invalid drag coordinates')
-      }
-      const steps = Math.max(4, Math.min(20, Math.round(command.steps ?? 10)))
-      await this.moveVirtualCursor(tab, agent, start.x, start.y, 'drag', 'drag_start')
-      await this.dispatchMouseDown(page, start.x, start.y, 'left', 1)
-      for (let i = 1; i <= steps; i++) {
-        const px = Math.round(start.x + ((end.x - start.x) * i) / steps)
-        const py = Math.round(start.y + ((end.y - start.y) * i) / steps)
-        await this.dispatchMouseMove(page, px, py, 'left', 1)
-        await new Promise((r) => setTimeout(r, 14))
-      }
-      await this.dispatchMouseUp(page, end.x, end.y, 'left', 1)
-      await this.moveVirtualCursor(tab, agent, end.x, end.y, 'arrow', 'drag_end', 60)
-      if (command.element_id && command.target_element_id && start.draggable) {
-        await page.executeJavaScriptInIsolatedWorld(999, [{
-          code: browserPageScript({
-            action: 'drag_html5',
-            element_id: command.element_id,
-            target_element_id: command.target_element_id,
-            snapshot_id: command.snapshot_id
-          }, randomUUID())
-        }]).catch(() => undefined)
-      }
-    } else if (command.action === 'click' && !command.element_id) {
-      const cx = command.x ?? 100
-      const cy = command.y ?? 100
-      await this.moveVirtualCursor(tab, agent, cx, cy, 'arrow', 'click')
-      await this.input(page, command)
+    const revision = tab.documentRevision
+    const checkInput = () => {
+      this.check(owner, signal, agent)
+      if (tab.documentRevision !== revision) throw new Error('页面已导航，请重新读取页面')
     }
-
-    const domAction = ['click', 'fill', 'select_option'].includes(command.action) && command.element_id ? command : { action: 'snapshot' }
-    let result: Record<string, unknown>
-    try {
-      if (domAction.action !== 'snapshot') {
-        if (agent && domAction.element_id) {
-          const info = await this.locateElement(page, domAction.element_id, domAction.snapshot_id).catch(() => null)
-          if (info) {
-            const mode: VirtualCursorMode = domAction.action === 'fill' && info.isTextInput ? 'text' : 'arrow'
-            await this.moveVirtualCursor(tab, agent, info.x, info.y, mode, 'click')
-          }
+    const aim = async (point: BrowserPoint) => {
+      checkInput()
+      const start = agent ? tab.cursor ?? point : point
+      const steps = Math.max(1, Math.min(12, Math.ceil(Math.hypot(point.x - start.x, point.y - start.y) / 24)))
+      for (let i = 1; i <= steps; i++) {
+        if (i > 1) await delay(12, undefined, { signal })
+        checkInput()
+        const frame = this.interpolate(start, point, 1 - (1 - i / steps) ** 2)
+        await this.dispatchMouseMove(page, frame.x, frame.y, 'none', 0)
+        if (agent) {
+          tab.cursor = frame
+          await this.renderVirtualCursor(owner, tab)
         }
-        const actionResult = await page.executeJavaScriptInIsolatedWorld(999, [{ code: browserPageScript({ ...domAction, actionOnly: true }, randomUUID()) }]) as Record<string, unknown>
-        if (actionResult.browser_error) throw new Error(String(actionResult.browser_error))
+      }
+      checkInput()
+    }
+    const effect = async (name: VirtualCursorEffect) => {
+      if (agent && tab.documentRevision === revision) await this.renderVirtualCursor(owner, tab, name)
+    }
+    const target = () => command.element_id
+      ? this.locateElement(page, command.element_id, command.snapshot_id)
+      : this.point(command.x, command.y)
+
+    let result: Record<string, unknown>
+    const inputApi = PAGE_INPUT_ACTIONS.has(command.action) ? this.debuggerFor(page) : undefined
+    try {
+      if (inputApi) {
+        // Chromium can discard CDP clicks and keys on an inactive page while
+        // acknowledging the command. Emulate page focus without focusing the view.
+        await inputApi.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true })
+        checkInput()
+      }
+      if (command.action === 'press') {
+        await this.press(page, command.key || '', command.modifiers)
+      } else if (command.action === 'type') {
+        if (typeof command.text !== 'string') throw new Error('type 操作需要提供 text 字符串')
+        // Chromium routes this edit to the focused frame's caret or selection.
+        await this.insertText(page, command.text)
+      } else if (command.action === 'scroll') {
+        const point = this.point(command.x ?? tab.cursor?.x ?? 200, command.y ?? tab.cursor?.y ?? 200)
+        const deltaY = Math.max(-3000, Math.min(3000, command.delta_y ?? 600))
+        if (!Number.isFinite(deltaY)) throw new Error('Invalid scroll delta')
+        await aim(point)
+        await this.debuggerFor(page).sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY })
+        await effect(deltaY < 0 ? 'scroll_up' : 'scroll_down')
+      } else if (command.action === 'hover') {
+        await aim(await target())
+      } else if (command.action === 'drag') {
+        const start = await target()
+        const end = command.target_element_id
+          ? await this.locateElement(page, command.target_element_id, command.snapshot_id, false)
+          : this.point(command.to_x ?? 300, command.to_y ?? 300)
+        const steps = Math.max(2, Math.min(30, Math.round(command.steps || 12)))
+        await aim(start)
+        await effect('drag')
+        await this.drag(page, start, end, steps, checkInput, async point => {
+          if (agent) {
+            tab.cursor = point
+            await this.renderVirtualCursor(owner, tab)
+          }
+        })
+      } else if (['click', 'right_click', 'double_click'].includes(command.action)) {
+        const point = await target()
+        const button = command.action === 'right_click' ? 'right' : (command.button || 'left')
+        const count = command.action === 'double_click' || (command.click_count ?? 1) >= 2 ? 2 : 1
+        await aim(point)
+        if (command.element_id) {
+          const current = await this.locateElement(page, command.element_id, command.snapshot_id, false)
+          if (current.x !== point.x || current.y !== point.y) throw new Error('目标元素已移动，请重新读取页面')
+        }
+        for (let i = 1; i <= count; i++) {
+          checkInput()
+          await this.dispatchMouseClick(page, point.x, point.y, button, i)
+          if (tab.documentRevision !== revision) break
+          await effect(button === 'right' ? 'right_click' : 'click')
+        }
+      } else if (command.action === 'fill' || command.action === 'select_option') {
+        if (!command.element_id) throw new Error('请选择页面元素')
+        // Validate in the isolated world before editing. Text edits are dispatched
+        // by Chromium so beforeinput/input, selection and undo follow the editor.
+        const actionResult = await page.executeJavaScriptInIsolatedWorld(999, [{
+          code: browserPageScript({ ...command, actionOnly: true }, randomUUID())
+        }]) as { browser_error?: string; insertText?: boolean }
+        checkInput()
+        if (actionResult.browser_error) throw new Error(actionResult.browser_error)
+        if (actionResult.insertText) {
+          await this.press(page, 'Ctrl+A')
+          checkInput()
+          if (command.text) await this.insertText(page, command.text)
+          else await this.press(page, 'Backspace')
+        }
+        // The overlay follows form actions without a second click or any editor focus change.
+        if (agent) {
+          const point = await this.locateElement(page, command.element_id, command.snapshot_id, false).catch(() => undefined)
+          if (point) await aim(point)
+        }
       }
       await this.settle(page, signal)
       this.check(owner, signal, agent)
       result = await page.executeJavaScriptInIsolatedWorld(999, [{ code: browserPageScript({ action: 'snapshot' }, randomUUID()) }]) as Record<string, unknown>
       if (result.browser_error) throw new Error(String(result.browser_error))
     } catch (error) {
+      this.check(owner, signal, agent)
       // Navigation can destroy the isolated execution context after a click. Never replay it.
       throw new Error(`页面操作未完成或页面已变化，请重新读取页面后继续；操作未重试。${error instanceof Error ? error.message : ''}`)
+    } finally {
+      if (inputApi && !page.isDestroyed() && inputApi.isAttached()) {
+        await inputApi.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => undefined)
+      }
     }
     this.check(owner, signal, agent)
     return { tab_id: tab.id, ...result }
@@ -1484,6 +1689,38 @@ export class ConversationBrowser {
     }
   }
 
+  private async waitForNavigation(page: Electron.WebContents, signal: AbortSignal, navigate: () => void): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', abort)
+        page.removeListener('did-finish-load', finish)
+        page.removeListener('did-navigate-in-page', inPage)
+        page.removeListener('did-fail-load', fail)
+      }
+      const finish = () => { cleanup(); resolve() }
+      const rejectNavigation = (message: string) => { cleanup(); reject(new Error(message)) }
+      const inPage = (_event: Electron.Event, _url: string, main: boolean) => { if (main) finish() }
+      const fail = (_event: Electron.Event, code: number, description: string, _url: string, main: boolean) => {
+        if (main && code !== -3) rejectNavigation(`${description} (${code})`)
+      }
+      const abort = () => {
+        rejectNavigation('浏览器操作已取消')
+        if (!page.isDestroyed()) page.stop()
+      }
+      const timer = setTimeout(() => rejectNavigation('等待页面导航超时'), 30000)
+      page.on('did-finish-load', finish)
+      page.on('did-navigate-in-page', inPage)
+      page.on('did-fail-load', fail)
+      signal.addEventListener('abort', abort, { once: true })
+      if (signal.aborted) return abort()
+      try { navigate() } catch (error) {
+        cleanup()
+        reject(error)
+      }
+    })
+  }
+
   private async settle(page: Electron.WebContents, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw new Error('浏览器操作已取消')
     if (!page.isLoadingMainFrame()) return
@@ -1507,15 +1744,12 @@ export class ConversationBrowser {
     page: Electron.WebContents,
     x: number,
     y: number,
-    button: 'none' | 'left' | 'right' | 'middle',
+    button: 'none' | MouseButton,
     buttons: number
   ): Promise<void> {
-    const debuggerApi = page.debugger
-    if (!debuggerApi.isAttached()) debuggerApi.attach('1.3')
-    await debuggerApi.sendCommand('Input.dispatchMouseEvent', {
+    await this.debuggerFor(page).sendCommand('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
-      x: Math.max(0, Math.min(10000, Math.round(x))),
-      y: Math.max(0, Math.min(10000, Math.round(y))),
+      ...this.point(x, y),
       button,
       buttons
     })
@@ -1525,16 +1759,13 @@ export class ConversationBrowser {
     page: Electron.WebContents,
     x: number,
     y: number,
-    button: 'left' | 'right' | 'middle',
+    button: MouseButton,
     clickCount: number
   ): Promise<void> {
-    const debuggerApi = page.debugger
-    if (!debuggerApi.isAttached()) debuggerApi.attach('1.3')
     const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4
-    await debuggerApi.sendCommand('Input.dispatchMouseEvent', {
+    await this.debuggerFor(page).sendCommand('Input.dispatchMouseEvent', {
       type: 'mousePressed',
-      x: Math.max(0, Math.min(10000, Math.round(x))),
-      y: Math.max(0, Math.min(10000, Math.round(y))),
+      ...this.point(x, y),
       button,
       buttons,
       clickCount
@@ -1545,15 +1776,12 @@ export class ConversationBrowser {
     page: Electron.WebContents,
     x: number,
     y: number,
-    button: 'left' | 'right' | 'middle',
+    button: MouseButton,
     clickCount: number
   ): Promise<void> {
-    const debuggerApi = page.debugger
-    if (!debuggerApi.isAttached()) debuggerApi.attach('1.3')
-    await debuggerApi.sendCommand('Input.dispatchMouseEvent', {
+    await this.debuggerFor(page).sendCommand('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
-      x: Math.max(0, Math.min(10000, Math.round(x))),
-      y: Math.max(0, Math.min(10000, Math.round(y))),
+      ...this.point(x, y),
       button,
       buttons: 0,
       clickCount
@@ -1571,63 +1799,103 @@ export class ConversationBrowser {
     await this.dispatchMouseUp(page, x, y, button, clickCount)
   }
 
-  private async input(page: Electron.WebContents, command: BrowserCommand): Promise<void> {
+  private debuggerFor(page: Electron.WebContents): Electron.Debugger {
     const debuggerApi = page.debugger
     if (!debuggerApi.isAttached()) debuggerApi.attach('1.3')
-    if (command.action === 'press') {
-      const { key, modifiers, editingCommand } = resolveKeySpec(command.key || '', command.modifiers)
-      await debuggerApi.sendCommand('Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key: key.key,
-        code: key.code,
-        windowsVirtualKeyCode: key.keyCode,
-        ...(modifiers ? { modifiers } : {}),
-        ...(key.text ? { text: key.text, unmodifiedText: key.text } : {}),
-        ...(editingCommand ? { commands: [editingCommand] } : {})
-      })
-      await debuggerApi.sendCommand('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: key.key,
-        code: key.code,
-        windowsVirtualKeyCode: key.keyCode,
-        ...(modifiers ? { modifiers } : {})
-      })
-    } else {
-      const x = command.x ?? 100
-      const y = command.y ?? 100
-      if (![x, y].every(value => Number.isFinite(value) && value >= 0 && value <= 10000)) {
-        throw new Error('Invalid browser coordinates')
+    return debuggerApi
+  }
+
+  private interpolate(start: BrowserPoint, end: BrowserPoint, fraction: number): BrowserPoint {
+    return this.point(start.x + (end.x - start.x) * fraction, start.y + (end.y - start.y) * fraction)
+  }
+
+  private async drag(
+    page: Electron.WebContents, start: BrowserPoint, end: BrowserPoint, steps: number,
+    check: () => void, render: (point: BrowserPoint) => Promise<void>
+  ): Promise<void> {
+    const api = this.debuggerFor(page)
+    let data: unknown
+    let pressed = false
+    let finished = false
+    let point = start
+    const intercept = (_event: Electron.Event, method: string, params: { data?: unknown }) => {
+      if (method === 'Input.dragIntercepted') data = params.data
+    }
+    api.on('message', intercept)
+    try {
+      // Keep the HTML drag in Chromium, including its real DataTransfer. Do not
+      // let it start a desktop drag loop or replay it as synthetic DOM events.
+      await api.sendCommand('Input.setInterceptDrags', { enabled: true })
+      check()
+      await this.dispatchMouseDown(page, start.x, start.y, 'left', 1)
+      pressed = true
+      let entered = false
+      for (let i = 1; i <= steps; i++) {
+        await delay(14)
+        check()
+        point = this.interpolate(start, end, i / steps)
+        if (!data) await this.dispatchMouseMove(page, point.x, point.y, 'left', 1)
+        if (data) {
+          if (!entered) {
+            await api.sendCommand('Input.dispatchDragEvent', { type: 'dragEnter', ...point, data })
+            entered = true
+          }
+          await api.sendCommand('Input.dispatchDragEvent', { type: 'dragOver', ...point, data })
+        }
+        await render(point)
       }
-      if (command.action === 'scroll') {
-        const deltaY = Math.max(-3000, Math.min(3000, command.delta_y ?? 600))
-        await debuggerApi.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY })
-      } else {
-        await debuggerApi.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
-        await debuggerApi.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 })
+      check()
+      if (data) await api.sendCommand('Input.dispatchDragEvent', { type: 'drop', ...end, data })
+      await this.dispatchMouseUp(page, end.x, end.y, 'left', 1)
+      finished = true
+    } finally {
+      api.removeListener('message', intercept)
+      if (!page.isDestroyed() && api.isAttached()) {
+        if (data && !finished) await api.sendCommand('Input.dispatchDragEvent', { type: 'dragCancel', ...point, data }).catch(() => undefined)
+        if (pressed && !finished) {
+          await api.sendCommand('Input.dispatchMouseEvent', {
+            type: 'mouseReleased', x: -1, y: -1, button: 'left', buttons: 0, clickCount: 0
+          }).catch(() => undefined)
+        }
+        await api.sendCommand('Input.setInterceptDrags', { enabled: false }).catch(() => undefined)
       }
     }
   }
 
+  private async insertText(page: Electron.WebContents, text: string): Promise<void> {
+    if (text) await this.debuggerFor(page).sendCommand('Input.insertText', { text })
+  }
+
+  private async press(page: Electron.WebContents, rawKey: string, extraModifiers?: string[]): Promise<void> {
+    const api = this.debuggerFor(page)
+    const { key, modifiers, editingCommand } = resolveKeySpec(rawKey, extraModifiers)
+    const event = { key: key.key, code: key.code, windowsVirtualKeyCode: key.keyCode, modifiers }
+    await api.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown', ...event,
+      ...(key.text && !(modifiers & 7) ? { text: key.text, unmodifiedText: key.text } : {}),
+      ...(editingCommand ? { commands: [editingCommand] } : {})
+    })
+    await api.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...event })
+  }
+
   private closeTab(owner: BrowserSession, tab: Tab): void {
+    this.clearFavicon(tab)
     owner.tabs.delete(tab.id)
-    if (!this.window.isDestroyed()) {
-      try {
-        this.window.contentView.removeChildView(tab.view)
-      } catch {
-        // Ignore if view was attached to the remote backing window.
-      }
+    for (const request of this.requests.values()) {
+      if (request.tab === tab) request.controller.abort()
     }
-    if (this.remoteBackingWindow && !this.remoteBackingWindow.isDestroyed()) {
-      try {
-        this.remoteBackingWindow.contentView.removeChildView(tab.view)
-      } catch {
-        // Ignore if view was not attached here.
-      }
-    }
+    this.detachView(tab)
     tab.screencastKey = undefined
     const page = tab.view.webContents
     if (page && !page.isDestroyed()) page.close({ waitForBeforeUnload: false })
-    if (owner.activeTabId === tab.id) owner.activeTabId = [...owner.tabs.keys()].at(-1)
+    if (owner.selected[tab.presentation] === tab.id) {
+      owner.selected[tab.presentation] = [...owner.tabs.values()].findLast(item => item.presentation === tab.presentation)?.id
+    }
+    if (tab.presentation === 'window' && !owner.selected.window && owner.standalone) {
+      const { window } = owner.standalone
+      owner.standalone = undefined
+      if (!window.isDestroyed()) window.destroy()
+    }
     this.applyLayout()
     this.publish(owner)
   }

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { AcpStatus } from '../../../shared/acp'
+import { AntigravitySettings } from '../optional-acp'
 import {
   Activity,
   Archive,
@@ -178,7 +180,9 @@ const props = defineProps<{
   monoFontFamily?: string
   zoomFactor?: number
   showSessionStats: boolean
+  hideSessionStatsToggle?: boolean
   daemonConnected: boolean
+  acpStatus?: AcpStatus
   initialSection?: SettingsSection
   workspacePath?: string
   projects?: ProjectItem[]
@@ -196,8 +200,10 @@ const emit = defineEmits<{
   openWorkspacePage: [page: (typeof workspacePages)[number]['id'], returnSection: SettingsSection]
   runtimeChanged: []
   sshChanged: []
+  acpChanged: [status: AcpStatus]
 }>()
 
+const localAcpSettings = __SEEKCLAW_ENABLE_ACP__ && Boolean(window.seekclaw.acp)
 const section = ref<SettingsSection>('general')
 const loading = ref(false)
 const networkEnabled = ref(true)
@@ -1771,7 +1777,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <section class="settings-group">
+          <section v-if="!hideSessionStatsToggle" class="settings-group">
             <label class="provider-enabled-row">
               <span>
                 <strong>显示会话统计</strong>
@@ -1949,6 +1955,8 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="section === 'connections'">
+          <AntigravitySettings v-if="localAcpSettings && AntigravitySettings" :status="acpStatus" :connected="daemonConnected"
+            @change="emit('acpChanged', $event)" />
           <div class="settings-section-heading">
             <button type="button" class="secondary-button compact-button" @click="openAddSshDialog">
               <Plus :size="14" />

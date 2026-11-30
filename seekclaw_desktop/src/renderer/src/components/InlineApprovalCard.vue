@@ -28,10 +28,24 @@ const argsExpanded = ref(false)
 const denyInputRef = ref<HTMLInputElement | null>(null)
 
 const parsedArgs = computed(() => {
-  if (!props.approval) {
-    return { primaryTarget: '', formattedArgs: '', isShell: false, toolCategory: 'other' as const }
+  const approval = props.approval
+  if (!approval) return formatApprovalArguments('')
+
+  const args = formatApprovalArguments(approval.argumentsText, approval.summary)
+  if (!approval.acp) return args
+
+  const rawInput = approval.argumentsText.trim()
+  if (rawInput.startsWith('"')) {
+    try {
+      const text: unknown = JSON.parse(rawInput)
+      if (typeof text === 'string' && text.trim()) return { ...args, primaryTarget: text, formattedArgs: text }
+    } catch { /* Fall through to the supplied preview when the input is incomplete. */ }
   }
-  return formatApprovalArguments(props.approval.argumentsText, props.approval.summary)
+  // ACP can send a shortened title alongside raw input without a recognized target key.
+  if (rawInput && rawInput !== 'null' && args.formattedArgs !== '{}' && args.primaryTarget === approval.summary.trim()) {
+    return { ...args, primaryTarget: args.formattedArgs }
+  }
+  return args
 })
 
 const ruleDescriptor = computed(() => {
@@ -44,7 +58,27 @@ const previewText = computed(() => {
   return parsedArgs.value.primaryTarget || parsedArgs.value.formattedArgs || props.approval.toolName
 })
 
-const isLongArgs = computed(() => parsedArgs.value.formattedArgs.split('\n').length > 4 || parsedArgs.value.formattedArgs.length > 220)
+const approvalHeading = computed(() => {
+  if (props.approval?.background) return '子智能体请求批准'
+  if (props.approval?.acp && parsedArgs.value.isShell) return '请求批准执行命令'
+  return '请求批准执行工具'
+})
+
+const showToolName = computed(() => {
+  const approval = props.approval
+  if (!approval) return false
+  if (!approval.acp) return true
+  return !parsedArgs.value.isShell && !previewText.value.startsWith(approval.toolName)
+})
+
+const canExpandArgs = computed(() => {
+  const { formattedArgs } = parsedArgs.value
+  if (!formattedArgs) return false
+  if (props.approval?.acp) {
+    return formattedArgs !== '{}' && formattedArgs !== 'null' && formattedArgs !== previewText.value
+  }
+  return formattedArgs.split('\n').length > 4 || formattedArgs.length > 220
+})
 
 watch(() => props.approval?.approvalId, () => {
   denyMode.value = false
@@ -137,18 +171,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleWindowKeydown)
             <ShieldAlert v-else :size="14" aria-hidden="true" />
           </span>
           <strong class="inline-approval-title">
-            {{ approval.background ? '子智能体请求批准' : '请求批准执行工具' }}：<code>{{ approval.toolName }}</code>
+            {{ approvalHeading }}<template v-if="showToolName">：<code>{{ approval.toolName }}</code></template>
           </strong>
           <span v-if="approval.requiresNetwork" class="inline-approval-tag">需联网</span>
           <span v-if="approval.isMcp" class="inline-approval-tag">MCP</span>
+          <span v-if="approval.acp" class="inline-approval-tag">Antigravity</span>
           <span v-if="queueCount > 1" class="inline-approval-queue-count">
             还有 {{ queueCount - 1 }} 项待处理
           </span>
         </div>
         <button
-          v-if="isLongArgs && parsedArgs.formattedArgs"
+          v-if="canExpandArgs"
           type="button"
           class="inline-approval-expand"
+          :aria-expanded="argsExpanded"
           @click="argsExpanded = !argsExpanded"
         >
           <component :is="argsExpanded ? ChevronDown : ChevronRight" :size="13" />
@@ -202,6 +238,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleWindowKeydown)
         <div class="inline-approval-actions-right">
           <button
             type="button"
+            v-if="!approval.acp"
             class="inline-approval-btn secondary"
             :title="ruleDescriptor.buttonLabel"
             @click="allowSession"

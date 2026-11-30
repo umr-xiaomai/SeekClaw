@@ -4,6 +4,31 @@ export function browserPageScript(command: Record<string, unknown>, snapshotId: 
 }
 
 function pageCommand(command: Record<string, unknown>, snapshotId: string) {
+  if (command.action === 'favicon_links') {
+    return Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~=icon i][href]'), link => link.href)
+  }
+  if (command.action === 'favicon_png') {
+    // Decode untrusted raster data in the sandbox and only hand a tiny PNG to
+    // the app renderer. A raster signature check also excludes active SVG.
+    const bytes = Uint8Array.from(atob(String(command.bytes)), char => char.charCodeAt(0))
+    const header = String.fromCharCode(...bytes.subarray(0, 12))
+    const isRaster = header.startsWith('\x89PNG\r\n\x1a\n') || header.startsWith('\xff\xd8\xff') ||
+      header.startsWith('GIF87a') || header.startsWith('GIF89a') ||
+      (header.startsWith('RIFF') && header.endsWith('WEBP')) || header.startsWith('\x00\x00\x01\x00')
+    if (!isRaster) return null
+    return (async () => {
+      const bitmap = await createImageBitmap(new Blob([bytes]), { resizeWidth: 32, resizeHeight: 32 })
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = canvas.height = 32
+        canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
+        return canvas.toDataURL('image/png')
+      } finally {
+        bitmap.close()
+      }
+    })()
+  }
+
   const root = globalThis as typeof globalThis & { seekclawPage?: { snapshot: string; elements: Map<string, Element> } }
   const previous = root.seekclawPage
 
@@ -16,7 +41,7 @@ function pageCommand(command: Record<string, unknown>, snapshotId: string) {
     if (!matched) {
       throw new Error(`下拉框中找不到匹配选项: ${rawTarget}`)
     }
-    if (matched.disabled) {
+    if (matched.disabled || matched.closest('optgroup')?.disabled) {
       throw new Error(`目标选项已禁用: ${rawTarget}`)
     }
     element.focus({ preventScroll: true })
@@ -39,67 +64,51 @@ function pageCommand(command: Record<string, unknown>, snapshotId: string) {
 
   if (command.action === 'locate' && command.element_id) {
     const element = resolveElement(command.element_id)
-    element.scrollIntoView({ block: 'center', inline: 'center' })
+    if (command.scroll !== false) element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
     const rect = element.getBoundingClientRect()
-    const tag = element.tagName.toLowerCase()
-    const isSelect = element instanceof HTMLSelectElement
-    const isTextInput =
-      element instanceof HTMLInputElement
-      || element instanceof HTMLTextAreaElement
-      || (element instanceof HTMLElement && element.isContentEditable)
-    const draggable = element instanceof HTMLElement && element.draggable === true
-    return {
-      x: Math.round(rect.left + rect.width / 2),
-      y: Math.round(rect.top + rect.height / 2),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
-      tag,
-      isTextInput,
-      isSelect,
-      draggable
+    const left = Math.max(0, rect.left)
+    const right = Math.min(innerWidth, rect.right)
+    const top = Math.max(0, rect.top)
+    const bottom = Math.min(innerHeight, rect.bottom)
+    const x = Math.floor((left + right) / 2)
+    const y = Math.floor((top + bottom) / 2)
+    const hit = document.elementFromPoint(x, y)
+    if (right <= left || bottom <= top || !hit || (hit !== element && !element.contains(hit))) {
+      throw new Error('目标元素不可见或被遮挡，请重新读取页面')
     }
+    return { x, y }
   }
 
-  if (command.action === 'drag_html5' && command.element_id && command.target_element_id) {
-    const source = resolveElement(command.element_id)
-    const target = resolveElement(command.target_element_id)
-    const dataTransfer = new DataTransfer()
-    source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }))
-    target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer }))
-    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer }))
-    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }))
-    source.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer }))
-    return { action: 'drag_html5', ok: true }
-  }
-
-  if (command.element_id) {
+  if (command.element_id && (command.action === 'select_option' || command.action === 'fill')) {
     const element = resolveElement(command.element_id)
-    if (command.action === 'click') {
-      element.scrollIntoView({ block: 'center', inline: 'center' })
-      if (!(element instanceof HTMLElement)) throw new Error('该元素不能点击')
-      element.click()
-    } else if (command.action === 'select_option') {
-      if (!(element instanceof HTMLSelectElement)) throw new Error('请选择 <select> 下拉框元素')
-      element.scrollIntoView({ block: 'center', inline: 'center' })
+    if (element.matches(':disabled')) throw new Error('目标元素已禁用')
+    if (element instanceof HTMLSelectElement) {
+      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
       selectOption(element, String(command.value ?? command.text ?? ''))
-    } else if (command.action === 'fill') {
-      if (element instanceof HTMLSelectElement) {
-        element.scrollIntoView({ block: 'center', inline: 'center' })
-        selectOption(element, String(command.text ?? command.value ?? ''))
-      } else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-        if (element instanceof HTMLInputElement && element.type === 'file') throw new Error('不支持自动文件选择')
+    } else {
+      if (command.action === 'select_option') throw new Error('请选择 <select> 下拉框元素')
+      if (element instanceof HTMLInputElement && element.type === 'file') throw new Error('不支持自动文件选择')
+      if (element.matches('[readonly]')) throw new Error('目标元素为只读')
+      if (element instanceof HTMLInputElement && ['date', 'datetime-local', 'time', 'month', 'week', 'color', 'range'].includes(element.type)) {
+        element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
         element.focus({ preventScroll: true })
-        const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
-        Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(element, String(command.text ?? ''))
+        element.value = String(command.text ?? '')
         element.dispatchEvent(new Event('input', { bubbles: true }))
         element.dispatchEvent(new Event('change', { bubbles: true }))
-      } else if (element instanceof HTMLElement && element.isContentEditable) {
-        element.focus({ preventScroll: true })
-        element.textContent = String(command.text ?? '')
-        element.dispatchEvent(new Event('input', { bubbles: true }))
-      } else {
-        throw new Error('请选择输入框或下拉框')
+        return { action: 'fill' }
       }
+      const textInput = element instanceof HTMLInputElement &&
+        ['text', 'search', 'tel', 'url', 'email', 'password', 'number'].includes(element.type)
+      if (!textInput && !(element instanceof HTMLTextAreaElement) && !(element instanceof HTMLElement && element.isContentEditable)) {
+        throw new Error('请选择可编辑的输入框或下拉框')
+      }
+      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+      const editable = element as HTMLElement
+      editable.focus({ preventScroll: true })
+      if (document.activeElement !== element && !element.contains(document.activeElement)) {
+        throw new Error('无法聚焦目标输入框')
+      }
+      return { insertText: true }
     }
   }
   if (command.actionOnly) return { action: command.action }
@@ -121,9 +130,20 @@ function pageCommand(command: Record<string, unknown>, snapshotId: string) {
     elements.set(id, element)
     const tag = element.tagName.toLowerCase()
     const type = element.getAttribute('type') ?? ''
+    const role = element.getAttribute('role')
     const password = type === 'password'
-    const value = !password && (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)
+    const nativeCheckable = element instanceof HTMLInputElement && (element.type === 'checkbox' || element.type === 'radio')
+    const value = !password && (!nativeCheckable || element.hasAttribute('value')) &&
+      (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)
       ? ` value=${JSON.stringify(element.value.slice(0, 160))}` : ''
+    let checked = ''
+    if (nativeCheckable) {
+      const state = element.type === 'checkbox' && element.indeterminate ? 'mixed' : String(element.checked)
+      checked = ` checked=${state}`
+    } else if (role === 'checkbox') {
+      const state = element.getAttribute('aria-checked')
+      checked = ` checked=${state === 'true' || state === 'false' || state === 'mixed' ? state : 'unknown'}`
+    }
     let selectOptions = ''
     if (element instanceof HTMLSelectElement) {
       const opts = Array.from(element.options).slice(0, 15).map((opt) => {
@@ -132,7 +152,7 @@ function pageCommand(command: Record<string, unknown>, snapshotId: string) {
       })
       if (opts.length) selectOptions = ` options=${JSON.stringify(opts)}`
     }
-    lines.push('[' + id + '] ' + (element.getAttribute('role') || tag) + (type ? ':' + type : '') + ' ' + label(element) + value + selectOptions
+    lines.push('[' + id + '] ' + (role || tag) + (type ? ':' + type : '') + ' ' + label(element) + value + selectOptions + checked
       + (element.hasAttribute('disabled') ? ' [disabled]' : '')
       + (tag === 'iframe' ? ' [use screenshot coordinates for frame contents]' : ''))
   }

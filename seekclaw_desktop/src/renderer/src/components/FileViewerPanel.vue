@@ -1067,6 +1067,5 @@ onBeforeUnmount(() => {
   flex: none;
   font-size: 11.5px;
   color: var(--text-muted);
-  font-family: var(--font-mono);
 }
 </style>

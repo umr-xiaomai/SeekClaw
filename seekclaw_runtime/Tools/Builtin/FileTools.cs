@@ -19,7 +19,8 @@ public abstract class BuiltinTool(IPromptProvider prompts) : ITool
 
     /// <summary>Tool descriptions live in prompts/tool/&lt;name&gt;.txt (hot-reloadable).</summary>
     protected virtual string DescriptionKey => $"tool/{Name}";
-    public string Description => prompts.TryGet(DescriptionKey) ?? $"The {Name} tool.";
+    protected virtual string DefaultDescription => $"The {Name} tool.";
+    public virtual string Description => prompts.TryGet(DescriptionKey) ?? DefaultDescription;
 
     /// <summary>How long a mutating tool waits for the central file write lock before failing.</summary>
     protected static readonly TimeSpan FileWriteLockTimeout = TimeSpan.FromSeconds(30);

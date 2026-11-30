@@ -49,7 +49,7 @@
 .widget-editor small { font-size: 10px; color: var(--text-muted); line-height: 1.5; }
 .widget-editor-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(110px, .5fr); gap: 12px; }
 .widget-editor-actions { justify-content: flex-end; }
-.widget-format { padding: 2px 6px; color: var(--text-muted); font: 10px var(--font-mono); background: var(--surface-hover); border-radius: 5px; }
+.widget-format { padding: 2px 6px; color: var(--text-muted); font-size: 10px; background: var(--surface-hover); border-radius: 5px; }
 .schedule-widget { grid-column: 1 / -1; }
 .artifact-preview-panel { --workspace-panel-width: var(--artifact-panel-width, 560px); }
 .artifact-preview-panel.is-resizing,

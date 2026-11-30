@@ -195,6 +195,12 @@
   padding-inline-end: calc(8px + var(--dock-caption-padding));
 }
 
+/* Preview mode gives the dock the chat column. Respect the traffic-light lane
+   when the left sidebar is absent. */
+.app-body.sidebar-collapsed .conversation-browser-panel.is-expanded > .workspace-side-panel-header {
+  padding-inline-start: calc(12px + var(--window-caption-start));
+}
+
 /* Keep the previous dock mounted so its tabs, scroll position and inputs can
    resume as soon as the temporary image preview closes. */
 .workspace-content--image-preview > .workspace-dock:not(.image-preview-panel) {
@@ -203,6 +209,13 @@
 
 .workspace-content:has(> .workspace-dock:not(.side-panel-leave-active)) > .workspace-dock.side-panel-leave-active {
   visibility: hidden;
+}
+
+/* When opening the live browser, a fading dock must release its split space
+   immediately so the native viewport is measured at its final position. */
+.workspace-content:has(> .conversation-browser-panel:not(.is-suspended)) > .workspace-dock.side-panel-leave-active {
+  position: absolute;
+  inset-inline-end: 0;
 }
 
 /* Keep dock headers in their reserved caption space throughout the fade. */

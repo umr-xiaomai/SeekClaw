@@ -1,3 +1,4 @@
+import type { ConversationBrowserState } from '../../shared/browser'
 import type { ToolActivity } from './types'
 
 export interface BrowserResult {
@@ -33,4 +34,14 @@ export function browserResultFromTool(tool: ToolActivity): BrowserResult {
   const snapshot = Boolean(text || tabId || result.snapshot_id || elements.length)
   const typedText = tool.content?.flatMap(entry => typeof entry.text === 'string' ? [entry.text] : []).join('\n')
   return { title, url, text, elements, tabId, fallback: snapshot ? '' : (output || typedText || '') }
+}
+
+export function livePanelTarget(
+  state: ConversationBrowserState | null,
+  result: { tool: ToolActivity; sessionId?: string | null } | null
+): { state: ConversationBrowserState; tabId: string } | null {
+  if (!result || !state?.tabs.length || state.sessionId !== result.sessionId) return null
+  const { tabId } = browserResultFromTool(result.tool)
+  if (tabId && !state.tabs.some(tab => tab.id === tabId)) return null
+  return { state, tabId }
 }

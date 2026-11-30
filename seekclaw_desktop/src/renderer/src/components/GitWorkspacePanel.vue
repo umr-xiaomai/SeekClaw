@@ -1427,7 +1427,7 @@ onBeforeUnmount(() => {
 .tool-diff-file > summary::-webkit-details-marker { display: none; }
 .tool-diff-file[open] > summary { border-bottom: 1px solid var(--border); }
 .tool-diff-file[open] > summary > svg { transform: rotate(90deg); }
-.tool-diff-filename { flex: 1; min-width: 0; overflow: hidden; font: 11px/1.5 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.tool-diff-filename { flex: 1; min-width: 0; overflow: hidden; font-size: 11px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
 .tool-diff-counts { display: flex; flex: none; gap: 5px; font: 11px/1.5 var(--font-mono); }
 .tool-diff-code { overflow-x: auto; font: 11.5px/1.65 var(--font-mono); }
 .tool-diff-line { display: grid; grid-template-columns: 30px minmax(0, 1fr); width: max-content; min-width: 100%; color: var(--text-secondary); white-space: pre; }

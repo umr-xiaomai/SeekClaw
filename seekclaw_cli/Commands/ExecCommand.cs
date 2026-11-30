@@ -87,6 +87,7 @@ public static class ExecCommand
                 { throw new ArgumentException("Invalid --output-schema: " + ex.Message, ex); }
                 prompt += "\n\nReturn the final answer as JSON conforming to this JSON Schema. Do not wrap it in Markdown.\n" + schemaText;
             }
+            using var backendLease = await runtime.BackendGate.EnterNativeAsync(ct).ConfigureAwait(false);
             if (options.Model is { } requested)
             {
                 var model = runtime.Models.Resolve(requested) ?? throw new ArgumentException($"Unknown model: {requested}");

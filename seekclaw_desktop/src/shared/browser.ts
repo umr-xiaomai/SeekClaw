@@ -1,7 +1,10 @@
 import type { RemoteBrowserFrame, RemoteBrowserInput } from './web-server.js'
 
+export type BrowserPresentation = 'panel' | 'window'
+
 export interface BrowserCommand {
   action: string
+  presentation?: BrowserPresentation
   tab_id?: string
   url?: string
   snapshot_id?: string
@@ -54,11 +57,14 @@ export interface BrowserApprovalDecision {
 
 export interface BrowserTabState {
   id: string
+  presentation?: BrowserPresentation
   title: string
   url: string
   loading: boolean
   canGoBack: boolean
   canGoForward: boolean
+  agentControlled?: boolean
+  faviconUrl?: string
   error?: string
 }
 
@@ -69,12 +75,19 @@ export interface ConversationBrowserState {
   activeTabId?: string
   paused: boolean
   busy: boolean
+  /** Total across both presentations, even when tabs is filtered for a host. */
+  tabCount?: number
 }
 
 export interface BrowserPanelLayout {
   scope: string
   bounds: { x: number; y: number; width: number; height: number }
   visible: boolean
+}
+
+export type BrowserWindowApi = Pick<ConversationBrowserApi, 'command' | 'layout' | 'overlay' | 'onChanged'> & {
+  state(): Promise<ConversationBrowserState>
+  openLink(url: string): Promise<void>
 }
 
 export interface ConversationBrowserApi {

@@ -15,6 +15,7 @@ namespace SeekClaw.Runtime.Tools.Builtin;
 public sealed class CaptureScreenTool(IPromptProvider prompts) : BuiltinTool(prompts)
 {
     public override string Name => "capture_screen";
+    public override string Description => base.Description + " " + UiToolRouting.DesktopOnly;
     public override bool RequiresWorkspace => false;
     public override bool RequiresNetwork => false;
     public override bool RequiresVision => true;

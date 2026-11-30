@@ -15,6 +15,8 @@ import {
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { AppearanceTheme, AppInfo, DaemonMessage, DaemonState } from '../../shared/ipc'
+import { displaySessionTitle } from './session-title'
+import { acpModeChoices, decodeAcpSession, decodeAcpStatus, decodeAcpUsage, isAcpMode, resolveAcpMode, type AcpContextUsage, type AcpHistoryPreview, type AcpMode, type AcpSessionOptions, type AcpStatus } from '../../shared/acp'
 import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type UserQuestion } from '../../shared/user-questions'
 import AppTitleBar from './components/AppTitleBar.vue'
 import ActivityBar from './components/ActivityBar.vue'
@@ -22,6 +24,7 @@ import AboutDialog from './components/AboutDialog.vue'
 import ArchivedTasksDialog from './components/ArchivedTasksDialog.vue'
 import ScheduledTasksDialog from './components/ScheduledTasksDialog.vue'
 import Composer from './components/Composer.vue'
+import { useAcpQuota } from './optional-acp'
 import ComposerProjectSelector from './components/ComposerProjectSelector.vue'
 import ConfigAnomalyDialog from './components/ConfigAnomalyDialog.vue'
 import CreateProjectDialog from './components/CreateProjectDialog.vue'
@@ -50,6 +53,7 @@ import { SIDE_LINK_OPEN_REQUEST, type SideLinkOpenRequest } from './side-link-pr
 import { resolveMarkdownLinkTarget } from '../../shared/markdown-links'
 import { computeThreePaneLayout, DESKTOP_SIDEBAR_WIDTH, loadDesktopSidebarWidth } from './three-pane-layout'
 import ConversationToolbar from './components/ConversationToolbar.vue'
+import { livePanelTarget } from './browser-result'
 import type { BrowserApprovalDecision, BrowserApprovalRequest, ConversationBrowserState } from '../../shared/browser'
 import CustomizationPage from './components/CustomizationPage.vue'
 import EditMessageDialog from './components/EditMessageDialog.vue'
@@ -106,7 +110,7 @@ import {
   reloadThreadSession as reloadThreadSessionFromStore
 } from './session-sync'
 import { effectiveReasoningLevel, supportedReasoningLevels } from './model-reasoning'
-import { buildContextWindowView, findContextWindowCapacity, readContextUsage } from './context-window'
+import { buildContextWindowView, findContextWindowCapacity, readContextUsage, type ContextWindowView } from './context-window'
 import { createThreadActions } from './thread-actions'
 import { createDaemonEventHandler } from './daemon-event-handler'
 import type { ComposerCommandId } from './composer-triggers'
@@ -193,6 +197,7 @@ function handleSidebarResetWidth(): void {
 const aboutOpen = ref(false)
 const gitPanelOpen = ref(false)
 const browserPanelOpen = ref(false)
+const browserPanelExpanded = ref(false)
 const DEFAULT_BROWSER_PANEL_WIDTH = 520
 const MIN_BROWSER_PANEL_WIDTH = 320
 const MAX_BROWSER_PANEL_WIDTH = 1400
@@ -302,11 +307,16 @@ async function decideBrowserApproval(decision: BrowserApprovalDecision): Promise
   browserApprovalQueue.value = browserApprovalQueue.value.filter((item) => item.id !== decision.id)
   await window.seekclaw.browser.decideApproval?.(decision).catch(() => undefined)
 }
+function closeConversationBrowser(): void {
+  browserPanelOpen.value = false
+  browserPanelExpanded.value = false
+}
+
 function handleBrowserState(state: ConversationBrowserState): void {
   if (state.sessionId !== activeThread.value?.sessionId) return
   ++browserStateSequence
   browserState.value = state
-  if (!state.tabs.length && !state.busy) browserPanelOpen.value = false
+  if (!state.tabs.length && !state.busy) closeConversationBrowser()
 }
 
 function showConversationBrowser(state: ConversationBrowserState): void {
@@ -320,13 +330,22 @@ function openBrowserResult(tool: ToolActivity, sessionId: string | null | undefi
   browserResult.value = { tool, sessionId }
 }
 
-const resultBrowserState = computed(() => {
-  const state = browserState.value
-  return state?.sessionId === browserResult.value?.sessionId && state?.tabs.length ? state : null
-})
+const liveBrowserResult = computed(() => livePanelTarget(browserState.value, browserResult.value))
 
-function openLiveBrowserFromResult(): void {
-  if (resultBrowserState.value) showConversationBrowser(resultBrowserState.value)
+async function openLiveBrowserFromResult(): Promise<void> {
+  const live = liveBrowserResult.value
+  const result = browserResult.value
+  if (!live) return
+  let { state } = live
+  if (live.tabId && live.tabId !== state.activeTabId) {
+    try {
+      state = await window.seekclaw.browser.command(state.scope, { action: 'select', tab_id: live.tabId })
+    } catch {
+      return
+    }
+    if (result !== browserResult.value || state.activeTabId !== live.tabId) return
+  }
+  showConversationBrowser(state)
 }
 
 async function openConversationBrowser(): Promise<void> {
@@ -401,6 +420,62 @@ const storedTheme = localStorage.getItem('seekclaw-theme')
 const theme = ref<AppearanceTheme>(
   storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'system' ? storedTheme : 'system')
 const daemonState = ref<DaemonState>({ connected: false, endpoint: '' })
+const localAcp = __SEEKCLAW_ENABLE_ACP__ && Boolean(window.seekclaw.acp)
+const acpStatus = ref<AcpStatus>()
+const acpEnabled = computed(() => localAcp && acpStatus.value?.enabled === true)
+const acpSwitching = computed(() => localAcp && acpStatus.value?.switching === true)
+const acpPreflight = ref(false)
+const acpQuotaScope = computed(() => {
+  const status = acpStatus.value
+  if (!acpEnabled.value || !daemonState.value.connected || !status?.available || acpSwitching.value) return
+  return JSON.stringify([daemonState.value.endpoint, status.executablePath, status.resolvedExecutablePath, status.version])
+})
+const { snapshot: acpQuotaSnapshot, loading: acpQuotaLoading, error: acpQuotaError, updatedAt: acpQuotaUpdatedAt,
+  refresh: refreshAcpQuota, invalidate: invalidateAcpQuota } = useAcpQuota(() => acpQuotaScope.value)
+
+function applyAcpSettingsStatus(status: AcpStatus): void {
+  // Rechecking the CLI also invalidates data from a previous external sign-in.
+  const previousScope = acpQuotaScope.value
+  applyAcpStatus(status)
+  if (previousScope && previousScope === acpQuotaScope.value) invalidateAcpQuota()
+}
+const acpNotice = ref('')
+let acpStatusSequence = 0
+const acpUsage = reactive(new Map<string, AcpContextUsage>())
+const acpCapabilities = reactive(new Map<string, AcpSessionOptions>())
+// Undefined follows the session, null clears an override back to the CLI default.
+const acpSelections = reactive(new Map<string, {
+  mode?: AcpMode; model?: string | null; reasoning?: string | null; reasoningModelId?: string
+}>())
+const acpDiscoveredOptions = reactive(new Map<string, AcpSessionOptions>())
+const acpDiscoveryFailure = ref<{ key: string; message: string }>()
+let acpBackendRevision = 0
+
+function clearAcpOptions(): void {
+  acpBackendRevision++
+  acpDiscoveredOptions.clear()
+  acpDiscoveryFailure.value = undefined
+  acpCapabilities.clear()
+}
+
+function applyAcpStatus(status: AcpStatus): void {
+  acpStatusSequence++
+  if (status.enabled !== acpStatus.value?.enabled || status.available !== acpStatus.value?.available
+    || status.executablePath !== acpStatus.value?.executablePath
+    || status.resolvedExecutablePath !== acpStatus.value?.resolvedExecutablePath) clearAcpOptions()
+  acpStatus.value = status
+  acpNotice.value = ''
+}
+
+async function refreshAcpStatus(): Promise<void> {
+  if (!localAcp) return
+  const sequence = ++acpStatusSequence
+  try {
+    const response = await window.seekclaw.daemon.request('acp.status', undefined, { timeoutMs: 4_000 })
+    const status = decodeAcpStatus(response.details) ?? decodeAcpStatus(JSON.parse(response.data))
+    if (status && sequence === acpStatusSequence) applyAcpStatus(status)
+  } catch { /* Runtimes without ACP support retain the native composer. */ }
+}
 const reconnecting = ref(false)
 const reconnectAttempt = ref(0)
 const configAnomaly = ref<{
@@ -537,7 +612,7 @@ function resizeSubagentPanel(width: number): void {
 
 watch(activeThreadId, () => {
   selectedSubAgent.value = null
-  browserPanelOpen.value = false
+  closeConversationBrowser()
   browserResult.value = null
   artifactPreview.value = null
   if (toolDiff.value) closeGitPanel()
@@ -843,7 +918,7 @@ const composerCaption = computed(() => {
 const settingsThread = computed(() => threads.value.find((thread) => thread.id === taskSettingsThreadId.value))
 const settingsProject = computed(() => projects.value.find((project) => project.id === settingsThread.value?.projectId))
 const conversationTitle = computed(() =>
-  activeThread.value?.title || activeProject.value?.name || '任务')
+  (activeThread.value && displaySessionTitle(activeThread.value, acpEnabled.value)) || activeProject.value?.name || '任务')
 const conversationProjectName = computed(() => activeThread.value ? activeProject.value?.name : undefined)
 const conversationFullTitle = computed(() => conversationProjectName.value
   ? `${conversationProjectName.value} / ${conversationTitle.value}`
@@ -1274,6 +1349,7 @@ async function migrateImplicitDocumentsProject(): Promise<void> {
 }
 
 async function loadRuntimeState(): Promise<void> {
+  void refreshAcpStatus()
   const previousDefaultModel = defaultModel.value
   const selectionRevision = modelSelectionRevision
   try {
@@ -1372,6 +1448,7 @@ function handleDaemonState(state: DaemonState): void {
     return
   }
   pendingQuestions.value = []
+  pendingApprovals.value = pendingApprovals.value.filter((approval) => !approval.acp)
   if (conversationLoading.value) {
     conversationLoading.value = false
     conversationLoadError.value = '已与 SeekClaw Runtime 断开连接，正在尝试重连…'
@@ -1641,6 +1718,10 @@ const editMessagePatches = ref<Array<{ filePath: string; diff: string }>>([])
 const editMessageDialogOpen = ref(false)
 
 function onEditUserMessage(message: ChatMessage): void {
+  if (acpEnabled.value || acpSwitching.value) {
+    acpNotice.value = 'ACP 模式下无法编辑已发送的消息。'
+    return
+  }
   const thread = activeThread.value
   if (!thread || thread.archived) return
   if (thread.running || thread.queueDraining || pendingManualCompaction(thread.id)) {
@@ -1711,7 +1792,7 @@ async function handleEditConfirm(revertFiles: boolean): Promise<void> {
   const message = editingUserMessage.value
   const patches = editMessagePatches.value
   editMessageDialogOpen.value = false
-  if (!thread || !message) return
+  if (!thread || !message || acpEnabled.value || acpSwitching.value) return
 
   const promptIndex = thread.messages.findIndex((item) => item.id === message.id)
   if (promptIndex < 0) return
@@ -1935,6 +2016,10 @@ function continueAssistant(): void {
 }
 
 async function regenerateMessage(message: ChatMessage): Promise<void> {
+  if (acpEnabled.value || acpSwitching.value) {
+    acpNotice.value = 'ACP 模式下无法重新生成历史回复。'
+    return
+  }
   const thread = activeThread.value
   if (!thread || thread.running || thread.archived || !thread.sessionId || pendingManualCompaction(thread.id)) return
   const index = thread.messages.findIndex((item) => item.id === message.id)
@@ -1955,12 +2040,210 @@ async function regenerateMessage(message: ChatMessage): Promise<void> {
   await runMessageTurn(thread, promptMessage.content, promptMessage.images ?? [], promptMessage.files)
 }
 
+interface AcpTurnOptions {
+  acpMode: AcpMode
+  acpModel?: string
+  acpReasoning?: string
+  acpHistoryRevision?: string
+}
+
+function acpScopeKey(thread: ThreadItem, project?: ProjectItem): string {
+  return JSON.stringify([thread.id, thread.projectId, sessionScope(thread, project), thread.executionWorkspace])
+}
+
+function acpModelOptions(thread: ThreadItem, project?: ProjectItem): AcpSessionOptions | undefined {
+  const attached = acpCapabilities.get(thread.sessionId ?? '')
+  const discovered = acpDiscoveredOptions.get(acpScopeKey(thread, project))
+  if (!discovered) return attached
+  if (!attached) {
+    if (isUnstartedThread(thread)) return discovered
+    return { ...discovered, currentModelId: undefined, currentReasoningId: undefined }
+  }
+  return { ...attached, defaultModelId: attached.defaultModelId ?? discovered.defaultModelId }
+}
+
+function acpModelFor(thread: ThreadItem, options?: AcpSessionOptions): string | undefined {
+  const selected = acpSelections.get(thread.id)?.model
+  return selected === null ? options?.defaultModelId : selected ?? options?.currentModelId
+}
+
+function acpModelProbeKey(scopeKey: string, modelId: string): string {
+  return JSON.stringify([scopeKey, modelId])
+}
+
+function acpOptionsFor(thread: ThreadItem, project?: ProjectItem): AcpSessionOptions | undefined {
+  const base = acpModelOptions(thread, project)
+  if (!base) return
+  const modelId = acpModelFor(thread, base)
+  if (!modelId) return { ...base, reasoning: [], currentReasoningId: undefined, defaultReasoningId: undefined }
+  const scopeKey = acpScopeKey(thread, project)
+  const discovered = acpDiscoveredOptions.get(scopeKey)
+  const probed = acpDiscoveredOptions.get(acpModelProbeKey(scopeKey, modelId))
+  const modelDefaults = probed ?? (discovered?.currentModelId === modelId ? discovered : undefined)
+  const reasoning = base.currentModelId === modelId ? base : modelDefaults
+  const defaultReasoningId = modelDefaults?.currentReasoningId
+    ?? (modelId === base.defaultModelId ? base.defaultReasoningId : undefined)
+  return {
+    ...base,
+    reasoning: reasoning?.reasoning ?? [],
+    currentReasoningId: reasoning?.currentReasoningId,
+    defaultReasoningId
+  }
+}
+
+const activeAcpScope = computed(() => activeThread.value ? acpScopeKey(activeThread.value, activeProject.value) : '')
+const activeAcpCapabilities = computed(() => activeThread.value ? acpOptionsFor(activeThread.value, activeProject.value) : undefined)
+const acpDiscoveryRequest = computed(() => {
+  const thread = activeThread.value
+  const project = activeProject.value
+  if (!acpEnabled.value || !acpStatus.value?.available || acpSwitching.value || !daemonState.value.connected
+    || !thread || thread.archived || thread.running || acpPreflight.value || conversationLoading.value
+    || (thread.projectId && !project) || thread.sshConnectionId || project?.path.startsWith('ssh://')) return
+  const key = activeAcpScope.value
+  const params = { ...sessionScope(thread, project), ...(thread.sessionId ? { sessionId: thread.sessionId } : {}) }
+  const base = acpModelOptions(thread, project)
+  if (!base?.defaultModelId && !acpDiscoveredOptions.has(key)) return { key, params }
+  const modelId = acpModelFor(thread, base)
+  if (!modelId || base?.currentModelId === modelId || acpDiscoveredOptions.get(key)?.currentModelId === modelId) return
+  return { key: acpModelProbeKey(key, modelId), params: { ...params, acpModel: modelId }, modelId }
+})
+const acpDiscoveryError = computed(() => {
+  const key = acpDiscoveryRequest.value?.key ?? activeAcpScope.value
+  return acpDiscoveryFailure.value?.key === key ? acpDiscoveryFailure.value.message : undefined
+})
+
+watch(acpDiscoveryRequest, async (request, _, onCleanup) => {
+  if (!request || acpDiscoveredOptions.has(request.key)) return
+  acpDiscoveryFailure.value = undefined
+  let invalidated = false
+  const backendRevision = acpBackendRevision
+  onCleanup(() => { invalidated = true })
+  const acceptsResult = () => !invalidated && backendRevision === acpBackendRevision && acpDiscoveryRequest.value === request
+  try {
+    const response = await window.seekclaw.daemon.request('acp.options', request.params, { timeoutMs: 22_000 })
+    if (!acceptsResult()) return
+    const options = decodeAcpSession(response.details ?? JSON.parse(response.data))
+    if (request.modelId && request.modelId !== options.currentModelId)
+      throw new Error('未能读取所选模型的思考强度。')
+    acpDiscoveredOptions.set(request.key, options)
+    if (acpDiscoveredOptions.size > 16) acpDiscoveredOptions.delete(acpDiscoveredOptions.keys().next().value!)
+  } catch (error) {
+    if (!acceptsResult()) return
+    acpDiscoveryFailure.value = { key: request.key, message: error instanceof Error ? error.message : String(error) }
+  }
+}, { immediate: true })
+
+watch(() => daemonState.value.connected, (connected) => {
+  if (!connected) clearAcpOptions()
+})
+const acpContextWindow = computed<ContextWindowView>(() => {
+  const usage = acpUsage.get(activeThread.value?.sessionId ?? '')
+  const modelRef = activeAcpCapabilities.value?.currentModelId ?? ''
+  const turnScope = busy.value ? 'current' : 'recent'
+  if (!usage) return { modelRef, turnScope }
+  const remainingTokens = Math.max(0, usage.size - usage.used)
+  return {
+    modelRef, turnScope, capacity: usage.size, usedTokens: usage.used,
+    remainingTokens, remainingPercent: 100 * remainingTokens / usage.size
+  }
+})
+const activeAcpSelection = computed(() => acpSelections.get(activeThread.value?.id ?? ''))
+
+function changeAcpSelection(key: 'mode' | 'model' | 'reasoning', value: string): void {
+  const thread = activeThread.value
+  if (!acpEnabled.value || !thread || thread.running || thread.archived || activeQuestion.value
+    || acpPreflight.value || acpSwitching.value || conversationLoading.value || sessionTruncations.has(thread.id)) return
+  const selection = { ...acpSelections.get(thread.id) }
+  const options = activeAcpCapabilities.value
+  if (key === 'mode') {
+    if (!isAcpMode(value) || !acpModeChoices(options).some((choice) => choice.id === value)) return
+    selection.mode = value
+  }
+  if (key === 'model') {
+    if (acpModelFor(thread, options) !== value) {
+      selection.reasoning = undefined
+      selection.reasoningModelId = undefined
+    }
+    selection.model = value === options?.defaultModelId ? null : value
+  }
+  if (key === 'reasoning') {
+    if (!options?.reasoning.some((choice) => choice.id === value)) return
+    selection.reasoning = value === options.defaultReasoningId ? null : value
+    selection.reasoningModelId = acpModelFor(thread, options)
+  }
+  acpSelections.set(thread.id, selection)
+}
+
+async function prepareAcpTurn(thread: ThreadItem, project?: ProjectItem): Promise<AcpTurnOptions | undefined> {
+  if (!daemonState.value.connected) throw new Error('请先连接 SeekClaw Runtime。')
+  const sessionId = thread.sessionId
+  const scope = sessionScope(thread, project)
+  const scopeKey = acpScopeKey(thread, project)
+  const backendRevision = acpBackendRevision
+  let revision: string | undefined
+  if (sessionId) {
+    const response = await window.seekclaw.daemon.request('acp.historyPreview', { ...scope, sessionId }, { timeoutMs: 20_000 })
+    const preview = (typeof response.details?.required === 'boolean' ? response.details : JSON.parse(response.data)) as AcpHistoryPreview
+    if (!preview || typeof preview.required !== 'boolean') throw new Error('Runtime 返回了无效的历史预览。')
+    if (preview.required) {
+      if (typeof preview.text !== 'string' || !preview.text.trim() || typeof preview.revision !== 'string' || !preview.revision)
+        throw new Error('无法预览待发送给 Antigravity 的历史。')
+      if (!await confirmAction({
+        title: '将以下历史发送给 Antigravity？',
+        message: preview.text,
+        confirmLabel: '发送历史并继续'
+      })) return
+      revision = preview.revision
+    }
+  }
+  // Session or mode changes during the consent dialog invalidate the pending send.
+  if (thread !== activeThread.value || sessionId !== thread.sessionId || thread.archived || thread.running
+    || scopeKey !== activeAcpScope.value || backendRevision !== acpBackendRevision
+    || !acpEnabled.value || acpSwitching.value || !daemonState.value.connected) return
+  const selection = acpSelections.get(thread.id)
+  const capabilities = acpOptionsFor(thread, project)
+  // A loaded remote session may still have the old override. Restore the
+  // requested default when needed, and let a fresh session use its own default.
+  const model = selection?.model === null
+    ? capabilities?.defaultModelId || undefined : selection?.model
+  const selectedReasoning = selection?.reasoning === null ? capabilities?.defaultReasoningId : selection?.reasoning
+  const selectedModelId = acpModelFor(thread, capabilities)
+  const reasoning = selectedModelId && selection?.reasoningModelId === selectedModelId
+    && capabilities?.reasoning.some((choice) => choice.id === selectedReasoning) ? selectedReasoning : undefined
+  const fresh = isUnstartedThread(thread)
+  const mode = resolveAcpMode(capabilities, selection?.mode)
+  if (!mode) throw new Error('请选择一个可用的 Antigravity 执行模式。')
+  return {
+    acpMode: mode,
+    ...(model && (selection?.model !== null || !fresh) ? { acpModel: model } : {}),
+    ...(reasoning && (selection?.reasoning !== null || !fresh || (model && selection?.model !== null)) ? { acpReasoning: reasoning } : {}),
+    ...(revision ? { acpHistoryRevision: revision } : {})
+  }
+}
+
 async function sendMessage(content: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<void> {
   const thread = activeThread.value
   const project = thread ? projects.value.find((item) => item.id === thread.projectId) : undefined
   if (!thread || (thread.projectId && !project) || thread.archived || activeQuestion.value
     || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   if (!content.trim() && images.length === 0 && (!files || files.length === 0)) return
+  if (acpSwitching.value || acpPreflight.value) return
+  if (acpEnabled.value) {
+    if (thread.running || thread.queueDraining) return
+    acpNotice.value = ''
+    if (thread.sshConnectionId || project?.path.startsWith('ssh://')) {
+      acpNotice.value = 'Antigravity ACP 仅支持本机工作目录。'
+      return
+    }
+    acpPreflight.value = true
+    let options: AcpTurnOptions | undefined
+    try { options = await prepareAcpTurn(thread, project) }
+    catch (error) { acpNotice.value = error instanceof Error ? error.message : String(error) }
+    finally { acpPreflight.value = false }
+    if (!options) return
+    await runMessageTurn(thread, content, images, files, false, options)
+    return
+  }
   if (thread.running || thread.queueDraining) {
     thread.queuedMessages ??= []
     thread.queuedMessages.push({ id: makeId(), content, images, files, createdAt: Date.now() })
@@ -2060,7 +2343,7 @@ async function resolveToolApproval(payload: {
 
   await submitApprovalDecision(payload.approvalId, payload.approved, payload.reason)
 
-  if (payload.approved && payload.rememberSession && target) {
+  if (payload.approved && payload.rememberSession && target && !target.acp) {
     let rules = sessionApprovalRules.get(target.threadId)
     if (!rules) {
       rules = new Set<string>()
@@ -2071,7 +2354,7 @@ async function resolveToolApproval(payload: {
 
     // Auto-approve any other queued approvals in the same thread matching the new rule.
     const autoMatched = pendingApprovals.value.filter((item) =>
-      item.threadId === target.threadId && matchesSessionApprovalRule(rules, item)
+      item.threadId === target.threadId && !item.acp && matchesSessionApprovalRule(rules, item)
     )
     for (const item of autoMatched) {
       pendingApprovals.value = removePendingApprovalById(pendingApprovals.value, item.approvalId)
@@ -2101,6 +2384,7 @@ async function handleApprovalRequest(event: DaemonMessage): Promise<void> {
   const rawArguments = typeof event.details?.arguments === 'string' ? event.details.arguments : ''
   const requestRecord: PendingToolApproval = {
     approvalId,
+    acp: event.details?.backend === 'acp',
     callId: typeof event.details?.callId === 'string' ? event.details.callId : approvalId,
     sessionId: event.sessionId || thread?.sessionId,
     threadId: targetThreadId,
@@ -2118,7 +2402,7 @@ async function handleApprovalRequest(event: DaemonMessage): Promise<void> {
   }
 
   const rules = sessionApprovalRules.get(targetThreadId)
-  if (matchesSessionApprovalRule(rules, requestRecord)) {
+  if (!requestRecord.acp && matchesSessionApprovalRule(rules, requestRecord)) {
     await submitApprovalDecision(approvalId, true)
     return
   }
@@ -2133,12 +2417,14 @@ async function handleApprovalRequest(event: DaemonMessage): Promise<void> {
 }
 
 function scheduleQueuedDrain(thread: ThreadItem): void {
+  if (acpEnabled.value || acpSwitching.value) return
   if (!thread.running && !thread.queueDraining && !thread.archived && !pendingModelChanges.has(thread.id)
     && !sessionTruncations.has(thread.id) && !pendingManualCompaction(thread.id) && thread.queuedMessages?.length)
     void drainQueuedMessages(thread)
 }
 
 async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
+  if (acpEnabled.value || acpSwitching.value) return
   if (thread.running || thread.queueDraining || thread.archived || pendingModelChanges.has(thread.id)
     || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   const next = thread.queuedMessages?.shift()
@@ -2219,7 +2505,8 @@ async function runMessageTurn(
   content: string,
   images: ImageAttachment[],
   files?: FileAttachment[],
-  resumeGoal = false
+  resumeGoal = false,
+  acpOptions?: AcpTurnOptions
 ): Promise<void> {
   // A browser/worktree preparation can begin as a pending model change resolves.
   // Recheck both operations after every wait before claiming the first turn.
@@ -2231,10 +2518,20 @@ async function runMessageTurn(
   const project = projects.value.find((item) => item.id === thread.projectId)
   if ((thread.projectId && !project) || thread.archived || thread.running
     || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || (resumeGoal && !thread.sessionId)) return
+  if (acpSwitching.value || acpEnabled.value !== Boolean(acpOptions)) {
+    if (!resumeGoal && thread.id === activeThreadId.value) {
+      await nextTick()
+      if (thread.id === activeThreadId.value) composer.value?.restoreSubmittedDraft(content, images, files)
+    }
+    return
+  }
+  if (acpOptions && thread.id === activeThreadId.value) composer.value?.clearSubmittedDraft(thread.id)
   thread.contextBudgetNotice = undefined
   const { modelRef, reasoningLevel } = modelSettingsFor(thread)
-  thread.reasoningLevel = reasoningLevel
-  if (!thread.sessionId) thread.modelRef = modelRef
+  if (!acpOptions) {
+    thread.reasoningLevel = reasoningLevel
+    if (!thread.sessionId) thread.modelRef = modelRef
+  }
   const turnToken = makeId()
   const turnStartIndex = thread.messages.length
 
@@ -2251,7 +2548,8 @@ async function runMessageTurn(
   }
   thread.messages.push(userMessage, assistant)
   thread.updatedAt = Date.now()
-  if (!resumeGoal && (thread.titleSource === 'pending' || thread.titleSource === 'input'
+  if (acpOptions) thread.titleGenerating = false
+  if (!acpOptions && !resumeGoal && (thread.titleSource === 'pending' || thread.titleSource === 'input'
     || (turnStartIndex === 0 && thread.title === '新任务'))) {
     thread.titleSource = 'pending'
     thread.title = '未命名任务'
@@ -2264,6 +2562,7 @@ async function runMessageTurn(
   thread.assistantId = assistant.id
   thread.requestId = undefined
   let terminalAssistant = assistant
+  let backendMismatch = false
   autoFollowConversation.value = true
   await scrollToBottom(false, true)
 
@@ -2274,17 +2573,17 @@ async function runMessageTurn(
     if (!thread.sessionId) {
       const sessionResponse = await window.seekclaw.daemon.request('session.new', {
         ...scope,
-        modelRef,
-        reasoningLevel,
+        ...(acpOptions ? {} : { modelRef, reasoningLevel }),
         networkEnabled: thread.networkEnabled ?? true
       })
       thread.sessionId = sessionResponse.data
-      thread.modelRef = modelRef
+      if (!acpOptions) thread.modelRef = modelRef
       thread.sessionLoaded = true
       thread.hasStarted = false
       sessionCreated = true
     }
-    if (sessionCreated && thread.titleSource !== 'pending') {
+    const saveInitialTitle = acpOptions ? thread.titleSource === 'manual' : thread.titleSource !== 'pending'
+    if (sessionCreated && saveInitialTitle) {
       await window.seekclaw.daemon.request('session.update', {
         id: thread.sessionId,
         ...scope,
@@ -2296,7 +2595,9 @@ async function runMessageTurn(
       message: daemonPrompt,
       images: plainImages(images),
       sessionId: thread.sessionId,
-      supportsUserQuestions: true,
+      supportsUserQuestions: !acpOptions,
+      ...(localAcp ? { expectedBackend: acpOptions ? 'acp' : 'native' } : {}),
+      ...acpOptions,
       ...(resumeGoal ? { resumeGoal: true } : {}),
       ...scope
     }, { timeoutMs: CHAT_FIRST_EVENT_TIMEOUT_MS })
@@ -2316,6 +2617,9 @@ async function runMessageTurn(
     }
   } catch (error) {
     thread.titleGenerating = false
+    const detail = error instanceof Error ? error.message : String(error)
+    backendMismatch = localAcp && detail.includes('The selected conversation backend is ')
+    if (acpOptions) acpNotice.value = `Antigravity ACP 未完成本轮。${detail}`
     const requestId = error instanceof Error
       ? (error as Error & { requestId?: unknown }).requestId
       : undefined
@@ -2326,13 +2630,23 @@ async function runMessageTurn(
     terminalAssistant = failedAssistant
     failedAssistant.state = 'error'
     if (!failedAssistant.content && !failedAssistant.errorMessage) {
-      const detail = error instanceof Error ? error.message : String(error)
-      failedAssistant.errorMessage = resumeGoal ? `继续目标失败。${detail}` : `无法连接 SeekClaw Daemon: ${detail}`
+      failedAssistant.errorMessage = acpOptions ? `Antigravity ACP 未完成本轮。${detail}`
+        : resumeGoal ? `继续目标失败。${detail}` : `无法连接 SeekClaw Daemon: ${detail}`
     }
   } finally {
     // A terminal event may already have started the next queued turn. Do not let
     // this older request clear that newer turn's state.
     if (thread.activeTurnToken !== turnToken) return
+    if (acpOptions) {
+      thread.titleGenerating = false
+      if (thread.requestId !== undefined || terminalAssistant.state !== 'error') void refreshAcpQuota()
+    }
+    if (acpOptions && thread.sessionId) {
+      pendingApprovals.value = removeFinishedApprovals(pendingApprovals.value, {
+        sessionId: thread.sessionId,
+        requestId: thread.requestId
+      })
+    }
     if (thread.requestId !== undefined) {
       pendingQuestions.value = pendingQuestions.value.filter((question) =>
         question.turnId !== thread.requestId || question.sessionId !== thread.sessionId)
@@ -2362,6 +2676,11 @@ async function runMessageTurn(
       } catch { /* Session refresh will recover the persisted state on reconnect. */ }
     }
     if (thread.id === activeThreadId.value) {
+      if (terminalAssistant.state === 'error' && !resumeGoal && (acpOptions || backendMismatch)) {
+        // Preserve any new draft typed during the failed turn.
+        composer.value?.restoreSubmittedDraft(content, images, files)
+        void refreshAcpStatus()
+      }
       if (resumeGoal) void refreshActiveGoal(thread)
       await scrollToBottom()
     }
@@ -2588,7 +2907,44 @@ async function resumeActiveGoal(): Promise<void> {
   await runMessageTurn(thread, '', [], undefined, true)
 }
 
+watch([acpEnabled, acpSwitching], ([enabled, switching]) => {
+  if (!enabled && !switching) threads.value.forEach(scheduleQueuedDrain)
+})
+
 function handleDaemonMessage(event: DaemonMessage): void {
+  if (event.event === 'acp.changed') {
+    if (localAcp) {
+      const status = decodeAcpStatus(event.details)
+      if (status) applyAcpStatus(status)
+      else void refreshAcpStatus()
+    }
+    return
+  }
+  if (event.event === 'acp.usage') {
+    const usage = decodeAcpUsage(event.details)
+    if (localAcp && event.sessionId) {
+      if (usage) acpUsage.set(event.sessionId, usage)
+      else if (event.details?.used === null && event.details?.size === null) acpUsage.delete(event.sessionId)
+    }
+    return
+  }
+  if (event.event === 'acp.session') {
+    if (acpEnabled.value && !acpSwitching.value && event.sessionId && event.details) {
+      const options = decodeAcpSession(event.details)
+      const previous = acpCapabilities.get(event.sessionId)
+      acpCapabilities.set(event.sessionId, {
+        ...options,
+        defaultModelId: options.defaultModelId ?? previous?.defaultModelId,
+        defaultReasoningId: options.defaultReasoningId ?? previous?.defaultReasoningId
+      })
+      const thread = threads.value.find((item) => item.sessionId === event.sessionId)
+      const selection = thread && acpSelections.get(thread.id)
+      if (thread && selection?.mode && !acpModeChoices(options).some((choice) => choice.id === selection.mode)) {
+        acpSelections.set(thread.id, { ...selection, mode: undefined })
+      }
+    }
+    return
+  }
   if (event.event === 'goal.updated') {
     void goalSync.changed(event.sessionId)
     return
@@ -2817,6 +3173,10 @@ function addManualCompaction(thread: ThreadItem, status: 'running' | 'busy' | 'n
 }
 
 async function compactActiveSession(): Promise<void> {
+  if (acpEnabled.value || acpSwitching.value) {
+    acpNotice.value = 'Antigravity 管理上下文，ACP 模式下无法使用 /compact。'
+    return
+  }
   const thread = activeThread.value
   if (!thread || thread.archived || conversationLoading.value || composerModelChangePending.value
     || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || automaticCompaction.value) return
@@ -2887,6 +3247,8 @@ async function cancelActiveCompaction(): Promise<void> {
 }
 
 function handleComposerCommand(commandId: ComposerCommandId): void {
+  if ((acpEnabled.value || acpSwitching.value)
+    && (commandId === 'compact' || commandId === 'optimize' || commandId.startsWith('mode:'))) return
   switch (commandId) {
     case 'compact':
       void compactActiveSession()
@@ -2921,6 +3283,7 @@ function handleComposerCommand(commandId: ComposerCommandId): void {
 }
 
 async function optimizePrompt(text: string): Promise<string> {
+  if (acpEnabled.value || acpSwitching.value) throw new Error('ACP 模式下无法优化提示词。')
   if (!daemonState.value.connected) throw new Error('Runtime 未连接，无法优化提示词。')
   if (!activeModel.value) throw new Error('尚未配置模型，请先在设置中新建 Provider 和模型。')
   const params: Record<string, unknown> = { text }
@@ -2937,7 +3300,7 @@ function closeOtherPanelsForFileViewer(): void {
   ++browserOpenSequence
   imagePreview.value = null
   closeGitPanel()
-  browserPanelOpen.value = false
+  closeConversationBrowser()
   browserResult.value = null
   selectedSubAgent.value = null
   artifactPreview.value = null
@@ -3125,6 +3488,13 @@ function measureAppBodyWidth(): void {
   }
 }
 
+const visibleBrowserState = computed(() => {
+  const state = browserState.value
+  return activePage.value === 'main' && browserPanelOpen.value && state?.sessionId === activeThread.value?.sessionId
+    ? state : null
+})
+const browserOccupiesChat = computed(() => browserPanelExpanded.value && Boolean(visibleBrowserState.value) && !imagePreview.value)
+
 const activeRightPanelMeta = computed<{ preferred: number; min: number } | null>(() => {
   if (activePage.value !== 'main') return null
   if (imagePreview.value) {
@@ -3133,7 +3503,7 @@ const activeRightPanelMeta = computed<{ preferred: number; min: number } | null>
   if (activeSubAgent.value && activeThread.value?.sessionId) {
     return { preferred: subagentPanelWidth.value, min: MIN_SUBAGENT_PANEL_WIDTH }
   }
-  if (browserPanelOpen.value && browserState.value && browserState.value.sessionId === activeThread.value?.sessionId) {
+  if (visibleBrowserState.value) {
     return { preferred: browserPanelWidth.value, min: MIN_BROWSER_PANEL_WIDTH }
   }
   if (browserResult.value) {
@@ -3156,7 +3526,7 @@ const threePaneLayout = computed(() =>
     availableWidth: appBodyWidth.value,
     sidebarOpen: sidebarOpen.value,
     preferredSidebarWidth: sidebarWidth.value,
-    rightPanelOpen: Boolean(activeRightPanelMeta.value),
+    rightPanelOpen: Boolean(activeRightPanelMeta.value) && !browserOccupiesChat.value,
     preferredRightWidth: activeRightPanelMeta.value?.preferred ?? 0,
     minRightWidth: activeRightPanelMeta.value?.min ?? 300
   })
@@ -3164,10 +3534,13 @@ const threePaneLayout = computed(() =>
 
 const effectiveSidebarOpen = computed(() => sidebarOpen.value && !threePaneLayout.value.autoCollapseSidebar)
 const effectiveSidebarWidth = computed(() => threePaneLayout.value.sidebarWidth)
-const effectiveRightPanelWidth = computed(() => threePaneLayout.value.rightPanelWidth)
+const effectiveRightPanelWidth = computed(() => browserOccupiesChat.value
+  ? threePaneLayout.value.mainWidth
+  : threePaneLayout.value.rightPanelWidth)
 
 watch(activePage, () => {
   ++browserOpenSequence
+  browserPanelExpanded.value = false
   void nextTick(measureAppBodyWidth)
 })
 
@@ -3277,6 +3650,7 @@ watch(theme, applyTheme)
               :projects-ready="projectsReady"
               :threads="threads"
               :active-thread-id="activeThreadId"
+              :show-provisional-titles="acpEnabled"
               :is-manually-compacting="threadId => Boolean(pendingManualCompaction(threadId))"
               :width="effectiveSidebarWidth"
               @new-task="newTask"
@@ -3309,7 +3683,7 @@ watch(theme, applyTheme)
       </Transition>
 
       <div class="workspace-content" :class="{ 'workspace-content--image-preview': imagePreview }">
-        <main class="workspace-main" v-show="activePage === 'main'">
+        <main class="workspace-main" v-show="activePage === 'main' && !browserOccupiesChat">
           <header class="conversation-header">
             <button v-if="!effectiveSidebarOpen" ref="sidebarShowButton" class="icon-button shell-sidebar-show"
               type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false"
@@ -3322,7 +3696,7 @@ watch(theme, applyTheme)
                 <span class="conversation-title-project-name">{{ conversationProjectName }}</span>
                 <span class="conversation-title-separator" aria-hidden="true">/</span>
               </span>
-              <span v-if="activeThread?.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
+              <span v-if="!acpEnabled && activeThread?.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
               <strong v-else>{{ conversationTitle }}</strong>
             </div>
             <ConversationToolbar
@@ -3506,7 +3880,7 @@ watch(theme, applyTheme)
                     <Pencil :size="13" />
                   </button>
                   <button type="button" class="pending-message-action"
-                    :disabled="!activeThread.running || !activeThread.sessionId || !daemonState.connected"
+                    :disabled="acpEnabled || acpSwitching || !activeThread.running || !activeThread.sessionId || !daemonState.connected"
                     title="作为附加指导发送，不打断当前 AI 回合" @click="steerQueuedMessage(activeThread, queued)">
                     <CornerDownLeft :size="14" /> 引导
                   </button>
@@ -3518,7 +3892,7 @@ watch(theme, applyTheme)
               </div>
             </TransitionGroup>
 
-            <ConversationGoal v-if="activeGoal" :key="activeGoal.id" :goal="activeGoal" :running="busy"
+            <ConversationGoal v-if="activeGoal && !acpEnabled" :key="activeGoal.id" :goal="activeGoal" :running="busy"
               :disabled="goalActionPending || conversationLoading || !daemonState.connected || activeThread?.archived"
               @pause="pauseActiveGoal" @resume="resumeActiveGoal" />
             <TaskStepList :steps="fallbackTurnPlan" :running="activeThread?.running"
@@ -3536,18 +3910,23 @@ watch(theme, applyTheme)
               @cancel="stopTurn"
             />
             <Composer ref="composer" :busy="busy" :obscured="Boolean(activeQuestion)"
-              :disabled="!activeThread || activeThread.archived || conversationLoading || sessionTruncations.has(activeThread.id)"
-              :model-change-pending="composerModelChangePending"
+              :acp="acpEnabled" :acp-send-blocked="acpPreflight || acpSwitching"
+              :acp-capabilities="activeAcpCapabilities" :acp-selection="activeAcpSelection"
+              :acp-quota-scope="acpQuotaScope" :acp-quota-snapshot="acpQuotaSnapshot"
+              :acp-quota-loading="acpQuotaLoading" :acp-quota-error="acpQuotaError" :acp-quota-updated-at="acpQuotaUpdatedAt"
+              @change-acp-selection="changeAcpSelection" @refresh-acp-quota="refreshAcpQuota"
+              :disabled="acpPreflight || acpSwitching || !activeThread || activeThread.archived || conversationLoading || sessionTruncations.has(activeThread.id)"
+              :model-change-pending="!acpEnabled && composerModelChangePending"
               :disabled-placeholder="!activeThread ? '请选择或新建一个任务开始对话' : conversationLoading ? '正在加载会话…' : sessionTruncations.has(activeThread.id) ? '正在更新对话…' : '恢复任务后可继续对话'"
               :workspace-path="activeThread?.executionWorkspace || activeProject?.path"
               :has-active-session="Boolean(activeThread?.sessionId)"
               :compaction-stop="composerCompactionStop"
-              :model="activeModel" :context-window="composerContextWindow"
-              :models="composerModels" :model-labels="composerModelLabels" :mode="mode" :task-id="activeThread?.id" :supports-images="activeModelSupportsImages"
+              :model="activeModel" :context-window="acpEnabled ? acpContextWindow : composerContextWindow"
+              :models="composerModels" :model-labels="composerModelLabels" :mode="mode" :task-id="activeThread?.id" :supports-images="acpEnabled ? activeAcpCapabilities?.supportsImages !== false : activeModelSupportsImages"
               :reasoning-level="activeReasoningLevel" :reasoning-levels="activeModelReasoningLevels"
               :default-reasoning-level="activeDefaultReasoningLevel"
               :network-enabled="activeThread?.networkEnabled ?? true"
-              :optimize-prompt="optimizePrompt" @send="sendMessage" @stop="stopComposerWork" @change-model="changeModel"
+              :optimize-prompt="acpEnabled ? undefined : optimizePrompt" @send="sendMessage" @stop="stopComposerWork" @change-model="changeModel"
               @change-mode="changeMode" @change-reasoning-level="changeReasoningLevel"
               @change-network="changeNetwork" @command="handleComposerCommand">
               <template v-if="showComposerProjectSelector" #context>
@@ -3567,7 +3946,10 @@ watch(theme, applyTheme)
                 />
               </template>
             </Composer>
-            <p v-if="composerCaption" class="composer-caption">{{ composerCaption }}</p>
+            <p v-if="acpEnabled || acpSwitching" class="composer-caption" role="status">
+              {{ acpSwitching ? '正在切换对话后端…' : acpPreflight ? '正在确认发送内容…' : acpNotice || acpDiscoveryError || 'Antigravity ACP · 原生审批模式、目标、提示词优化和 /compact 不可用' }}
+            </p>
+            <p v-else-if="composerCaption" class="composer-caption">{{ composerCaption }}</p>
           </footer>
         </main>
 
@@ -3587,13 +3969,20 @@ watch(theme, applyTheme)
             @open-diff-preview="openDiffPreview"
           />
         </Transition>
-        <Transition name="side-panel">
-          <ConversationBrowserPanel v-if="activePage === 'main' && browserPanelOpen && browserState && browserState.sessionId === activeThread?.sessionId"
-            :state="browserState" :width="effectiveRightPanelWidth" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="resizeBrowserPanel" @close="browserPanelOpen = false" />
-        </Transition>
+        <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
+          :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat"
+          :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="resizeBrowserPanel"
+          @toggle-expand="browserPanelExpanded = !browserPanelExpanded" @close="closeConversationBrowser">
+          <template #leading>
+            <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"
+              type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false" @click="showSidebarFromToolbar">
+              <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
+            </button>
+          </template>
+        </ConversationBrowserPanel>
         <Transition name="side-panel">
           <BrowserResultPanel v-if="activePage === 'main' && browserResult"
-            :tool="browserResult.tool" :width="effectiveRightPanelWidth" :live-available="Boolean(resultBrowserState)"
+            :tool="browserResult.tool" :width="effectiveRightPanelWidth" :live-available="Boolean(liveBrowserResult)"
             @resize="resizeBrowserPanel" @close="browserResult = null" @open-live="openLiveBrowserFromResult" />
         </Transition>
         <ArtifactPreviewDialog v-if="activePage === 'main' && artifactPreview"
@@ -3639,7 +4028,8 @@ watch(theme, applyTheme)
       :font-family="fontFamily"
       :mono-font-family="monoFontFamily"
       :zoom-factor="zoomFactor"
-      :show-session-stats="showSessionStats"
+      :show-session-stats="showSessionStats" :hide-session-stats-toggle="acpEnabled"
+      :acp-status="acpStatus" @acp-changed="applyAcpSettingsStatus"
       :daemon-connected="daemonState.connected"
       :initial-section="activePage === 'settings' ? settingsSection : extensionsSection"
       :workspace-path="currentWorkspacePath"

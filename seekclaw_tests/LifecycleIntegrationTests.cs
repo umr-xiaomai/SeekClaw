@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
+using SeekClaw.Runtime.ComputerUse;
 using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Events;
@@ -22,6 +23,32 @@ public sealed class LifecycleIntegrationTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "seekclaw-lifecycle-tests", Guid.NewGuid().ToString("N"));
     public LifecycleIntegrationTests() => Directory.CreateDirectory(_root);
     public void Dispose() { try { Directory.Delete(_root, true); } catch (IOException) { } }
+
+    [Fact]
+    public async Task NativeDragRequiresApprovalThroughTheNormalAgentEntry()
+    {
+        const string args = """{"action":"drag","coordinate":[10,20],"to_coordinate":[30,40]}""";
+        var client = new ReadFileClient("computer", args);
+        await using var runtime = Runtime(client);
+        await using var driver = ComputerDriverFactory.CreateDriver(new ComputerUseConfig { Driver = "vision" });
+        using var registration = runtime.Tools.Register(new ComputerTool(runtime.Prompts, driver, new ComputerUseConfig()));
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        var approvals = new List<ToolApprovalRequest>();
+        runtime.Approvals.SetHandler((request, _) =>
+        {
+            approvals.Add(request);
+            return ValueTask.FromResult(ToolApprovalDecision.Deny("No host input authorized."));
+        });
+
+        await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Drag a control in the native desktop app", default);
+
+        var approval = Assert.Single(approvals);
+        Assert.Equal("computer", approval.ToolName);
+        Assert.True(approval.Mutating);
+        Assert.Equal("drag", JsonNode.Parse(approval.ArgumentsJson)!["action"]!.GetValue<string>());
+        var result = Assert.Single(session.Messages, message => message.Role == ChatRole.Tool);
+        Assert.Contains("No host input authorized.", result.Text);
+    }
 
     [Fact]
     public async Task ToolCompletion_PublishesTheSameMultilineOutputAsThePersistedResult()
@@ -300,7 +327,7 @@ public sealed class LifecycleIntegrationTests : IDisposable
         });
     }
 
-    private sealed class ReadFileClient(string toolName = "read_file") : ILlmClientFactory, ILlmClient
+    private sealed class ReadFileClient(string toolName = "read_file", string args = """{"path":"result.txt"}""") : ILlmClientFactory, ILlmClient
     {
         public string Kind => "openai";
         private int _calls;
@@ -309,7 +336,7 @@ public sealed class LifecycleIntegrationTests : IDisposable
         {
             await Task.Yield();
             yield return new LlmCompleted(Interlocked.Increment(ref _calls) == 1
-                ? new LlmCompletion { ToolCalls = [new ToolCallRequest("read-call", toolName, """{"path":"result.txt"}""")] }
+                ? new LlmCompletion { ToolCalls = [new ToolCallRequest("read-call", toolName, args)] }
                 : new LlmCompletion { Text = "done", FinishReason = "stop" });
         }
     }

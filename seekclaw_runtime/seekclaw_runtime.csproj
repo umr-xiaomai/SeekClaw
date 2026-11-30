@@ -10,6 +10,15 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <EnableAcp Condition="'$(EnableAcp)' == ''">true</EnableAcp>
+    <DefineConstants Condition="'$(EnableAcp)' == 'true'">$(DefineConstants);SEEKCLAW_ACP</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(EnableAcp)' != 'true'">
+    <Compile Remove="Acp/**/*.cs;Daemon/DaemonServer.Acp*.cs;Sessions/Acp*.cs;Sessions/SessionAcpBinding.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="seekclaw_tests" />
     <InternalsVisibleTo Include="seekclaw_cli_tests" />

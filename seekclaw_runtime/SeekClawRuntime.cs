@@ -59,6 +59,7 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
     public Agent Agent => _services.GetRequiredService<Agent>();
     public CommandSessionManager Commands => _services.GetRequiredService<CommandSessionManager>();
     public WorktreeManager Worktrees => _services.GetRequiredService<WorktreeManager>();
+    public ExecutionBackendGate BackendGate => _services.GetRequiredService<ExecutionBackendGate>();
     public SessionTurnCoordinator Turns => _services.GetRequiredService<SessionTurnCoordinator>();
     public SessionGoalStore Goals => _services.GetRequiredService<SessionGoalStore>();
     public ExecutionRecordStore ExecutionRecords => _services.GetRequiredService<ExecutionRecordStore>();
@@ -70,6 +71,7 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
     internal void ShareTaskServices(IServiceCollection services)
     {
         TaskServices.ShareWith(services);
+        services.AddSingleton(BackendGate);
         if (_services.GetService<Browser.IBrowserBridge>() is { } browser)
             services.AddSingleton(browser);
         services.AddSingleton<IConfigStore>(new TaskConfigStore(ConfigStore));
@@ -369,6 +371,11 @@ public static class RuntimeServiceCollectionExtensions
         services.AddSingleton<SessionGoalStore>();
         services.AddSingleton<SubAgentTaskManager>();
         services.AddSingleton<RuntimeTaskServices>();
+        services.AddSingleton(sp =>
+        {
+            var path = sp.GetRequiredService<SeekClawDatabase>().FilePath;
+            return path == SeekClawPaths.DatabaseFile ? ExecutionBackendGate.Shared : new ExecutionBackendGate(Path.GetDirectoryName(path)!);
+        });
         services.AddSingleton<WorktreeManager>();
         services.AddSingleton(sp => new SessionTurnCoordinator(Path.Combine(
             Path.GetDirectoryName(sp.GetRequiredService<SeekClawDatabase>().FilePath)!, "task-locks")));

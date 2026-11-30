@@ -26,7 +26,8 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
         CanScroll: true,
         IsNonIntrusive: false,
         PlatformName: PlatformName,
-        DriverDescription: "Windows native Win32 input injection, GDI+ capture, and control-tree inspection");
+        DriverDescription: "Windows native Win32 input injection, GDI+ capture, and control-tree inspection")
+    { CanDrag = OperatingSystem.IsWindows() };
 
     private static bool _dpiAwarenessInitialized;
     private static readonly object _dpiLock = new();
@@ -390,6 +391,119 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
             : ActionResult.Failed("Windows could not move the cursor to the requested point.", "move"), ct);
     }
 
+    public Task<ActionResult> DragAsync(DesktopDragRequest drag, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+            return Task.FromResult(ActionResult.Failed("Drag is only supported on Windows in WindowsDriver.", "drag"));
+
+        return Task.Run(() => DragWithinWindowAsync(drag, ct,
+            ReadPhysicalCursor, GetForegroundIdentity, GetDragHit,
+            point => Win32.MonitorFromPoint(new Win32.POINT { X = point.X, Y = point.Y }, 0) != IntPtr.Zero,
+            point => Win32.SetPhysicalCursorPos(point.X, point.Y),
+            () => (Win32.GetAsyncKeyState(Win32.VK_LBUTTON) & 0x8000) != 0,
+            flags => Win32.SendInput(1, [MouseInput(flags)], Marshal.SizeOf<Win32.INPUT>()) == 1,
+            ReadScreenMetrics), ct);
+    }
+
+    private static (int X, int Y)? ReadPhysicalCursor() =>
+        Win32.GetPhysicalCursorPos(out var cursor) ? (cursor.X, cursor.Y) : null;
+
+    private static DragHit? GetDragHit((int X, int Y) point)
+    {
+        var window = Win32.WindowFromPhysicalPoint(new Win32.POINT { X = point.X, Y = point.Y });
+        if (window == IntPtr.Zero) return null;
+        var hit = GetWindowIdentity(window);
+        var root = GetWindowIdentity(Win32.GetAncestor(window, Win32.GA_ROOT));
+        return hit is not null && root is not null ? new DragHit(hit, root) : null;
+    }
+
+    internal readonly record struct DragHit(string Window, string Root);
+
+    // Use the same state machine with simulated input in tests. Only this adapter touches Win32.
+    internal static async Task<ActionResult> DragWithinWindowAsync(DesktopDragRequest drag,
+        CancellationToken ct, Func<(int X, int Y)?> readCursor, Func<string?> readForeground,
+        Func<(int X, int Y), DragHit?> hitTest, Func<(int X, int Y), bool> onMonitor,
+        Func<(int X, int Y), bool> setCursor, Func<bool> leftButtonHeld, Func<uint, bool> sendMouse,
+        Func<ScreenMetrics?> readGeometry)
+    {
+        static ActionResult Fail(string message) => ActionResult.Failed(message, "drag");
+
+        ct.ThrowIfCancellationRequested();
+        var start = drag.Start;
+        var end = drag.Destination;
+        if (start == end) return Fail("Drag start and destination must differ.");
+        if (!onMonitor(start) || !onMonitor(end)) return Fail("Both drag endpoints must be on active Windows displays.");
+
+        var foreground = readForeground();
+        if ((drag.ForegroundIdentity is not null && drag.ForegroundIdentity != foreground)
+            || (drag.Geometry is not null && drag.Geometry != readGeometry()))
+            return Fail("The Windows foreground or display geometry changed since the screenshot. Take another screenshot.");
+        var source = hitTest(start);
+        if (foreground is null || source is null || source.Value.Root != foreground || hitTest(end)?.Root != foreground)
+            return Fail("Both drag endpoints must be in the same visible foreground Windows window.");
+
+        var dx = (double)end.X - start.X;
+        var dy = (double)end.Y - start.Y;
+        var steps = (int)Math.Clamp(Math.Ceiling(Math.Sqrt(dx * dx + dy * dy) / 24), 4, 24);
+        var path = new (int X, int Y)[steps];
+        for (var i = 0; i < path.Length; i++)
+        {
+            var fraction = (double)(i + 1) / steps;
+            path[i] = ((int)Math.Round(start.X + dx * fraction), (int)Math.Round(start.Y + dy * fraction));
+            if (!onMonitor(path[i])) return Fail("The drag path crosses a gap between active displays.");
+        }
+
+        ct.ThrowIfCancellationRequested();
+        if (leftButtonHeld()) return Fail("The Windows left mouse button is already held.");
+        if (!setCursor(start)) return Fail("Could not position the cursor at the drag start.");
+        await Task.Delay(30, ct).ConfigureAwait(false);
+        if ((drag.Geometry is not null && drag.Geometry != readGeometry())
+            || readCursor() != start || readForeground() != foreground || hitTest(start) != source || hitTest(end)?.Root != foreground)
+            return Fail("The cursor or Windows target changed before the drag.");
+        ct.ThrowIfCancellationRequested();
+        if (leftButtonHeld()) return Fail("The Windows left mouse button is already held.");
+        if (!sendMouse(Win32.MOUSEEVENTF_LEFTDOWN)) return Fail("Windows rejected the drag press.");
+
+        var released = false;
+        string? failure = null;
+        try
+        {
+            var previous = start;
+            foreach (var point in path)
+            {
+                await Task.Delay(15, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (readCursor() != previous || readForeground() != foreground || !onMonitor(point))
+                {
+                    failure = "The cursor, foreground window, or display changed during the drag.";
+                    break;
+                }
+                if (!setCursor(point) || readCursor() != point)
+                {
+                    failure = "Windows could not move the held cursor along the drag path.";
+                    break;
+                }
+                previous = point;
+            }
+            if (failure is null)
+            {
+                await Task.Delay(20, ct).ConfigureAwait(false);
+                if (readCursor() != end || readForeground() != foreground || hitTest(end)?.Root != foreground)
+                    failure = "The cursor or Windows drop target changed during the drag.";
+            }
+        }
+        finally
+        {
+            // Every accepted down gets a token-independent up, including after motion failures and cancellation.
+            // Retry one rejected release without moving the cursor or injecting another down.
+            released = sendMouse(Win32.MOUSEEVENTF_LEFTUP) || sendMouse(Win32.MOUSEEVENTF_LEFTUP);
+        }
+        ct.ThrowIfCancellationRequested();
+        if (!released) return Fail("Windows rejected the drag release and its cleanup retry.");
+        return failure is not null ? Fail(failure)
+            : ActionResult.Ok($"Dragged from ({start.X}, {start.Y}) to ({end.X}, {end.Y}).", "drag", end.X, end.Y);
+    }
+
     private static async Task<bool> SmoothMoveCursorAsync(int targetX, int targetY, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -744,6 +858,9 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
         public const uint INPUT_MOUSE = 0;
         public const uint INPUT_KEYBOARD = 1;
 
+        public const uint GA_ROOT = 2;
+        public const int VK_LBUTTON = 0x01;
+
         public const uint MOUSEEVENTF_MOVE = 0x0001;
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         public const uint MOUSEEVENTF_LEFTUP = 0x0004;
@@ -873,6 +990,15 @@ public sealed class WindowsDriver : IComputerDriver, IScreenCapture, IInputContr
 
         [DllImport("user32.dll")]
         public static extern IntPtr WindowFromPhysicalPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromPoint(POINT point, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);

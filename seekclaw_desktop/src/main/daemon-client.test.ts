@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createServer, type Server } from 'node:net'
 import { createInterface } from 'node:readline'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isLocalAcpEvent } from '../shared/acp.js'
 import type { DaemonMessage } from '../shared/ipc.js'
 import { DaemonClient } from './daemon-client.js'
 
@@ -73,8 +74,37 @@ describe('DaemonClient', () => {
       .rejects.toThrow('请求超时')
   })
 
-  it('cancels the timed-out chat request and exposes its request id', async () => {
-    const suffix = `${process.pid}-${Date.now()}-timeout-cancel`
+  it('keeps late ACP RPC results private after the request times out', async () => {
+    const suffix = `${process.pid}-${Date.now()}-private-acp`
+    const endpoint = process.platform === 'win32'
+      ? String.raw`\\.\pipe\seekclaw-test-${suffix}`
+      : join(tmpdir(), `seekclaw-test-${suffix}.sock`)
+    let sendResponse: () => void = () => { throw new Error('ACP request not received') }
+    const server = createServer((socket) => {
+      const input = createInterface({ input: socket })
+      input.once('line', line => {
+        const { id } = JSON.parse(line)
+        sendResponse = () => {
+          const data = JSON.stringify({ resolvedExecutablePath: '/local-only/agy' })
+          socket.write(`${JSON.stringify({ id, event: 'result', data })}\n`)
+        }
+      })
+    })
+    servers.push(server)
+    server.listen(endpoint)
+    await once(server, 'listening')
+    const client = new DaemonClient(endpoint)
+    clients.push(client)
+    const late = once(client, 'event')
+    await expect(client.request('acp.probe', {}, { timeoutMs: 100 })).rejects.toThrow('请求超时')
+    sendResponse()
+    const [event] = await late
+    expect(event.requestMethod).toBe('acp.probe')
+    expect(isLocalAcpEvent(event)).toBe(true)
+  })
+
+  it.each(['desktop', 'lan'] as const)('cancels timed-out %s chat with the original surface', async (clientSurface) => {
+    const suffix = `${process.pid}-${Date.now()}-timeout-cancel-${clientSurface}`
     const endpoint = process.platform === 'win32'
       ? String.raw`\\.\pipe\seekclaw-test-${suffix}`
       : join(tmpdir(), `seekclaw-test-${suffix}.sock`)
@@ -106,7 +136,7 @@ describe('DaemonClient', () => {
 
     const client = new DaemonClient(endpoint)
     clients.push(client)
-    const failure = await client.request('chat', { message: 'hello' }, { timeoutMs: 120 })
+    const failure = await client.request('chat', { message: 'hello', clientSurface }, { timeoutMs: 120 })
       .then(() => null, (error: unknown) => error as Error & { requestId?: number })
 
     expect(failure).toBeInstanceOf(Error)
@@ -116,7 +146,7 @@ describe('DaemonClient', () => {
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('cancel not received')), 1000))
     ])
     expect(cancel.method).toBe('agent.cancel')
-    expect(cancel.params?.requestId).toBe(1)
+    expect(cancel.params).toEqual({ requestId: 1, clientSurface })
   })
 
   it('keeps waiting for a request that produced an event before timeoutMs', async () => {

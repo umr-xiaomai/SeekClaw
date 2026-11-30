@@ -13,17 +13,28 @@ namespace SeekClaw.Runtime.Browser;
 public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) : BuiltinTool(prompts)
 {
     public override string Name => "browser";
+    public override string Description => base.Description + " " + PresentationPolicy + " " + UiToolRouting.NoBrowserFallback;
+    private const string PresentationPolicy = "Use open with presentation=panel (the default) for ordinary browsing, searches, and forms. Use presentation=window when the user requests a separate window, or when a larger viewport or a free conversation sidebar materially helps. Follow explicit user choice. After opening, use the returned tab_id for subsequent actions; tabs identifies each tab's presentation.";
+    protected override string DefaultDescription => """
+        The only tool for operating the SeekClaw Desktop browser, in the conversation panel or a separate window. It works within this conversation's own tabs and web viewport, without moving the system cursor. Use open(url), tabs, select, and navigate for HTTP(S) pages, including localhost. Use snapshot to inspect and target controls with the latest snapshot_id and element_id, and screenshot to verify the page visually. Use fill, select_option, press, click, scroll, and drag for page interaction. Use type(text) to insert text at the caret or replace the selection in the focused editor, including in an iframe. Screenshot coordinates are viewport CSS pixels. After navigation or a UI change, inspect the page again before using element IDs. Use request_permission or download only when the user authorized that task, and follow the Desktop approval dialog.
+        """;
+    public bool IsAvailable => bridge.IsAvailable;
     public override string StatusLabel => "Using conversation browser";
     public override bool RequiresWorkspace => false;
     public override bool RequiresNetwork => true;
     public override JsonObject ParameterSchema => ToolSchema.Object(
-        ("action", ToolSchema.String("open | tabs | select | navigate | snapshot | screenshot | click | right_click | double_click | hover | drag | fill | select_option | press | scroll | evaluate | console | network | request_permission | download | downloads | back | forward | reload | close"), true),
-        ("tab_id", ToolSchema.String("Tab ID returned by open/tabs. Omit for the current tab."), false),
+        ("action", ToolSchema.String("open | tabs | select | navigate | snapshot | screenshot | click | right_click | double_click | hover | drag | fill | type | select_option | press | scroll | evaluate | console | network | request_permission | download | downloads | back | forward | reload | close"), true),
+        ("presentation", new JsonObject
+        {
+            ["type"] = "string", ["enum"] = new JsonArray("panel", "window"),
+            ["description"] = "Only for open. panel (default) uses the conversation sidebar; window opens or reuses a separate window for this conversation."
+        }, false),
+        ("tab_id", ToolSchema.String("Tab ID returned by open/tabs. Pass it to keep working on the same tab across both presentations."), false),
         ("url", ToolSchema.String("HTTP(S) URL for open, navigate, or download; localhost development servers are supported."), false),
         ("snapshot_id", ToolSchema.String("Latest snapshot ID, required for element actions."), false),
         ("element_id", ToolSchema.String("Element ID from the latest snapshot for click/right_click/double_click/hover/fill/select_option/drag source."), false),
         ("target_element_id", ToolSchema.String("Target element ID from the latest snapshot for drag drop destination."), false),
-        ("text", ToolSchema.String("Exact text to fill into an input/textarea, or option text for select."), false),
+        ("text", ToolSchema.String("Exact text for fill or type, or option text for fill on a select. Type inserts into the focused editor without element_id, snapshot_id, or system clipboard access."), false),
         ("value", ToolSchema.String("Option value or visible label for select_option."), false),
         ("key", ToolSchema.String("Key or shortcut combo, e.g. Enter, Tab, Ctrl+A, Ctrl+C, Ctrl+Shift+Z, Alt+ArrowLeft, F5."), false),
         ("modifiers", ToolSchema.Array("Optional modifier keys: Ctrl | Shift | Alt | Meta.", ToolSchema.String("Modifier name.")), false),
@@ -54,20 +65,33 @@ public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) 
 
     public override async Task<ToolResult> ExecuteAsync(JsonObject args, ToolContext context, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(context.SessionId)) return ToolResult.Fail("The browser requires a conversation.");
-        if (!context.NetworkEnabled) return ToolResult.Fail("Network access is disabled for this conversation.");
+        if (string.IsNullOrWhiteSpace(context.SessionId)) return Fail("The browser requires a conversation.");
+        if (!context.NetworkEnabled) return Fail("Network access is disabled for this conversation.");
+        if (!IsAvailable) return Fail("Open or reconnect SeekClaw Desktop to use the conversation browser.");
         var mode = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
         var actionName = args["action"]?.GetValue<string>();
-        if (mode.IsReadOnly() && actionName is "click" or "right_click" or "double_click" or "drag" or "fill" or "select_option" or "press" or "evaluate" or "download")
-            return ToolResult.Fail("Interactive browser actions are disabled in plan/read-only mode.");
+        if (args.ContainsKey("presentation") && (actionName != "open" || args["presentation"] is not JsonValue presentation ||
+            !presentation.TryGetValue<string>(out var host) || host is not ("panel" or "window")))
+            return Fail("presentation is only supported for open and must be panel or window.");
+        if (mode.IsReadOnly() && actionName is "click" or "right_click" or "double_click" or "drag" or "fill" or "type" or "select_option" or "press" or "evaluate" or "download")
+            return Fail("Interactive browser actions are disabled in plan/read-only mode.");
         var scope = Scope((context.SessionWorkspace ?? context.Workspace).Root, context.SessionId);
-        var result = await bridge.ExecuteAsync(scope, context.SessionId, args, ct).ConfigureAwait(false);
-        if (result["error"]?.GetValue<string>() is { } error) return ToolResult.Fail(error);
+        JsonObject result;
+        try
+        {
+            result = await bridge.ExecuteAsync(scope, context.SessionId, args, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException)
+        {
+            ct.ThrowIfCancellationRequested();
+            return Fail(ex.Message);
+        }
+        if (result["error"]?.GetValue<string>() is { } error) return Fail(error);
         IReadOnlyList<ChatImageAttachment>? images = null;
         if (result.Remove("image", out var image) && image is JsonObject data)
         {
             var base64 = data["data"]?.GetValue<string>() ?? "";
-            if (base64.Length > 12 * 1024 * 1024) return ToolResult.Fail("Browser screenshot exceeds the size limit.");
+            if (base64.Length > 12 * 1024 * 1024) return Fail("Browser screenshot exceeds the size limit.");
             var bytes = Convert.FromBase64String(base64);
             images = [new ChatImageAttachment(Guid.NewGuid().ToString("N"), "browser.png", "image/png", base64, bytes.Length)];
         }
@@ -85,4 +109,6 @@ public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) 
             while (requests.Count > 1 && result.ToJsonString().Length > budget) requests.RemoveAt(0);
         return ToolResult.Ok(result.ToJsonString(), images, "Conversation browser", mutated: false);
     }
+
+    private static ToolResult Fail(string message) => ToolResult.Fail($"{message} {UiToolRouting.NoBrowserFallback}");
 }

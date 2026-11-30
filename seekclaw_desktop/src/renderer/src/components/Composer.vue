@@ -20,6 +20,10 @@ import { requestImagePreview } from '../image-preview'
 import ApprovalModeMenu from './ApprovalModeMenu.vue'
 import ModelReasoningMenu from './ModelReasoningMenu.vue'
 import ContextWindowPopover from './ContextWindowPopover.vue'
+import { AcpQuotaPopover } from '../optional-acp'
+import type { AcpQuotaSnapshot } from '@shared/acp-quota'
+import SelectMenu from './SelectMenu.vue'
+import { acpModeChoices, resolveAcpMode, type AcpChoice, type AcpMode, type AcpSessionOptions } from '../../../shared/acp'
 import type { ContextWindowView } from '../context-window'
 
 const props = defineProps<{
@@ -42,14 +46,52 @@ const props = defineProps<{
   defaultReasoningLevel?: ReasoningLevel
   supportsImages: boolean
   networkEnabled?: boolean
+  acp?: boolean
+  acpSendBlocked?: boolean
+  acpQuotaScope?: string
+  acpQuotaSnapshot?: AcpQuotaSnapshot
+  acpQuotaLoading?: boolean
+  acpQuotaError?: string
+  acpQuotaUpdatedAt?: number
+  acpCapabilities?: AcpSessionOptions
+  acpSelection?: { mode?: AcpMode; model?: string | null; reasoning?: string | null }
   optimizePrompt?: (text: string) => Promise<string>
 }>()
 
 const composerControlsDisabled = computed(() => props.disabled || props.modelChangePending)
+const acpOptionsDisabled = computed(() => composerControlsDisabled.value || props.obscured || props.busy || props.acpSendBlocked)
+const acpModeDescriptions: Record<AcpMode, string> = {
+  plan: '先分析并制定计划',
+  default: '按 Antigravity 的权限设置请求确认',
+  'accept-edits': '自动批准工作区内的文件编辑',
+  auto: '自动批准编辑与安全命令，不可逆操作仍需确认'
+}
+const acpModes = computed(() => acpModeChoices(props.acpCapabilities).map(({ id, name }) => ({
+  value: id, label: name, description: acpModeDescriptions[id]
+})))
+const acpMode = computed(() => resolveAcpMode(props.acpCapabilities, props.acpSelection?.mode))
+
+function acpOptions(choices: AcpChoice[], defaultId: string | undefined) {
+  return choices.map(({ id, name }) => ({ value: id, label: name, badge: id === defaultId ? '默认' : undefined }))
+}
+
+function effectiveAcpChoice(choices: ReturnType<typeof acpOptions>, selected: string | null | undefined,
+  current: string | undefined, fallback: string | undefined): string {
+  const id = selected === null ? fallback : selected ?? current
+  return choices.some((option) => option.value === id) ? id ?? '' : ''
+}
+
+const acpModels = computed(() => acpOptions(props.acpCapabilities?.models ?? [], props.acpCapabilities?.defaultModelId))
+const acpReasoning = computed(() => acpOptions(props.acpCapabilities?.reasoning ?? [], props.acpCapabilities?.defaultReasoningId))
+const acpModel = computed(() => effectiveAcpChoice(acpModels.value, props.acpSelection?.model,
+  props.acpCapabilities?.currentModelId, props.acpCapabilities?.defaultModelId))
+const acpModelLabel = computed(() => acpModels.value.find((option) => option.value === acpModel.value)?.label)
+const acpReasoningLevel = computed(() => effectiveAcpChoice(acpReasoning.value, props.acpSelection?.reasoning,
+  props.acpCapabilities?.currentReasoningId, props.acpCapabilities?.defaultReasoningId))
 const stopLabel = computed(() => props.compactionStop === 'cancelling' ? '正在取消压缩'
   : props.compactionStop === 'manual' ? '停止压缩' : '停止生成')
 const hasDraft = computed(() => Boolean(value.value.trim() || images.value.length || attachedFiles.value.length))
-const sendDisabled = computed(() => composerControlsDisabled.value || Boolean(props.compactionStop) || !isTypedCompactCommand(value.value) && (
+const sendDisabled = computed(() => (props.acp && (props.busy || props.acpSendBlocked)) || composerControlsDisabled.value || Boolean(props.compactionStop) || !isTypedCompactCommand(value.value) && (
   !hasDraft.value
   || (images.value.length > 0 && !props.supportsImages)
 ))
@@ -59,6 +101,8 @@ const emit = defineEmits<{
   stop: []
   changeModel: [model: string]
   changeMode: [mode: string]
+  refreshAcpQuota: []
+  changeAcpSelection: [key: 'mode' | 'model' | 'reasoning', value: string]
   changeReasoningLevel: [level: ReasoningLevel]
   changeNetwork: [enabled: boolean]
   command: [commandId: ComposerCommandId]
@@ -502,7 +546,7 @@ export type { ComposerDraft }
 
 function submit(): void {
   const message = value.value.trim()
-  if (composerControlsDisabled.value || props.compactionStop) return
+  if (composerControlsDisabled.value || props.compactionStop || (props.acp && (props.busy || props.acpSendBlocked))) return
   if (isTypedCompactCommand(message)) {
     submitCompactCommand()
     return
@@ -522,6 +566,8 @@ function submit(): void {
   }))
   const outgoingFiles = attachedFiles.value.map((file) => ({ ...file }))
   emit('send', message, outgoingImages, outgoingFiles)
+  // ACP preflight may require consent. Keep the draft until the caller confirms.
+  if (props.acp) return
   triggerMatch.value = null
   triggerDismissed.value = false
   if (props.taskId) clearTaskDraft(props.taskId)
@@ -547,7 +593,7 @@ const filteredCommands = computed<SlashCommandItem[]>(() => {
   return filterSlashCommands(triggerMatch.value.query, {
     hasProject: Boolean(props.workspacePath),
     hasActiveSession: Boolean(props.hasActiveSession)
-  })
+  }).filter((command) => !props.acp || (command.id !== 'compact' && command.id !== 'optimize' && !command.id.startsWith('mode:')))
 })
 
 const triggerItemsCount = computed(() => {
@@ -639,6 +685,10 @@ function selectMentionFile(item: WorkspaceFileItem): void {
 
 function submitCompactCommand(): void {
   if (composerControlsDisabled.value || props.compactionStop) return
+  if (props.acp) {
+    imageNotice.value = 'Antigravity 管理上下文，ACP 模式下无法使用 /compact。'
+    return
+  }
   value.value = removeCompactCommandToken(value.value)
   triggerMatch.value = null
   triggerDismissed.value = false
@@ -814,7 +864,22 @@ function clearDraft(taskId?: string): void {
   if (targetId) clearTaskDraft(targetId)
 }
 
-defineExpose({ focus, setValue, getValue, populate, clearDraft })
+function clearSubmittedDraft(taskId: string): void {
+  clearDraft(taskId)
+  if (props.taskId !== taskId) return
+  value.value = ''
+  images.value = []
+  attachedFiles.value = []
+  imageNotice.value = ''
+  triggerMatch.value = null
+  triggerDismissed.value = false
+}
+
+function restoreSubmittedDraft(text: string, nextImages: ImageAttachment[], nextFiles?: FileAttachment[]): void {
+  if (!hasDraft.value) populate(text, nextImages, nextFiles)
+}
+
+defineExpose({ focus, setValue, getValue, populate, clearDraft, clearSubmittedDraft, restoreSubmittedDraft })
 watch([value, () => props.obscured], resizeTextareaFallback, { flush: 'post' })
 
 let textareaResizeObserver: ResizeObserver | undefined
@@ -935,7 +1000,7 @@ watch(() => props.supportsImages, async (supported) => {
         :placeholder="disabled ? (disabledPlaceholder || '恢复任务后可继续对话') : '随心输入（支持 @ 引用文件，/ 快捷命令）'"
         aria-label="消息" @input="evaluateTriggers(true)" @click="evaluateTriggers(false)"
         @keydown="handleKeydown" @focusout="handleSlashMenuFocusOut" @paste="handlePaste" />
-      <div class="composer-toolbar">
+      <div class="composer-toolbar" :class="{ 'composer-toolbar-acp': acp }">
         <div class="composer-toolbar-left">
           <!-- + Action Button -->
           <button
@@ -954,7 +1019,20 @@ watch(() => props.supportsImages, async (supported) => {
           </button>
 
           <!-- Approval Mode Selector -->
+          <SelectMenu
+            v-if="acp"
+            :key="taskId"
+            class="acp-mode-menu"
+            variant="composer"
+            label="Antigravity 执行模式"
+            :model-value="acpMode ?? ''"
+            :options="acpModes"
+            :disabled="acpOptionsDisabled || !acpModes.length"
+            :menu-min-width="220"
+            @change="emit('changeAcpSelection', 'mode', $event)"
+          />
           <ApprovalModeMenu
+            v-else
             :model-value="mode"
             :disabled="composerControlsDisabled || obscured"
             @update:model-value="emit('changeMode', $event)"
@@ -964,7 +1042,7 @@ watch(() => props.supportsImages, async (supported) => {
           </div>
         </div>
 
-        <div class="composer-toolbar-right">
+        <div class="composer-toolbar-right" :class="{ 'composer-toolbar-right-acp': acp }">
           <button
             v-if="optimizePrompt"
             type="button"
@@ -979,15 +1057,58 @@ watch(() => props.supportsImages, async (supported) => {
             <Sparkles v-else :size="15" aria-hidden="true" />
           </button>
 
+          <template v-if="acp">
+            <SelectMenu
+              v-if="acpModels.length"
+              :key="`acp-model-${taskId}`"
+              class="acp-model-menu"
+              variant="composer"
+              label="Antigravity 模型"
+              :model-value="acpModel"
+              :title="acpModelLabel"
+              :options="acpModels"
+              :disabled="acpOptionsDisabled"
+              :menu-min-width="224"
+              :searchable="acpModels.length > 8"
+              @change="emit('changeAcpSelection', 'model', $event)"
+            />
+            <SelectMenu
+              v-if="acpReasoning.length"
+              :key="`acp-reasoning-${taskId}`"
+              class="acp-reasoning-menu"
+              variant="composer"
+              label="Antigravity 思考强度"
+              :model-value="acpReasoningLevel"
+              :options="acpReasoning"
+              :disabled="acpOptionsDisabled"
+              @change="emit('changeAcpSelection', 'reasoning', $event)"
+            />
+          </template>
+
+          <AcpQuotaPopover
+            v-if="acp && acpQuotaScope && AcpQuotaPopover"
+            :snapshot="acpQuotaSnapshot"
+            :selected-model-id="acpModel"
+            :selected-model-name="acpModelLabel"
+            :loading="acpQuotaLoading"
+            :error="acpQuotaError"
+            :updated-at="acpQuotaUpdatedAt"
+            :context-key="`${acpQuotaScope}:${taskId ?? ''}`"
+            :disabled="obscured || acpSendBlocked"
+            @refresh="emit('refreshAcpQuota')"
+          />
+
           <ContextWindowPopover
             v-if="contextWindow"
+            :acp="acp"
             :context="contextWindow"
             :context-key="taskId"
-            :disabled="obscured"
+            :disabled="obscured || (acp && acpSendBlocked)"
           />
 
           <!-- Unified Model & Reasoning Depth Menu -->
           <ModelReasoningMenu
+            v-if="!acp"
             :model="model"
             :models="models"
             :model-labels="modelLabels"
@@ -1004,7 +1125,7 @@ watch(() => props.supportsImages, async (supported) => {
 
           <!-- Send / Stop Button -->
           <button
-            v-if="compactionStop || (busy && !hasDraft)"
+            v-if="compactionStop || (busy && (acp || !hasDraft))"
             class="send-button active"
             type="button"
             :title="compactionStop ? stopLabel : '停止'"
@@ -1142,3 +1263,31 @@ watch(() => props.supportsImages, async (supported) => {
   </Teleport>
 
 </template>
+
+<style scoped>
+.composer-toolbar .composer-toolbar-right-acp {
+  max-width: max(185px, calc(100cqi - 150px));
+}
+
+.acp-mode-menu {
+  flex-shrink: 0;
+}
+
+.acp-model-menu {
+  max-width: 10rem;
+}
+
+.acp-reasoning-menu {
+  max-width: 6.5rem;
+}
+
+@container chat-composer (max-width: 335px) {
+  .composer-region .composer-toolbar-acp {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .composer-toolbar .composer-toolbar-right-acp {
+    max-width: 100%;
+  }
+}
+</style>

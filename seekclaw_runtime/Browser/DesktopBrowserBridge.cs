@@ -11,10 +11,11 @@ internal sealed class DesktopBrowserBridge(
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> _pending = new();
     private readonly CancellationTokenSource _disconnected = new();
     public bool Enabled { get; set; }
+    public bool IsAvailable => Enabled && !_disconnected.IsCancellationRequested;
 
     public async Task<JsonObject> ExecuteAsync(string scope, string sessionId, JsonObject command, CancellationToken ct)
     {
-        if (!Enabled) throw new InvalidOperationException("Open SeekClaw Desktop to use the conversation browser.");
+        if (!IsAvailable) throw new InvalidOperationException("Open SeekClaw Desktop to use the conversation browser.");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _disconnected.Token);
         lifetime.CancelAfter(timeout ?? TimeSpan.FromSeconds(45));
         var id = Guid.NewGuid().ToString("N");

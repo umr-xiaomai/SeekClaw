@@ -27,6 +27,7 @@ import ContextMenu from './ContextMenu.vue'
 import type { ContextMenuAnchor, ContextMenuEntry } from './context-menu'
 import logoUrl from '../../../../resources/logo.png?url'
 import type { ProjectItem, ThreadItem } from '../types'
+import { displaySessionTitle } from '../session-title'
 import { isSshWorkspacePath } from '../../../shared/ssh'
 import { useSidebarExpansion } from '../sidebar-expansion'
 import { DESKTOP_SIDEBAR_WIDTH } from '../three-pane-layout'
@@ -36,6 +37,7 @@ const props = withDefaults(defineProps<{
   projectsReady: boolean
   threads: ThreadItem[]
   activeThreadId: string
+  showProvisionalTitles?: boolean
   isManuallyCompacting?: (threadId: string) => boolean
   width?: number
 }>(), {
@@ -216,8 +218,16 @@ function isRealThread(thread: ThreadItem): boolean {
 function visibleThreads(projectId: string): ThreadItem[] {
   const filtered = props.threads
     .filter((thread) => thread.projectId === projectId && !thread.archived && isRealThread(thread))
-    .filter((thread) => !normalizedQuery.value || thread.title.toLocaleLowerCase().includes(normalizedQuery.value))
+    .filter((thread) => !normalizedQuery.value || displayTitle(thread).toLocaleLowerCase().includes(normalizedQuery.value))
   return sortThreads(filtered)
+}
+
+function displayTitle(thread: ThreadItem): string {
+  return displaySessionTitle(thread, props.showProvisionalTitles === true)
+}
+
+function showsTitleSkeleton(thread: ThreadItem): boolean {
+  return !props.showProvisionalTitles && thread.titleGenerating === true
 }
 
 function showsTaskRunningIndicator(thread: ThreadItem): boolean {
@@ -235,7 +245,7 @@ function createTask(projectId?: string): void {
 const visibleGlobalThreads = computed(() => {
   const filtered = props.threads
     .filter((thread) => !thread.projectId && !thread.archived && isRealThread(thread))
-    .filter((thread) => !normalizedQuery.value || thread.title.toLocaleLowerCase().includes(normalizedQuery.value))
+    .filter((thread) => !normalizedQuery.value || displayTitle(thread).toLocaleLowerCase().includes(normalizedQuery.value))
   return sortThreads(filtered)
 })
 
@@ -370,11 +380,11 @@ onBeforeUnmount(stopResize)
           <div v-for="thread in visibleGlobalThreads" :key="thread.id" class="thread-heading-row"
             :class="{ active: thread.id === activeThreadId, 'has-menu': menuKey === `thread:${thread.id}` }"
             @contextmenu.prevent="openContextMenu(`thread:${thread.id}`, $event)">
-            <button class="thread-row" :title="thread.titleGenerating ? '正在生成任务标题' : thread.title"
-              :aria-busy="thread.titleGenerating || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
+            <button class="thread-row" :title="showsTitleSkeleton(thread) ? '正在生成任务标题' : displayTitle(thread)"
+              :aria-busy="showsTitleSkeleton(thread) || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
               @click="emit('selectThread', thread.id)">
-              <span v-if="thread.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
-              <span v-else class="thread-row-title">{{ thread.title }}</span>
+              <span v-if="showsTitleSkeleton(thread)" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
+              <span v-else class="thread-row-title">{{ displayTitle(thread) }}</span>
               <LoaderCircle v-if="showsTaskRunningIndicator(thread)" class="thread-running-spinner" :size="15" aria-label="运行中" />
             </button>
             <div class="thread-row-actions">
@@ -444,11 +454,11 @@ onBeforeUnmount(stopResize)
                 <div v-for="thread in visibleThreads(project.id)" :key="thread.id" class="thread-heading-row"
                   :class="{ active: thread.id === activeThreadId, 'has-menu': menuKey === `thread:${thread.id}` }"
                   @contextmenu.prevent="openContextMenu(`thread:${thread.id}`, $event)">
-                  <button class="thread-row" :title="thread.titleGenerating ? '正在生成任务标题' : thread.title"
-                    :aria-busy="thread.titleGenerating || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
+                  <button class="thread-row" :title="showsTitleSkeleton(thread) ? '正在生成任务标题' : displayTitle(thread)"
+                    :aria-busy="showsTitleSkeleton(thread) || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
                     @click="emit('selectThread', thread.id)">
-                    <span v-if="thread.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
-                    <span v-else class="thread-row-title">{{ thread.title }}</span>
+                    <span v-if="showsTitleSkeleton(thread)" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
+                    <span v-else class="thread-row-title">{{ displayTitle(thread) }}</span>
                     <LoaderCircle v-if="showsTaskRunningIndicator(thread)" class="thread-running-spinner" :size="15" aria-label="运行中" />
                   </button>
                   <div class="thread-row-actions">

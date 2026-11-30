@@ -172,6 +172,129 @@ public sealed class ComputerUseTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ComputerTool_DragMapsBothEndpointsAndRefreshesTheFrame()
+    {
+        var metrics = new ScreenMetrics(1600, 1200, 800, 600, 2, -1600, -1200);
+        var driver = new MockWorkingDriver
+        {
+            SupportsForegroundIdentity = true, ForegroundIdentity = "window",
+            SupportsLiveCaptureGeometry = true, LiveGeometry = metrics,
+            NextCapture = new ScreenCapture([1], 800, 600, PhysicalWidth: 1600, PhysicalHeight: 1200,
+                ScaleFactor: 2, OriginX: -1600, OriginY: -1200),
+        };
+        await using var sandbox = new DriverFaultSandbox(driver);
+        var tool = new ComputerTool(new MockPromptProvider(), sandbox, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var capture = await tool.ExecuteAsync(new() { ["action"] = "screenshot" }, context, default);
+        var id = capture.StructuredContent!["screenshot"]!["observation_id"]!.GetValue<string>();
+        var drag = Drag(100, 150, 400, 300);
+        drag["observation_id"] = id;
+        drag["coordinate_space"] = "screenshot";
+        drag["auto_screenshot"] = true;
+
+        var result = await tool.ExecuteAsync(drag, context, default);
+
+        Assert.True(result.Success, result.Output);
+        Assert.Equal(new DesktopDragRequest((-1400, -900), (-800, -600), "window", metrics), Assert.Single(driver.Drags));
+        Assert.Single(result.Images!);
+        Assert.NotEqual(id, result.StructuredContent!["screenshot"]!["observation_id"]!.GetValue<string>());
+        Assert.False((await tool.ExecuteAsync(drag, context, default)).Success);
+        Assert.Single(driver.Drags);
+    }
+
+    [Theory]
+    [InlineData("foreign")]
+    [InlineData("geometry")]
+    [InlineData("foreground")]
+    [InlineData("destination_outside")]
+    [InlineData("destination_missing")]
+    [InlineData("start_outside")]
+    public async Task ComputerTool_RejectsInvalidDragBeforeDesktopInput(string invalid)
+    {
+        var driver = new MockWorkingDriver
+        {
+            SupportsForegroundIdentity = true, ForegroundIdentity = "window",
+            SupportsLiveCaptureGeometry = true, LiveGeometry = ScreenMetrics.Default,
+        };
+        var tool = new ComputerTool(new MockPromptProvider(), driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        var capture = await tool.ExecuteAsync(new() { ["action"] = "screenshot" }, context, default);
+        var drag = Drag(10, 20, 30, 40);
+        drag["observation_id"] = capture.StructuredContent!["screenshot"]!["observation_id"]!.GetValue<string>();
+        drag["coordinate_space"] = "screenshot";
+        switch (invalid)
+        {
+            case "foreign": context = CreateToolContext("other-session"); break;
+            case "geometry": driver.LiveGeometry = ScreenMetrics.Default with { PhysicalWidth = 2048 }; break;
+            case "foreground": driver.ForegroundIdentity = "other-window"; break;
+            case "destination_outside": drag["to_coordinate"] = new JsonArray(1920, 40); break;
+            case "destination_missing": drag.Remove("to_coordinate"); break;
+            case "start_outside": drag["coordinate"] = new JsonArray(-1, 0); break;
+        }
+        Assert.False((await tool.ExecuteAsync(drag, context, default)).Success);
+        Assert.Empty(driver.Drags);
+    }
+
+    [Fact]
+    public async Task ComputerTool_AbsoluteDragDoesNotClampSecondaryDisplayAndUnsupportedDriverDoesNotFallBack()
+    {
+        var driver = new MockWorkingDriver();
+        using var prompts = new FilePromptProvider([]);
+        var tool = new ComputerTool(prompts, driver, new() { ActionDelayMs = 0 });
+        var inspect = new ComputerInspectTool(prompts, driver);
+        Assert.StartsWith("Native desktop operations:", tool.Description);
+        Assert.StartsWith("Inspect the foreground desktop window", inspect.Description);
+
+        var toolPrompts = Directory.CreateDirectory(Path.Combine(_tempDir, "tool")).FullName;
+        File.WriteAllText(Path.Combine(toolPrompts, "computer.txt"), "Custom desktop operations.");
+        File.WriteAllText(Path.Combine(toolPrompts, "computer_inspect.txt"), "Custom desktop inspection.");
+        prompts.SetWorkspaceRoot(_tempDir);
+        Assert.StartsWith("Custom desktop operations.", tool.Description);
+        Assert.StartsWith("Custom desktop inspection.", inspect.Description);
+        Assert.Contains(UiToolRouting.DesktopOnly, tool.Description);
+        Assert.Contains(UiToolRouting.DesktopOnly, inspect.Description);
+        Assert.Contains("For drag", tool.Description);
+
+        var drag = Drag(-400, 120, -50, 180);
+        drag["coordinate_space"] = "screen";
+        Assert.True((await tool.ExecuteAsync(drag, CreateToolContext(), default)).Success);
+        Assert.Equal(new DesktopDragRequest((-400, 120), (-50, 180)), Assert.Single(driver.Drags));
+        Assert.Contains("drag", tool.ParameterSchema["properties"]!["action"]!["description"]!.GetValue<string>());
+
+        driver.SupportsDrag = false;
+        Assert.DoesNotContain("For drag", tool.Description);
+        Assert.DoesNotContain("drag", tool.ParameterSchema["properties"]!["action"]!["description"]!.GetValue<string>());
+        Assert.False((await tool.ExecuteAsync(drag, CreateToolContext(), default)).Success);
+        Assert.Single(driver.Drags);
+        Assert.Equal(0, driver.Clicks);
+    }
+
+    [Fact]
+    public async Task ComputerTool_DispatchesExistingDesktopInputAtTheNormalEntry()
+    {
+        var driver = new MockWorkingDriver();
+        var tool = new ComputerTool(new MockPromptProvider(), driver, new() { ActionDelayMs = 0 });
+        var context = CreateToolContext();
+        foreach (var args in new JsonObject[]
+        {
+            new() { ["action"] = "left_click", ["coordinate"] = new JsonArray(80, 20) },
+            new() { ["action"] = "type", ["text"] = "Example" },
+            new() { ["action"] = "key", ["text"] = "Ctrl+A" },
+            new() { ["action"] = "scroll", ["coordinate"] = new JsonArray(-80, 20), ["coordinate_space"] = "screen", ["delta_y"] = -120 },
+        })
+            Assert.True((await tool.ExecuteAsync(args, context, default)).Success);
+        Assert.Equal(1, driver.Clicks);
+        Assert.Equal("Example", driver.TypedText);
+        Assert.Equal("Ctrl+A", driver.SentKey);
+        Assert.Equal((-80, 20, 0, -120), driver.LastScroll);
+    }
+
+    private static JsonObject Drag(int x, int y, int toX, int toY) => new()
+    {
+        ["action"] = "drag", ["coordinate"] = new JsonArray(x, y), ["to_coordinate"] = new JsonArray(toX, toY),
+    };
+
+    [Fact]
     public async Task ComputerInspectTool_ReturnsFormattedHierarchy()
     {
         var prompts = new MockPromptProvider();
@@ -718,13 +841,18 @@ public sealed class ComputerUseTests : IAsyncDisposable
         public Action? OnInspect { get; set; }
         public Func<CancellationToken, Task<ActionResult>>? ClickOverride { get; set; }
         public int Clicks { get; private set; }
+        public bool SupportsDrag { get; set; } = true;
+        public List<DesktopDragRequest> Drags { get; } = [];
+        public string? TypedText { get; private set; }
+        public string? SentKey { get; private set; }
+        public (int X, int Y, int DeltaX, int DeltaY)? LastScroll { get; private set; }
         public int Disposals { get; private set; }
         public ScreenMetrics Metrics { get; set; } = ScreenMetrics.Default;
         public ScreenMetrics GetScreenMetrics() => Metrics;
         public ScreenMetrics? GetLiveCaptureGeometry() => LiveGeometry;
 
         public DriverCapabilities GetCapabilities() =>
-            new(true, true, true, true, true, false, PlatformName, "Working mock");
+            new(true, true, true, true, true, false, PlatformName, "Working mock") { CanDrag = SupportsDrag };
 
         public Task<ScreenCapture?> CaptureScreenAsync(int monitorIndex, CancellationToken ct) =>
             CaptureOverride?.Invoke(ct) ?? Task.FromResult(LastCapture = NextCapture);
@@ -751,14 +879,30 @@ public sealed class ComputerUseTests : IAsyncDisposable
         public Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct) =>
             Task.FromResult(ActionResult.Ok($"Moved to ({x}, {y})", "move", x, y));
 
-        public Task<ActionResult> TypeTextAsync(string text, CancellationToken ct) =>
-            Task.FromResult(ActionResult.Ok($"Typed {text}", "type", target: text));
+        public Task<ActionResult> DragAsync(DesktopDragRequest drag, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            Drags.Add(drag);
+            return Task.FromResult(ActionResult.Ok("Dragged", "drag"));
+        }
 
-        public Task<ActionResult> SendKeyAsync(string keyCombo, CancellationToken ct) =>
-            Task.FromResult(ActionResult.Ok($"Sent {keyCombo}", "key", target: keyCombo));
+        public Task<ActionResult> TypeTextAsync(string text, CancellationToken ct)
+        {
+            TypedText = text;
+            return Task.FromResult(ActionResult.Ok($"Typed {text}", "type", target: text));
+        }
 
-        public Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct) =>
-            Task.FromResult(ActionResult.Ok($"Scrolled {deltaY}", "scroll", x, y));
+        public Task<ActionResult> SendKeyAsync(string keyCombo, CancellationToken ct)
+        {
+            SentKey = keyCombo;
+            return Task.FromResult(ActionResult.Ok($"Sent {keyCombo}", "key", target: keyCombo));
+        }
+
+        public Task<ActionResult> ScrollAsync(int x, int y, int deltaX, int deltaY, CancellationToken ct)
+        {
+            LastScroll = (x, y, deltaX, deltaY);
+            return Task.FromResult(ActionResult.Ok($"Scrolled {deltaY}", "scroll", x, y));
+        }
 
         public Task<string?> GetActiveWindowIdentityAsync(CancellationToken ct) => Task.FromResult(ForegroundIdentity);
 

@@ -17,7 +17,7 @@ using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Tests;
 
-public sealed class DaemonServerTests : IAsyncDisposable
+public sealed partial class DaemonServerTests : IAsyncDisposable
 {
     private readonly string _tempDir = Path.Combine(
         Path.GetTempPath(), "seekclaw-daemon-tests", Guid.NewGuid().ToString("N"));

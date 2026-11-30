@@ -162,6 +162,9 @@ public sealed class DriverFaultSandbox : IComputerDriver, IScreenCapture, IInput
     public Task<ActionResult> ClickAsync(int x, int y, MouseButton button, int clickCount, CancellationToken ct) =>
         RunInputAsync("click", TimeSpan.FromSeconds(10), token => _inner.InputController.ClickAsync(x, y, button, clickCount, token), ct);
 
+    public Task<ActionResult> DragAsync(DesktopDragRequest drag, CancellationToken ct) =>
+        RunInputAsync("drag", TimeSpan.FromSeconds(10), token => _inner.InputController.DragAsync(drag, token), ct);
+
     public Task<ActionResult> MoveMouseAsync(int x, int y, CancellationToken ct) =>
         RunInputAsync("move", TimeSpan.FromSeconds(5), token => _inner.InputController.MoveMouseAsync(x, y, token), ct);
 

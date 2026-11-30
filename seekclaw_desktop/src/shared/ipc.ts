@@ -11,6 +11,9 @@ import type {
 export type { FilePreviewDirectoryEntry, FilePreviewPayload, OpenLinkResult }
 export type DaemonEventName =
   | 'session.title'
+  | 'acp.changed'
+  | 'acp.session'
+  | 'acp.usage'
   | 'browser.request'
   | 'browser.cancel'
   | 'provider_retry'
@@ -166,6 +169,12 @@ export interface WorkspaceFileItem {
 }
 
 export interface DesktopApi {
+  /** Available only from the primary local Electron window. */
+  acp?: {
+    selectPath(kind: 'file' | 'directory'): Promise<string | undefined>
+    install(): Promise<void>
+    openOfficialPage(page: 'login' | 'download'): Promise<void>
+  }
   browser: ConversationBrowserApi
   getAppInfo(): Promise<AppInfo>
   selectWorkspace(): Promise<string | null>

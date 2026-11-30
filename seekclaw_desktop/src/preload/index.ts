@@ -2,6 +2,12 @@ import { contextBridge, ipcRenderer, webUtils, webFrame } from 'electron'
 import { toIpcPayload } from '../shared/ipc.js'
 import type { DaemonMessage, DaemonState, DesktopApi } from '../shared/ipc.js'
 
+const createAcpApi = __SEEKCLAW_ENABLE_ACP__
+  ? import.meta.glob<() => NonNullable<DesktopApi['acp']>>(
+    './antigravity-ipc.ts', { eager: true, import: 'createAntigravityApi' }
+  )['./antigravity-ipc.ts']
+  : undefined
+
 const api: DesktopApi = {
   getAppInfo: () => ipcRenderer.invoke('app:info'),
   selectWorkspace: () => ipcRenderer.invoke('app:select-workspace'),
@@ -72,6 +78,7 @@ const api: DesktopApi = {
     },
     decideApproval: decision => ipcRenderer.invoke('browser:approval-decide', toIpcPayload(decision))
   },
+  ...(createAcpApi ? { acp: createAcpApi() } : {}),
   daemon: {
     connect: () => ipcRenderer.invoke('daemon:connect'),
     disconnect: () => ipcRenderer.invoke('daemon:disconnect'),

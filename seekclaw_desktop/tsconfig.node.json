@@ -8,9 +8,10 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
-    "types": ["node", "electron-vite/node"]
+    "types": ["node", "electron-vite/node", "vite/client"]
   },
   "include": [
+    "build-defines.ts",
     "electron.vite.config.ts",
     "src/main/**/*.ts",
     "src/preload/**/*.ts",

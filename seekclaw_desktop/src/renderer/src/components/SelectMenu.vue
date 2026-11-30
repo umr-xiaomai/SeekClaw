@@ -5,7 +5,9 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 interface SelectOption {
   value: string
   label: string
+  displayLabel?: string
   description?: string
+  badge?: string
   disabled?: boolean
 }
 
@@ -17,6 +19,7 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   menuMinWidth?: number
   searchable?: boolean
+  variant?: 'composer'
 }>(), {
   disabled: false,
   placeholder: '请选择',
@@ -44,6 +47,9 @@ const searchInput = ref<HTMLInputElement | null>(null)
 
 const selectedIndex = computed(() => props.options.findIndex((option) => option.value === props.modelValue))
 const selectedOption = computed(() => props.options[selectedIndex.value])
+const selectedLabel = computed(() => selectedOption.value?.displayLabel || selectedOption.value?.label || props.modelValue || props.placeholder)
+const selectedDescription = computed(() => selectedOption.value?.displayLabel
+  ? `${selectedOption.value.label} · ${selectedLabel.value}` : selectedLabel.value)
 
 // Options after applying the search query (only used when `searchable`).
 const visibleOptions = computed(() => {
@@ -265,13 +271,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="custom-select" :class="{ open, disabled }">
+  <div ref="root" class="custom-select" :class="{ open, disabled, 'custom-select-composer': variant === 'composer' }">
     <button ref="trigger" class="custom-select-trigger" type="button" :disabled="disabled" :aria-label="label"
+      :aria-description="variant === 'composer' ? selectedDescription : undefined"
+      :title="variant === 'composer' ? `${label} · ${selectedDescription}` : undefined"
       aria-haspopup="listbox" :aria-expanded="open" :aria-controls="listboxId" @click="toggle" @keydown="handleKeydown">
       <span class="custom-select-value" :class="{ placeholder: !selectedOption }">
-        {{ selectedOption?.label || modelValue || placeholder }}
+        {{ selectedLabel }}
       </span>
-      <ChevronDown class="custom-select-chevron" :size="15" />
+      <ChevronDown class="custom-select-chevron" :size="variant === 'composer' ? 12 : 15" aria-hidden="true" />
     </button>
 
     <Teleport to="body">
@@ -292,7 +300,10 @@ onBeforeUnmount(() => {
             :disabled="option.disabled" role="option" :aria-selected="option.value === modelValue" :data-index="index"
             @mouseenter="!option.disabled && (highlighted = index)" @click="select(option)">
             <span class="custom-select-option-copy">
-              <strong>{{ option.label }}</strong>
+              <span class="custom-select-option-label">
+                <strong>{{ option.label }}</strong>
+                <span v-if="option.badge" class="custom-select-option-badge">{{ option.badge }}</span>
+              </span>
               <small v-if="option.description">{{ option.description }}</small>
             </span>
             <Check v-if="option.value === modelValue" :size="16" />
@@ -340,6 +351,24 @@ onBeforeUnmount(() => {
 
 .custom-select-trigger:disabled {
   cursor: not-allowed;
+}
+
+.custom-select-composer .custom-select-trigger {
+  min-height: 29px;
+  gap: 4px;
+  padding: 3px 6px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm, 13px);
+  font-weight: 500;
+}
+
+.custom-select-composer .custom-select-trigger:hover:not(:disabled),
+.custom-select-composer.open .custom-select-trigger {
+  border-color: transparent;
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .custom-select-value {
@@ -429,6 +458,23 @@ onBeforeUnmount(() => {
 .custom-select-option-copy {
   min-width: 0;
   flex: 1;
+}
+
+.custom-select-option-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.custom-select-option-badge {
+  flex: 0 0 auto;
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: color-mix(in srgb, var(--text-muted) 10%, transparent);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 400;
 }
 
 .custom-select-option-copy strong,

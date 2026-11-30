@@ -1,20 +1,27 @@
 <script setup lang="ts">
+import BrowserTabIcon from './BrowserTabIcon.vue'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
-import { ArrowLeft, ArrowRight, CircleAlert, Globe2, LoaderCircle, Plus, RotateCw, Send, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { BrowserCommand, ConversationBrowserState } from '../../../shared/browser'
+import { ChevronLeft, ChevronRight, CircleAlert, ExternalLink, Globe2, Maximize2, Minimize2, Plus, RotateCw, Send, X } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { BrowserCommand, ConversationBrowserApi, ConversationBrowserState } from '../../../shared/browser'
 import type { RemoteBrowserFrame, RemoteBrowserInput } from '../../../shared/web-server'
 
 const props = withDefaults(defineProps<{
   state: ConversationBrowserState
   width?: number
   suspended?: boolean
+  expanded?: boolean
+  standalone?: boolean
+  browser?: Pick<ConversationBrowserApi, 'command' | 'layout' | 'overlay' | 'subscribeStream' | 'sendRemoteInput'>
+  openLink?: (url: string) => Promise<unknown>
 }>(), {
   width: 520,
-  suspended: false
+  suspended: false,
+  expanded: false
 })
 const emit = defineEmits<{
   close: []
+  toggleExpand: []
   changed: [state: ConversationBrowserState]
   resize: [width: number]
 }>()
@@ -25,9 +32,12 @@ const DEFAULT_PANEL_WIDTH = 520
 
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panelRef = computed(() => panelShell.value?.element)
+const tabStrip = ref<HTMLElement | null>(null)
 const viewport = ref<HTMLElement | null>(null)
 const remoteCanvas = ref<HTMLCanvasElement | null>(null)
-const isRemoteStream = computed(() => Boolean(window.seekclaw.browser.subscribeStream))
+const browser = props.browser ?? window.seekclaw.browser
+const openLink = props.openLink ?? window.seekclaw?.openLink
+const isRemoteStream = computed(() => Boolean(browser.subscribeStream))
 const remoteTextDraft = ref('')
 const address = ref('')
 const error = ref('')
@@ -37,6 +47,8 @@ let stopRemoteStream: (() => void) | null = null
 let streamResizeTimer: number | null = null
 let lastStreamKey = ''
 const tab = computed(() => props.state.tabs.find(tab => tab.id === props.state.activeTabId))
+const expandLabel = computed(() => props.expanded ? '还原浏览器分栏' : '放大会话浏览器')
+const externalUrl = computed(() => tab.value && /^https?:\/\//i.test(tab.value.url) ? tab.value.url : '')
 const activeError = computed(() => tab.value?.error || error.value || '')
 const panelStyle = computed(() => ({
   '--browser-panel-width': `${props.width}px`
@@ -108,9 +120,12 @@ const parsedError = computed(() => {
 
 let resizeObserver: ResizeObserver | undefined
 let mutationObserver: MutationObserver | undefined
+let sidebarTransition: Animation | undefined
 let frame = 0
 let disposed = false
 let overlayVisible = false
+let resizeHandle: HTMLElement | null = null
+let resizePointerId: number | null = null
 let resizeStartX = 0
 let resizeStartWidth = 0
 let resizeRafId: number | null = null
@@ -119,15 +134,34 @@ let pendingWidth = props.width
 async function command(cmd: BrowserCommand): Promise<void> {
   error.value = ''
   try {
-    const nextState = await window.seekclaw.browser.command(props.state.scope, cmd)
-    emit('changed', nextState)
-    if (cmd.action === 'close' && nextState.tabs.length === 0) {
-      emit('close')
-    }
+    const nextState = await browser.command(props.state.scope, cmd)
+    if (!disposed) emit('changed', nextState)
   } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : String(reason)
+    if (!disposed) error.value = reason instanceof Error ? reason.message : String(reason)
   }
 }
+
+function openExternally(): void {
+  if (externalUrl.value) void openLink?.(externalUrl.value).catch(() => undefined)
+}
+
+function revealActiveTab(): void {
+  const strip = tabStrip.value
+  const active = strip?.querySelector('.browser-tab.active')
+  if (!strip || !active) return
+  const visible = strip.getBoundingClientRect()
+  const selected = active.getBoundingClientRect()
+  if (selected.left < visible.left) strip.scrollLeft += selected.left - visible.left
+  else if (selected.right > visible.right) strip.scrollLeft += selected.right - visible.right
+}
+
+function scrollTabs(event: WheelEvent): void {
+  const strip = tabStrip.value
+  if (!strip || strip.scrollWidth <= strip.clientWidth || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+  strip.scrollLeft += event.deltaY
+  event.preventDefault()
+}
+
 function navigate(): void {
   const url = address.value.trim()
   if (url) void command({ action: tab.value ? 'navigate' : 'open', url: /^https?:\/\//i.test(url) ? url : `https://${url}` })
@@ -140,41 +174,47 @@ function retryCurrentPage(): void {
     void command({ action: 'reload' })
   }
 }
-function stopResize(): void {
-  if (!resizing.value) return
+function hideNativeView(): void {
+  if (!isRemoteStream.value) void browser.layout(null).catch(() => undefined)
+}
+
+function toggleExpand(): void {
+  hideNativeView()
+  emit('toggleExpand')
+}
+
+function stopResize(event?: PointerEvent): void {
+  if (resizePointerId === null || (event && event.pointerId !== resizePointerId)) return
+  const pointerId = resizePointerId
+  resizePointerId = null
   resizing.value = false
   if (resizeRafId !== null) {
     cancelAnimationFrame(resizeRafId)
     resizeRafId = null
   }
-  emit('resize', pendingWidth)
   window.removeEventListener('pointermove', handleResize)
   window.removeEventListener('pointerup', stopResize)
   window.removeEventListener('pointercancel', stopResize)
+  resizeHandle?.removeEventListener('lostpointercapture', stopResize)
+  if (resizeHandle?.hasPointerCapture(pointerId)) resizeHandle.releasePointerCapture(pointerId)
+  resizeHandle = null
   document.body.classList.remove('is-resizing-git-panel')
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--browser-panel-width', `${props.width}px`)
-    }
+  if (!disposed) {
+    emit('resize', pendingWidth)
     updateLayout()
-  })
+  }
 }
+
 function handleResize(event: PointerEvent): void {
-  if (!resizing.value) return
-  const viewportWidth = window.innerWidth
-  const maxWidth = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(viewportWidth * 0.85)))
+  if (event.pointerId !== resizePointerId) return
+  const maxWidth = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85)))
   const nextWidth = Math.round(resizeStartWidth + resizeStartX - event.clientX)
   if (nextWidth <= MIN_PANEL_WIDTH - 40) {
     stopResize()
     emit('close')
     return
   }
-  const clampedWidth = Math.min(maxWidth, Math.max(MIN_PANEL_WIDTH, nextWidth))
-  pendingWidth = clampedWidth
-  if (panelRef.value) {
-    panelRef.value.style.setProperty('--browser-panel-width', `${clampedWidth}px`)
-  }
-  updateLayout()
+  pendingWidth = Math.min(maxWidth, Math.max(MIN_PANEL_WIDTH, nextWidth))
   if (resizeRafId === null) {
     resizeRafId = requestAnimationFrame(() => {
       resizeRafId = null
@@ -182,46 +222,74 @@ function handleResize(event: PointerEvent): void {
     })
   }
 }
+
 function startResize(event: PointerEvent): void {
-  if (event.button !== 0) return
+  if (event.button !== 0 || resizing.value || props.expanded) return
   event.preventDefault()
+  resizeHandle = event.currentTarget as HTMLElement
+  resizePointerId = event.pointerId
+  resizeHandle.setPointerCapture(event.pointerId)
+  resizeHandle.addEventListener('lostpointercapture', stopResize)
   resizing.value = true
   resizeStartX = event.clientX
   resizeStartWidth = panelRef.value?.getBoundingClientRect().width || props.width
   pendingWidth = resizeStartWidth
+  // A WebContentsView can outlive its old bounds while IPC is in flight.
+  // Detach it during the drag so shrinking the dock cannot cover the chat.
+  hideNativeView()
   document.body.classList.add('is-resizing-git-panel')
   window.addEventListener('pointermove', handleResize)
   window.addEventListener('pointerup', stopResize)
   window.addEventListener('pointercancel', stopResize)
 }
+
 function resetPanelWidth(): void {
-  pendingWidth = DEFAULT_PANEL_WIDTH
+  hideNativeView()
   emit('resize', DEFAULT_PANEL_WIDTH)
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--browser-panel-width', `${props.width}px`)
-    }
-    updateLayout()
-  })
+  updateLayout()
 }
+
+function deferNativeLayoutForSidebar(): boolean {
+  if (!props.expanded) return false
+  // The expanded viewport follows the sidebar edge. An IPC update can only
+  // apply after the layout frame, so keep the native view off the moving sidebar.
+  const transition = panelRef.value?.closest('.app-body')?.getAnimations().find(
+    animation => animation instanceof CSSTransition && animation.transitionProperty === 'grid-template-columns' &&
+      animation.playState !== 'finished'
+  )
+  if (!transition) return false
+  if (sidebarTransition !== transition) {
+    sidebarTransition = transition
+    hideNativeView()
+    const resumeLayout = () => {
+      if (sidebarTransition !== transition) return
+      sidebarTransition = undefined
+      updateLayout()
+    }
+    void transition.finished.then(resumeLayout, resumeLayout)
+  }
+  return true
+}
+
 function updateLayout(): void {
   if (disposed || props.suspended || frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
-    if (props.suspended) return
+    if (props.suspended || (resizing.value && !isRemoteStream.value)) return
     if (isRemoteStream.value) {
       syncRemoteStream()
       return
     }
     const rect = viewport.value?.getBoundingClientRect()
     // Native views sit above renderer content. Hide them whenever an app overlay is visible.
-    const overlay = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="menu"], [role="listbox"], .modal-backdrop, .artifact-preview-backdrop, .context-menu, .select-menu-popover')]
+    const overlay = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .sidebar-scrim, .modal-backdrop, .artifact-preview-backdrop, .context-menu, .select-menu-popover')]
       .some(element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden')
     if (overlay !== overlayVisible) {
       overlayVisible = overlay
-      void window.seekclaw.browser.overlay(overlay).catch(() => undefined)
+      void browser.overlay(overlay).catch(() => undefined)
     }
-    void window.seekclaw.browser.layout(rect ? { scope: props.state.scope,
+    if (deferNativeLayoutForSidebar()) return
+    void browser.layout(rect ? { scope: props.state.scope,
       bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       visible: !!tab.value && tab.value.url !== 'about:blank' && !activeError.value && rect.width > 0 && rect.height > 0 && !overlay } : null).catch(() => undefined)
   })
@@ -259,7 +327,7 @@ function stopCurrentRemoteStream(): void {
 }
 
 function syncRemoteStream(): void {
-  if (!isRemoteStream.value || !window.seekclaw.browser.subscribeStream) return
+  if (!isRemoteStream.value || !browser.subscribeStream) return
   const rect = viewport.value?.getBoundingClientRect()
   const shouldStream = Boolean(rect?.width && rect.height && tab.value && tab.value.url !== 'about:blank' && !activeError.value)
   if (!shouldStream) {
@@ -272,10 +340,10 @@ function syncRemoteStream(): void {
   if (stopRemoteStream && key === lastStreamKey) return
 
   const subscribe = (): void => {
-    if (disposed || props.suspended || !window.seekclaw.browser.subscribeStream) return
+    if (disposed || props.suspended || !browser.subscribeStream) return
     stopCurrentRemoteStream()
     lastStreamKey = key
-    stopRemoteStream = window.seekclaw.browser.subscribeStream(props.state.scope, { width, height }, drawRemoteFrame)
+    stopRemoteStream = browser.subscribeStream(props.state.scope, { width, height }, drawRemoteFrame)
   }
 
   if (stopRemoteStream) {
@@ -304,7 +372,7 @@ function mapRemoteCoords(clientX: number, clientY: number): { x: number; y: numb
 }
 
 function sendRemoteInput(input: RemoteBrowserInput): void {
-  void window.seekclaw.browser.sendRemoteInput?.(props.state.scope, input).catch(() => undefined)
+  void browser.sendRemoteInput?.(props.state.scope, input).catch(() => undefined)
 }
 
 function pointerButtonName(button: number): 'left' | 'right' | 'middle' {
@@ -400,28 +468,28 @@ function sendRemoteTextInput(): void {
   remoteTextDraft.value = ''
   sendRemoteInput({ type: 'insertText', text })
 }
-const hadTabs = ref(props.state.tabs.length > 0)
-watch(() => [props.state.tabs.length, props.state.busy] as const, ([len, busy]) => {
-  if (len > 0) {
-    hadTabs.value = true
-  } else if (hadTabs.value && !busy) {
-    hadTabs.value = false
-    emit('close')
-  }
-})
-watch(() => tab.value?.url, url => { address.value = url === 'about:blank' ? '' : url || '' }, { immediate: true })
-watch(() => [props.state.scope, props.state.activeTabId, tab.value?.url, activeError.value], () => void nextTick(updateLayout))
+watch([() => props.state.activeTabId, () => tab.value?.url], ([, url]) => {
+  address.value = url === 'about:blank' ? '' : url || ''
+}, { immediate: true })
+watch(() => props.state.activeTabId, revealActiveTab, { flush: 'post' })
+watch([() => props.width, () => props.expanded, () => props.state.activeTabId, () => tab.value?.url, activeError],
+  updateLayout, { flush: 'post' })
 watch(() => props.suspended, (suspended) => {
   if (!suspended) {
     updateLayout()
     return
   }
+  stopResize()
   stopCurrentRemoteStream()
-  if (!isRemoteStream.value) void window.seekclaw.browser.layout(null).catch(() => undefined)
+  hideNativeView()
 }, { flush: 'sync' })
 onMounted(() => {
-  resizeObserver = new ResizeObserver(updateLayout)
+  resizeObserver = new ResizeObserver(() => {
+    revealActiveTab()
+    updateLayout()
+  })
   if (viewport.value) resizeObserver.observe(viewport.value)
+  if (tabStrip.value) resizeObserver.observe(tabStrip.value)
   if (!isRemoteStream.value) {
     mutationObserver = new MutationObserver(updateLayout)
     mutationObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] })
@@ -437,43 +505,58 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   mutationObserver?.disconnect()
   window.removeEventListener('resize', updateLayout)
-  if (!isRemoteStream.value) {
-    void window.seekclaw.browser.layout(null).catch(() => undefined)
-    void window.seekclaw.browser.overlay(false).catch(() => undefined)
-  }
+  hideNativeView()
+  if (overlayVisible) void browser.overlay(false).catch(() => undefined)
 })
 </script>
 
 <template>
-  <WorkspaceSidePanel ref="panelShell" class="conversation-browser-panel" :class="{ 'is-resizing': resizing, 'is-suspended': suspended }"
-    :style="panelStyle" aria-label="会话浏览器" collapse-label="收起会话浏览器面板" resize-label="调整浏览器面板宽度"
+  <WorkspaceSidePanel ref="panelShell" class="conversation-browser-panel"
+    :class="{ 'is-resizing': resizing, 'is-suspended': suspended, 'is-expanded': expanded || standalone }"
+    :style="panelStyle" :aria-label="standalone ? '独立浏览器' : '会话浏览器'"
+    :collapse-label="standalone ? undefined : '收起会话浏览器面板'"
+    :resize-label="expanded || standalone ? undefined : '调整浏览器面板宽度'"
     @collapse="emit('close')" @resize-start="startResize" @resize-reset="resetPanelWidth">
     <template #header>
-      <Globe2 :size="16" class="browser-panel-icon" aria-hidden="true" />
-      <strong class="browser-panel-title">浏览器</strong>
-      <span class="browser-agent-state" role="status"><LoaderCircle v-if="state.busy" :size="12" class="spin" />{{ state.busy ? 'Agent 正在操作' : '当前会话' }}</span>
-    </template>
-    <div class="browser-tab-strip" role="tablist" aria-label="浏览器标签页">
-      <div v-for="item in state.tabs" :key="item.id" class="browser-tab" :class="{ active: item.id === state.activeTabId }">
-        <button role="tab" :aria-selected="item.id === state.activeTabId" :title="item.title" @click="command({ action: 'select', tab_id: item.id })">{{ item.title }}</button>
-        <button
-          type="button"
-          class="browser-tab-close"
-          :title="`关闭 ${item.title}`"
-          :aria-label="`关闭标签页：${item.title}`"
-          @click="command({ action: 'close', tab_id: item.id })"
-        >
-          <X :size="12" aria-hidden="true" />
-        </button>
+      <slot name="leading" />
+      <div ref="tabStrip" class="browser-tab-strip" role="tablist" aria-label="浏览器标签页" @wheel="scrollTabs">
+        <div v-for="item in state.tabs" :key="item.id" class="browser-tab" :class="{ active: item.id === state.activeTabId }">
+          <button type="button" role="tab" class="browser-tab-button" :aria-selected="item.id === state.activeTabId"
+            :aria-label="item.agentControlled ? `${item.title}（AI 正在操作）` : undefined" :title="item.title"
+            @click="command({ action: 'select', tab_id: item.id })">
+            <BrowserTabIcon :agent-controlled="item.agentControlled" :favicon-url="item.faviconUrl" />
+            <span class="browser-tab-label">{{ item.title }}</span>
+          </button>
+          <button type="button" class="browser-tab-close" :title="`关闭 ${item.title}`" :aria-label="`关闭标签页：${item.title}`"
+            @click="command({ action: 'close', tab_id: item.id })">
+            <X :size="12" aria-hidden="true" />
+          </button>
+        </div>
       </div>
-      <button class="icon-button" title="新标签页" aria-label="新标签页" :disabled="state.tabs.length >= 6" @click="command({ action: 'open' })"><Plus :size="15" /></button>
+      <span class="sr-only" role="status">{{ state.busy ? 'Agent 正在操作' : '' }}</span>
+    </template>
+    <template #actions>
+      <button type="button" class="icon-button" title="新标签页" aria-label="新标签页" :disabled="(state.tabCount ?? state.tabs.length) >= 6"
+        @click="command({ action: 'open' })"><Plus :size="16" aria-hidden="true" /></button>
+      <button v-if="!standalone" type="button" class="icon-button" :title="expandLabel" :aria-label="expandLabel" :aria-pressed="expanded" @click="toggleExpand">
+        <Minimize2 v-if="expanded" :size="15" aria-hidden="true" />
+        <Maximize2 v-else :size="15" aria-hidden="true" />
+      </button>
+    </template>
+    <div class="browser-navigation" role="group" aria-label="网页导航">
+      <button type="button" class="icon-button" title="后退" aria-label="后退" :disabled="!tab?.canGoBack"
+        @click="command({ action: 'back' })"><ChevronLeft :size="15" aria-hidden="true" /></button>
+      <button type="button" class="icon-button" title="前进" aria-label="前进" :disabled="!tab?.canGoForward"
+        @click="command({ action: 'forward' })"><ChevronRight :size="15" aria-hidden="true" /></button>
+      <button type="button" class="icon-button" title="刷新" aria-label="刷新页面" :disabled="!tab"
+        @click="command({ action: 'reload' })"><RotateCw :size="14" :class="{ spin: tab?.loading }" aria-hidden="true" /></button>
+      <form class="browser-address" @submit.prevent="navigate">
+        <input v-model="address" aria-label="浏览器地址" placeholder="输入网址或 localhost 地址" inputmode="url"
+          spellcheck="false" autocomplete="off" autocapitalize="off" @focus="($event.target as HTMLInputElement).select()">
+      </form>
+      <button type="button" class="icon-button" title="在外部浏览器中打开" aria-label="在外部浏览器中打开" :disabled="!externalUrl"
+        @click="openExternally"><ExternalLink :size="14" aria-hidden="true" /></button>
     </div>
-    <form class="browser-navigation" @submit.prevent="navigate">
-      <button type="button" class="icon-button" title="后退" aria-label="后退" :disabled="!tab?.canGoBack" @click="command({ action: 'back' })"><ArrowLeft :size="15" /></button>
-      <button type="button" class="icon-button" title="前进" aria-label="前进" :disabled="!tab?.canGoForward" @click="command({ action: 'forward' })"><ArrowRight :size="15" /></button>
-      <button type="button" class="icon-button" title="刷新" aria-label="刷新页面" :disabled="!tab" @click="command({ action: 'reload' })"><RotateCw :size="14" :class="{ spin: tab?.loading }" /></button>
-      <input v-model="address" aria-label="浏览器地址" placeholder="输入网址或 localhost 地址" spellcheck="false" autocomplete="off">
-    </form>
     <div ref="viewport" class="browser-viewport">
       <div v-if="activeError" class="browser-error-page" role="alert">
         <div class="browser-error-icon"><CircleAlert :size="28" /></div>
@@ -483,7 +566,7 @@ onBeforeUnmount(() => {
         <span v-if="parsedError.code" class="browser-error-code">{{ parsedError.code }}</span>
         <button type="button" class="browser-retry-btn" @click="retryCurrentPage"><RotateCw :size="13" /><span>重新加载</span></button>
       </div>
-      <div v-else-if="!tab || tab.url === 'about:blank'" class="browser-empty"><Globe2 :size="30" /><strong>会话专属浏览器</strong><span>输入网址，或让 Agent 打开页面</span></div>
+      <div v-else-if="!tab || tab.url === 'about:blank'" class="browser-empty"><Globe2 :size="30" /><strong>未打开页面</strong><span>输入网址，或让 Agent 打开页面</span></div>
       <canvas
         v-else-if="isRemoteStream"
         ref="remoteCanvas"
@@ -508,45 +591,108 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.conversation-browser-panel { --workspace-panel-width: var(--browser-panel-width, 520px); }
+.conversation-browser-panel {
+  --workspace-panel-width: var(--browser-panel-width, 520px);
+  /* Apply the dock geometry in one step, including under reduced motion. */
+  transition-property: none;
+}
+.conversation-browser-panel.is-expanded { width: 100%; }
 .conversation-browser-panel.is-suspended { display: none; }
 .conversation-browser-panel.is-resizing, .conversation-browser-panel.is-resizing * { user-select: none; transition: none !important; }
-.browser-panel-icon { flex: none; color: var(--text-secondary); }
-.browser-panel-title { flex: none; font-size: 13px; font-weight: 550; }
-.browser-agent-state { margin-left: auto; min-width: 0; color: var(--text-muted); font-size: 11px; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
-.browser-tab-strip { display: flex; align-items: center; gap: 4px; padding: 4px 10px 7px; min-height: 40px; overflow-x: auto; flex: none; border-bottom: 1px solid var(--border); scrollbar-width: thin; }
-.browser-tab { display: flex; align-items: center; min-width: 80px; max-width: 180px; flex: 1; padding-right: 3px; border-radius: 8px; }
-.browser-tab:hover { background: var(--surface-hover); }
-.browser-tab.active { background: var(--surface-hover); color: var(--text); }
-.browser-tab button { min-width: 0; padding: 8px; background: transparent; color: var(--text-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-.browser-tab.active button { color: var(--text); }
-.browser-tab button:first-child { flex: 1; text-align: left; }
-.browser-tab .browser-tab-close {
+.conversation-browser-panel :deep(.workspace-side-panel-header) {
+  gap: 4px;
+  border-bottom: 0;
+  /* Keep the caption clearance in sync when the toolbar changes rows. */
+  transition-property: none;
+}
+/* The blank part of the tab row is a drag region, clear of the reserved
+   space for the app menu and native window controls. */
+.conversation-browser-panel :deep(.workspace-side-panel-heading) { -webkit-app-region: drag; }
+.conversation-browser-panel :deep(.shell-sidebar-show) { -webkit-app-region: no-drag; }
+
+.browser-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 32px;
+  overflow: auto hidden;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: none;
+  -webkit-app-region: no-drag;
+}
+.browser-tab {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-width: 92px;
+  max-width: 180px;
+  height: 28px;
+  padding-inline-end: 2px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+}
+.browser-tab:is(:hover, .active) { background: var(--surface-hover); color: var(--text); }
+.browser-tab-button {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px 0 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: var(--font-weight-medium, 550) 12px var(--font-sans);
+  text-align: start;
+  cursor: pointer;
+}
+.browser-tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-tab-close {
   display: grid;
   place-items: center;
+  flex: none;
   width: 24px;
   height: 24px;
   padding: 0;
-  flex: none;
-  border-radius: 5px;
-  /* Opacity and pointer hit testing change together. */
-  transition-property: color, background-color;
+  border-radius: 6px;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
 }
-.browser-tab .browser-tab-close:hover { background: var(--surface-active); }
-/* Preserve the close button's space and keyboard tab stop while hidden. */
+.browser-tab-close:hover { background: var(--surface-active); color: var(--text); }
 @media (hover: hover) and (pointer: fine) {
-  .browser-tab-close {
+  .browser-tab:not(:is(.active, :hover, :has(> :focus-visible))) > .browser-tab-close {
     opacity: 0;
     pointer-events: none;
   }
-  .browser-tab:is(:hover, :has(> :focus-visible)) > .browser-tab-close {
-    opacity: 1;
-    pointer-events: auto;
-  }
 }
-.browser-navigation { display: flex; align-items: center; gap: 3px; padding: 10px; flex: none; border-bottom: 1px solid var(--border); }
-.browser-navigation input { flex: 1; min-width: 0; height: 32px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: transparent; font: 12px var(--font-sans); color: var(--text); }
-.browser-navigation input::placeholder { color: var(--text-muted); }
+
+.browser-navigation {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--ui-border-subtle, var(--border));
+  background: var(--workspace-canvas, var(--surface));
+}
+.browser-address { display: flex; flex: 1 1 auto; min-width: 0; }
+.browser-address input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--ui-border-subtle, var(--border));
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--text) 4%, transparent);
+  color: var(--text);
+  font: 12px var(--font-sans);
+}
+.browser-address input::placeholder { color: var(--text-muted); }
 .browser-viewport { position: relative; flex: 1; min-height: 0; background: white; }
 .browser-remote-canvas { display: block; width: 100%; height: 100%; object-fit: contain; background: #ffffff; cursor: default; outline: none; touch-action: none; }
 .browser-remote-ime-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
@@ -555,14 +701,11 @@ onBeforeUnmount(() => {
 .browser-empty > strong, .browser-error-page > strong { margin-top: 2px; color: var(--text); font-size: 15px; font-weight: 600; }
 .browser-error-page > p { margin: 0; max-width: 340px; color: var(--text-secondary); font-size: 12.5px; overflow-wrap: anywhere; }
 .browser-error-icon { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 12px; color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
-.browser-error-url { max-width: min(100%, 360px); padding: 4px 10px; border-radius: 6px; background: var(--surface-subtle); border: 1px solid var(--border); color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.browser-error-code { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); letter-spacing: 0.02em; }
+.browser-error-url { max-width: min(100%, 360px); padding: 4px 10px; border-radius: 6px; background: var(--surface-subtle); border: 1px solid var(--border); color: var(--text-secondary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-error-code { font-size: 11px; color: var(--text-muted); letter-spacing: 0.02em; }
 .browser-retry-btn { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; min-height: 32px; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-raised); color: var(--text); font-size: 12px; font-weight: 500; cursor: pointer; transition: background 140ms ease, border-color 140ms ease; }
 .browser-retry-btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
-.conversation-browser-panel .icon-button { width: 30px; height: 30px; flex-shrink: 0; border-radius: 7px; }
-.conversation-browser-panel :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.conversation-browser-panel button:disabled { opacity: .4; cursor: default; }
-@container (max-width: 360px) {
-  .browser-agent-state { font-size: 10px; }
-}
+.conversation-browser-panel .icon-button { width: 28px; height: 28px; border-radius: 6px; }
+.conversation-browser-panel :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.conversation-browser-panel button:disabled { opacity: .35; cursor: default; }
 </style>

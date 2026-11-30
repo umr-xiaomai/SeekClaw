@@ -11,6 +11,7 @@ using SeekClaw.Runtime.Browser;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Events;
+using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Goals;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Scheduling;
@@ -26,7 +27,7 @@ namespace SeekClaw.Runtime.Daemon;
 /// newline-delimited JSON messages. Responses keep the legacy event envelope:
 /// {"id":1,"event":"result","data":"..."}.
 /// </summary>
-public sealed class DaemonServer : IAsyncDisposable
+public sealed partial class DaemonServer : IAsyncDisposable
 {
     public const string PipeName = "seekclaw";
     public const string ProtocolVersion = "2.1";
@@ -452,11 +453,16 @@ public sealed class DaemonServer : IAsyncDisposable
 
                     case "factory.reset":
                     {
-                        foreach (var turn in context.ActiveTurns.Values) turn.TryCancel();
-                        foreach (var turn in context.ActiveTurns.Values)
-                            if (turn.Task is not null) await ObserveAsync(turn.Task).ConfigureAwait(false);
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
-                            _ => Task.FromResult(_admin.FactoryReset()), context.ConnectionCt).ConfigureAwait(false);
+                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                            token => WithNativeBackendAsync(async ct =>
+                            {
+                                foreach (var turn in context.ActiveTurns.Values) turn.TryCancel();
+                                foreach (var turn in context.ActiveTurns.Values)
+                                    if (turn.Task is not null) await ObserveAsync(turn.Task).ConfigureAwait(false);
+                                await _adminGate.WaitAsync(ct).ConfigureAwait(false);
+                                try { return _admin.FactoryReset(); }
+                                finally { _adminGate.Release(); }
+                            }, token), context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
@@ -497,56 +503,73 @@ public sealed class DaemonServer : IAsyncDisposable
                             await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.message or params.images is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
-                        WorkspaceInfo workspace;
-                        AgentSession turnSession;
-                        ReasoningLevel reasoningLevel;
-                        await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
+                        ExecutionBackendLease? lease = null;
                         try
                         {
-                            workspace = ResolveWorkspace(parameters);
-                            lock (context.LegacyGate)
+                            lease = await BackendGate.EnterSelectedAsync(context.ConnectionCt).ConfigureAwait(false);
+                            var localChat = method == "chat" && TryGetString(parameters, "clientSurface") == "desktop";
+                            if (lease.Backend == ExecutionBackend.Acp && (!localChat || resumeGoal))
+                                throw new DaemonRequestException("Antigravity ACP accepts direct Desktop chat messages only. Disable it to use other clients or resume a goal.");
+                            if (localChat)
+                                ValidateExpectedBackend(parameters, lease.Backend);
+                            WorkspaceInfo workspace;
+                            AgentSession turnSession;
+                            ReasoningLevel reasoningLevel;
+                            await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
+                            try
                             {
-                                turnSession = LoadTurnSession(workspace, requestedSessionId, ref context.LegacySession);
+                                workspace = ResolveWorkspace(parameters);
+                                lock (context.LegacyGate)
+                                {
+                                    turnSession = LoadTurnSession(workspace, requestedSessionId, ref context.LegacySession);
+                                }
+                                reasoningLevel = lease.Backend == ExecutionBackend.Native
+                                    ? ParseReasoningLevel(parameters["reasoningLevel"], turnSession.Header.ReasoningLevel)
+                                    : ReasoningLevel.Auto;
+                                if (!resumeGoal && lease.Backend == ExecutionBackend.Native)
+                                {
+                                    var binding = turnSession.Header.ModelRef;
+                                    if (!turnSession.Header.HasStarted && binding is null)
+                                    {
+                                        var target = _admin.ResolveSelection(workspace, null);
+                                        if (parameters["reasoningLevel"] is null && target is not null)
+                                            reasoningLevel = _admin.ResolveMainDefault(target);
+                                    }
+                                    if (!turnSession.Header.HasStarted || turnSession.Header.ReasoningLevel != reasoningLevel)
+                                    {
+                                        var header = _runtime.Sessions.UpdateMetadata(workspace, turnSession.Header.Id,
+                                            reasoningLevel: reasoningLevel, modelRef: binding, setModelRefIfMissing: true, markStarted: true);
+                                        turnSession.Header.HasStarted = header.HasStarted;
+                                        turnSession.Header.ModelRef = header.ModelRef;
+                                        turnSession.Header.ReasoningLevel = header.ReasoningLevel;
+                                    }
+                                    _admin.ObserveBoundModels(turnSession.Header.ModelRef);
+                                }
                             }
-                            reasoningLevel = ParseReasoningLevel(parameters["reasoningLevel"], turnSession.Header.ReasoningLevel);
-                            if (!resumeGoal)
+                            catch (DaemonRequestException ex)
                             {
-                                var binding = turnSession.Header.ModelRef;
-                                if (!turnSession.Header.HasStarted && binding is null)
-                                {
-                                    var target = _admin.ResolveSelection(workspace, null);
-                                    if (parameters["reasoningLevel"] is null && target is not null)
-                                        reasoningLevel = _admin.ResolveMainDefault(target);
-                                }
-                                if (!turnSession.Header.HasStarted || turnSession.Header.ReasoningLevel != reasoningLevel)
-                                {
-                                    var header = _runtime.Sessions.UpdateMetadata(workspace, turnSession.Header.Id,
-                                        reasoningLevel: reasoningLevel, modelRef: binding, setModelRefIfMissing: true, markStarted: true);
-                                    turnSession.Header.HasStarted = header.HasStarted;
-                                    turnSession.Header.ModelRef = header.ModelRef;
-                                    turnSession.Header.ReasoningLevel = header.ReasoningLevel;
-                                }
-                                _admin.ObserveBoundModels(turnSession.Header.ModelRef);
+                                await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
+                                break;
                             }
+                            finally { _adminGate.Release(); }
+                            if (context.ActiveTurns.ContainsKey(id))
+                                throw new DaemonRequestException("A conversation request with this ID is already running.");
+                            var turnCancellation = CancellationTokenSource.CreateLinkedTokenSource(context.ConnectionCt);
+                            var turn = new ActiveTurn(turnSession, workspace, turnCancellation, lease.Backend);
+                            if (!context.ActiveTurns.TryAdd(id, turn))
+                            {
+                                turnCancellation.Dispose();
+                                throw new DaemonRequestException("A conversation request with this ID is already running.");
+                            }
+                            turn.Task = RunAdmittedTurnAsync(lease, turn, parameters, message, images, reasoningLevel, id, context, resumeGoal);
+                            lease = null; // The turn owns the lease through process teardown and post-turn effects.
+                            await ObserveAsync(turn.Task).ConfigureAwait(false);
                         }
-                        catch (DaemonRequestException ex)
+                        catch (Exception ex) when (ex is DaemonRequestException or ExecutionBackendUnavailableException)
                         {
                             await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
-                            break;
                         }
-                        finally { _adminGate.Release(); }
-                        var turnCancellation = CancellationTokenSource.CreateLinkedTokenSource(context.ConnectionCt);
-                        var turn = new ActiveTurn(turnSession, workspace, turnCancellation);
-                        if (context.ActiveTurns.TryGetValue(id, out var existingTurn))
-                            existingTurn.TryCancel();
-                        context.ActiveTurns[id] = turn;
-                        turn.Task = RunTurnAsync(
-                            turnSession, workspace, message, images, reasoningLevel, id, context.Writer, context.WriterGate,
-                            turnCancellation.Token, context.ConnectionCt, turn.Steering, context.PendingApprovals, context.Browser,
-                            parameters["supportsUserQuestions"] is JsonValue support && support.TryGetValue<bool>(out var enabled) && enabled
-                                ? (question, options, ct) => RequestUserAnswerAsync(context, id, turnSession.Header.Id, question, options, ct)
-                                : null,
-                            resumeGoal);
+                        finally { lease?.Dispose(); }
                         break;
                     }
 
@@ -583,6 +606,12 @@ public sealed class DaemonServer : IAsyncDisposable
                             break;
                         }
 
+                        if (target.Backend == ExecutionBackend.Acp)
+                        {
+                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "Stop or finish the Antigravity turn before sending another message.",
+                                context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
+                            break;
+                        }
                         if (!target.Steering.TryEnqueue(ChatMessage.User(message, images)))
                         {
                             await WriteAsync(context.Writer, context.WriterGate, id, "error", "The active turn is already finishing", context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
@@ -646,6 +675,12 @@ public sealed class DaemonServer : IAsyncDisposable
                             pending = context.PendingApprovals.Values.LastOrDefault(
                                 item => item.CallId.Equals(callId, StringComparison.Ordinal));
 
+                        if (pending?.Backend == "acp" && TryGetString(parameters, "clientSurface") != "desktop")
+                        {
+                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                                "Antigravity approvals require the local Desktop.", context.ConnectionCt).ConfigureAwait(false);
+                            break;
+                        }
                         if (pending is null
                             || !context.PendingApprovals.TryRemove(pending.ApprovalId, out pending))
                         {
@@ -681,6 +716,13 @@ public sealed class DaemonServer : IAsyncDisposable
                         if (targets.Count == 0)
                         {
                             await WriteAsync(context.Writer, context.WriterGate, id, "result", "no active turn", context.ConnectionCt).ConfigureAwait(false);
+                            break;
+                        }
+                        if (targets.Any(target => target.Backend == ExecutionBackend.Acp)
+                            && TryGetString(Params(request), "clientSurface") != "desktop")
+                        {
+                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                                "Stop Antigravity from the local Desktop.", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         foreach (var target in targets) target.TryCancel();
@@ -765,7 +807,7 @@ public sealed class DaemonServer : IAsyncDisposable
 
                     case "config.rebuild":
                         await RunAdminAsync(context.Writer, context.WriterGate, id, true,
-                            _ => Task.FromResult(_admin.RebuildConfigAndDatabase()), context.ConnectionCt).ConfigureAwait(false);
+                            token => WithNativeBackendAsync(_ => Task.FromResult(_admin.RebuildConfigAndDatabase()), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "routing.get":
@@ -808,7 +850,7 @@ public sealed class DaemonServer : IAsyncDisposable
 
                     case "prompt.optimize":
                         await RunAdminAsync(context.Writer, context.WriterGate, id, false,
-                            token => _admin.OptimizePromptAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
+                            token => WithNativeBackendAsync(ct => _admin.OptimizePromptAsync(Params(request), ct), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.list":
@@ -869,7 +911,7 @@ public sealed class DaemonServer : IAsyncDisposable
 
                     case "provider.test":
                         await RunAdminAsync(context.Writer, context.WriterGate, id, false,
-                            token => _admin.TestProvidersAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
+                            token => WithNativeBackendAsync(ct => _admin.TestProvidersAsync(Params(request), ct), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.models.preview":
@@ -894,7 +936,7 @@ public sealed class DaemonServer : IAsyncDisposable
 
                     case "model.test":
                         await RunAdminAsync(context.Writer, context.WriterGate, id, false,
-                            token => _admin.TestModelAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
+                            token => WithNativeBackendAsync(ct => _admin.TestModelAsync(Params(request), ct), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "model.update":
@@ -1164,9 +1206,61 @@ public sealed class DaemonServer : IAsyncDisposable
                         break;
 
                     default:
-                        await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Unknown method: {method}", context.ConnectionCt).ConfigureAwait(false);
+                        Func<CancellationToken, Task<string>>? optionalHandler = null;
+                        ResolveOptionalRoute(method, request, ref optionalHandler);
+                        if (optionalHandler is not null)
+                            await RunAdminAsync(context.Writer, context.WriterGate, id, false, optionalHandler, context.ConnectionCt).ConfigureAwait(false);
+                        else
+                            await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Unknown method: {method}", context.ConnectionCt).ConfigureAwait(false);
                         break;
                         }
+    }
+
+    private ExecutionBackendGate BackendGate => _runtime.BackendGate;
+
+    // Optional providers supply routes and turns in their own compilation units.
+    partial void ResolveOptionalRoute(string method, JsonObject request, ref Func<CancellationToken, Task<string>>? handler);
+    partial void StartExternalTurn(ExecutionBackendLease lease, ActiveTurn turn, JsonObject parameters,
+        string message, IReadOnlyList<ChatImageAttachment> images, long id, ConnectionContext context, ref Task? task);
+
+    private static void ValidateExpectedBackend(JsonObject parameters, ExecutionBackend selected)
+    {
+        if (!parameters.ContainsKey("expectedBackend") && selected == ExecutionBackend.Native) return;
+        var expected = TryGetString(parameters, "expectedBackend");
+        if (parameters.ContainsKey("expectedBackend") && expected is not ("acp" or "native"))
+            throw new DaemonRequestException("expectedBackend must be native or acp.");
+        var current = selected == ExecutionBackend.Acp ? "acp" : "native";
+        if (expected == current) return;
+        var displayName = selected == ExecutionBackend.Acp ? "Antigravity ACP" : "SeekClaw";
+        throw new DaemonRequestException($"The selected conversation backend is {displayName}. Review the current composer settings and retry your message.");
+    }
+
+    private async Task<string> WithNativeBackendAsync(Func<CancellationToken, Task<string>> execute, CancellationToken ct)
+    {
+        using var lease = BackendGate.EnterNative(ct);
+        return await execute(ct).ConfigureAwait(false);
+    }
+
+    private async Task RunAdmittedTurnAsync(ExecutionBackendLease lease, ActiveTurn turn, JsonObject parameters,
+        string message, IReadOnlyList<ChatImageAttachment> images, ReasoningLevel reasoning, long id, ConnectionContext context, bool resumeGoal)
+    {
+        using (lease)
+        {
+            if (lease.Backend != ExecutionBackend.Native)
+            {
+                Task? externalTurn = null;
+                StartExternalTurn(lease, turn, parameters, message, images, id, context, ref externalTurn);
+                if (externalTurn is null) throw new InvalidOperationException("The selected execution backend is unavailable.");
+                await externalTurn.ConfigureAwait(false);
+                return;
+            }
+            await RunTurnAsync(turn.Session, turn.Workspace, message, images, reasoning, id, context.Writer, context.WriterGate,
+                turn.Cancellation.Token, context.ConnectionCt, turn.Steering, context.PendingApprovals, context.Browser,
+                parameters["supportsUserQuestions"] is JsonValue support && support.TryGetValue<bool>(out var enabled) && enabled
+                    ? (question, options, ct) => RequestUserAnswerAsync(context, id, turn.Session.Header.Id, question, options, ct)
+                    : null,
+                resumeGoal).ConfigureAwait(false);
+        }
     }
 
     private void OnMcpStatusChanged() => _ = BroadcastMcpStatusAsync();
@@ -1515,14 +1609,15 @@ public sealed class DaemonServer : IAsyncDisposable
         SemaphoreSlim writerGate,
         ConcurrentDictionary<string, PendingApproval> pendingApprovals,
         CancellationToken connectionCt,
-        CancellationToken approvalCt)
+        CancellationToken approvalCt,
+        string? backend = null)
     {
         var background = request.SessionId != sessionId
             && !string.Equals(request.TurnRequestId, turnId.ToString(), StringComparison.Ordinal);
         var approvalId = background ? $"background:{request.SessionId}:{request.CallId}" : $"{turnId}:{request.CallId}";
         var completion = new TaskCompletionSource<ToolApprovalDecision>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var pending = new PendingApproval(approvalId, request.CallId, sessionId, completion);
+        var pending = new PendingApproval(approvalId, request.CallId, sessionId, completion, backend);
         if (!pendingApprovals.TryAdd(approvalId, pending))
         {
             return ToolApprovalDecision.Deny("A duplicate approval request is already pending.");
@@ -1548,6 +1643,7 @@ public sealed class DaemonServer : IAsyncDisposable
                 ["background"] = background,
                 ["childSessionId"] = background ? request.SessionId : null,
             };
+            if (backend is not null) details["backend"] = backend;
             await WriteAsync(writer, writerGate, background ? 0 : turnId, "approval_request", request.ToolName,
                 connectionCt, sessionId, details).ConfigureAwait(false);
 
@@ -1938,8 +2034,10 @@ public sealed class DaemonServer : IAsyncDisposable
     private sealed class ActiveTurn(
         AgentSession session,
         WorkspaceInfo workspace,
-        CancellationTokenSource cancellation)
+        CancellationTokenSource cancellation,
+        ExecutionBackend backend)
     {
+        public ExecutionBackend Backend { get; } = backend;
         public AgentSession Session { get; } = session;
         public WorkspaceInfo Workspace { get; } = workspace;
         public CancellationTokenSource Cancellation { get; } = cancellation;
@@ -1957,8 +2055,10 @@ public sealed class DaemonServer : IAsyncDisposable
         string approvalId,
         string callId,
         string sessionId,
-        TaskCompletionSource<ToolApprovalDecision> completion)
+        TaskCompletionSource<ToolApprovalDecision> completion,
+        string? backend)
     {
+        public string? Backend { get; } = backend;
         public string ApprovalId { get; } = approvalId;
         public string CallId { get; } = callId;
         public string SessionId { get; } = sessionId;
@@ -2070,9 +2170,10 @@ public sealed class DaemonServer : IAsyncDisposable
             catch (ObjectDisposedException) { return CompactionJson(new("noop", "压缩已结束。")); }
             return CompactionJson(new("cancelling", null));
         }
+        using var backendLease = BackendGate.EnterNative(ct);
         if (session.Header.Archived)
             return CompactionJson(new("failed", "恢复已归档的会话后才能压缩。"));
-        if (context.ActiveTurns.Values.Any(turn => turn.Session.Scope == key.Scope && turn.Session.Header.Id == key.Id))
+        if (context.ActiveTurns.Values.Any(turn => turn.Task?.IsCompleted != true && turn.Session.Scope == key.Scope && turn.Session.Header.Id == key.Id))
             return CompactionJson(new("busy", "会话正在运行，请在本轮结束后压缩。"));
 
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);

@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url'
 const script = fileURLToPath(import.meta.url)
 const root = dirname(dirname(script))
 const out = resolve(process.argv[2] ?? join(root, 'out'))
+const onlyAcp = process.env.SEEKCLAW_VISUAL_ONLY_ACP === '1'
+const nativeOnly = process.env.SEEKCLAW_VISUAL_NATIVE_ONLY === '1'
 const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
@@ -136,8 +138,13 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const checks = []
   const handle = (channel, handler) => ipcMain.handle(channel, (_event, ...args) => handler(...args))
   const date = '2026-01-05T10:05:00.000Z'
+  const acpLegacyTitle = '旧 ACP 会话的输入标题'
+  const acpAcceptedTitle = '已接收的 ACP 会话标题'
+  const acpFreshTitle = '新 ACP 会话首条消息'
   const saved = {
-    id: 'visual-session', title: sessionTitle, titleSource: 'manual', workspace,
+    id: 'visual-session', title: onlyAcp ? acpLegacyTitle : sessionTitle,
+    titleSource: onlyAcp ? 'input' : 'manual', workspace,
+    ...(onlyAcp ? { llmRounds: 1 } : {}),
     createdAt: date, updatedAt: date, modelRef: standardModel, reasoningLevel: 'high', hasStarted: true
   }
   const contextUsage = {
@@ -162,6 +169,61 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     { role: 'assistant', modelRef: models[0], text: `### ${reply}\n\n侧栏可折叠，消息和输入区继续使用独立的内容列。\n\n1. 宽屏：保持聊天内容可读。\n2. 窄窗：保留发送与模型操作。\n\n${'```'}ts\nexport const desktopLayout = { sidebar: "collapsible", composer: "always-reachable" };\n${'```'}\n\n| 场景 | 预期 |\n| --- | --- |\n| 工作面板 | 聊天仍可用 |\n| 跟随系统 | 及时切换明暗 |` },
   ]
   let configuredDefault = standardModel
+  let acpStatus = { enabled: nativeOnly, available: nativeOnly }
+  const acpReply = '来自离线 ACP 的响应'
+  const acpResetPrompt = 'ACP reset to defaults'
+  const acpResetReply = '已恢复 ACP 默认选项'
+  const acpModels = [
+    { modelId: 'fixture-acp', name: 'ACP Fixture Model' },
+    { modelId: 'fixture-second', name: 'Gemini Fixture with a Long Display Name' }
+  ]
+  const [defaultAcpModel, alternateAcpModel] = acpModels
+  const defaultAcpEfforts = [
+    { value: 'agy-balanced', name: 'Balanced' },
+    { value: 'agy-focused', name: 'Focused' }
+  ]
+  const alternateAcpEfforts = [
+    { value: 'agy-quick', name: 'Quick' },
+    { value: 'agy-expansive', name: 'Expansive' }
+  ]
+  const [defaultAcpEffort, focusedAcpEffort] = defaultAcpEfforts
+  const [, alternateAcpEffort] = alternateAcpEfforts
+  const effortOptionsFor = model => model === alternateAcpModel.modelId ? alternateAcpEfforts : defaultAcpEfforts
+  const acpQuota = { groups: [
+    {
+      label: 'ACP Fixture Quota A', models: [defaultAcpModel.name], limits: [
+        { kind: 'weekly', remainingPercent: 78 }, { kind: 'fiveHour', remainingPercent: 36 }
+      ]
+    },
+    {
+      label: 'ACP Fixture Quota B', models: [alternateAcpModel.modelId], limits: [
+        { kind: 'weekly', remainingPercent: 17 }, { kind: 'fiveHour', remainingPercent: 84 }
+      ]
+    }
+  ] }
+  const acpQuotaUnavailable = { groups: [], detail: 'Antigravity 额度暂不可用' }
+  let acpQuotaSnapshot = acpQuota
+  const acpModes = [
+    { value: 'default', name: 'Default' },
+    { value: 'accept-edits', name: 'Accept edits' },
+    { value: 'auto', name: 'Auto' },
+    { value: 'plan', name: 'Plan' },
+  ]
+  const acpSessionDetails = (model = defaultAcpModel.modelId, effort = effortOptionsFor(model)[0].value, singleton = false, mode = 'default') => ({
+    models: { currentModelId: model, availableModels: singleton ? [defaultAcpModel] : acpModels },
+    configOptions: [
+      { id: 'mode', category: 'mode', type: 'select', currentValue: mode, options: acpModes },
+      { category: 'thought_level', currentValue: effort, options: singleton ? [defaultAcpEffort] : effortOptionsFor(model) },
+    ],
+  })
+  let freshAcpSessionId
+  let resolveAcpReply
+  let acceptFreshAcpTitle
+  let resolveAcpCrash
+  const approvalCommand = `# offline fixture\nWrite-Output '${'longtoken'.repeat(160)}'\n# end of command`
+  const approvalTitle = approvalCommand.split('\n')[1].slice(0, 200)
+  const approvalArgs = { command: approvalCommand, cwd: workspace }
+  const acpApprovalDecision = new Map()
   const reasoningPreferences = new Map()
   const requestDefault = ref => reasoningPreferences.get(ref) ?? catalogLevels[ref]?.catalogDefault ?? 'auto'
   let pendingModelWrite
@@ -218,6 +280,32 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const pending = pendingModelWrite
     if (pending && (method === 'model.switch' && params.model === pending.model ||
       method === 'session.update' && params.modelRef === pending.model)) await pending.ready
+    if (method === 'acp.status') return result(acpStatus)
+    if (method === 'acp.quota') return result(acpQuotaSnapshot)
+    if (method === 'acp.options') {
+      assert.equal(acpStatus.enabled, true)
+      const model = params?.acpModel ?? defaultAcpModel.modelId
+      assert.ok(acpModels.some(choice => choice.modelId === model), 'ACP discovery must target an advertised model')
+      return result({ ...acpSessionDetails(model), defaultModelId: defaultAcpModel.modelId, defaultReasoningId: defaultAcpEffort.value })
+    }
+    if (method === 'acp.probe') {
+      const executablePath = params?.executablePath ?? acpStatus.executablePath
+      const status = { ...acpStatus, executablePath, resolvedExecutablePath: executablePath, available: true, version: '1.5.20' }
+      if (executablePath === acpStatus.executablePath) acpStatus = status
+      return result(status)
+    }
+    if (method === 'acp.update') {
+      acpStatus = { ...acpStatus, ...params }
+      // Enabling ACP probes the saved executable before publishing the status.
+      if (params.enabled) acpStatus = {
+        ...acpStatus, available: true, resolvedExecutablePath: acpStatus.executablePath, version: '1.5.20'
+      }
+      window.webContents.send('daemon:event', { id: 0, event: 'acp.changed', data: '', details: acpStatus })
+      return result(acpStatus)
+    }
+    if (method === 'acp.historyPreview') return result(params.sessionId === freshAcpSessionId
+      ? { required: false }
+      : { required: true, text: '用户：离线历史预览', revision: 'fixture-revision' })
     if (method === 'agent.mode.get') return { data: 'ask' }
     if (method === 'model.catalog') {
       return result(models.map(ref => ({
@@ -287,11 +375,76 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const request = pendingCompaction = { sessionId: params.id, ...Promise.withResolvers() }
       try { return await request.promise } finally { pendingCompaction = undefined }
     }
+    if (method === 'agent.approve') {
+      const decision = acpApprovalDecision.get(params.approvalId)
+      assert.ok(decision, `Unexpected approval id: ${params.approvalId}`)
+      decision.resolve(params)
+      return result({ accepted: true })
+    }
     if (method === 'agent.cancel') {
       assert.deepEqual(params, { requestId: recoveryRequestId })
       return result({ cancelled: true })
     }
     if (method === 'chat') {
+      if (params.expectedBackend === 'acp') {
+        assert.equal(acpStatus.enabled, true)
+        const crash = params.message === 'ACP crash draft'
+        const fresh = params.message === acpFreshTitle
+        const reset = params.message === acpResetPrompt
+        assert.equal(params.acpMode, crash ? 'default' : (fresh || reset) ? 'accept-edits' : 'plan')
+        const [expectedModel, expectedEffort] = fresh || crash ? [alternateAcpModel, alternateAcpEffort]
+          : reset ? [defaultAcpModel, defaultAcpEffort] : []
+        assert.equal(params.acpModel, expectedModel?.modelId, 'ACP model sent with the prompt')
+        assert.equal(params.acpReasoning, expectedEffort?.value, 'ACP effort sent with the prompt')
+        assert.equal(params.expectedBackend, 'acp')
+        assert.equal(params.acpHistoryRevision, fresh || reset ? undefined : 'fixture-revision')
+        if (fresh) {
+          assert.equal(sessions.get(params.sessionId).header.title, undefined, 'The draft placeholder must not be saved as a title')
+          freshAcpSessionId = params.sessionId
+          await new Promise(resolve => { acceptFreshAcpTitle = resolve })
+        }
+        if (reset) assert.equal(params.sessionId, freshAcpSessionId, 'Reapply the defaults to the existing ACP session')
+        const sessionDetails = acpSessionDetails(params.acpModel, params.acpReasoning, reset, params.acpMode)
+        if (!reset && !crash) {
+          sessionDetails.defaultModelId = defaultAcpModel.modelId
+          sessionDetails.defaultReasoningId = defaultAcpEffort.value
+        }
+        for (const [event, details] of [
+          ['acp.session', sessionDetails],
+          ['acp.usage', { used: 321, size: 64000 }]
+        ]) window.webContents.send('daemon:event', { id: 822, event, details, data: '', sessionId: params.sessionId })
+        if (reset) {
+          sessions.get(params.sessionId).messages.push({ role: 'user', text: params.message }, { role: 'assistant', text: acpResetReply })
+          return { id: 822, event: 'done', data: acpResetReply }
+        }
+        if (crash) {
+          const emitApproval = (approvalId, args) => window.webContents.send('daemon:event', {
+            id: 823, event: 'approval_request', data: approvalTitle, sessionId: params.sessionId, requestMethod: 'chat',
+            details: { approvalId, callId: approvalId, backend: 'acp', mutating: true,
+              toolName: approvalTitle, summary: approvalTitle, arguments: JSON.stringify(args) }
+          })
+          for (const approvalId of ['visual-acp-allow', 'visual-acp-deny']) {
+            const decision = Promise.withResolvers()
+            acpApprovalDecision.set(approvalId, decision)
+            emitApproval(approvalId, approvalId === 'visual-acp-allow' ? approvalArgs : {})
+            try { await decision.promise } finally { acpApprovalDecision.delete(approvalId) }
+          }
+          emitApproval('visual-acp-crash', {})
+          await new Promise(resolve => { resolveAcpCrash = resolve })
+          const error = 'Antigravity CLI stopped unexpectedly.'
+          window.webContents.send('daemon:event', { id: 823, event: 'error', data: error,
+            sessionId: params.sessionId, requestMethod: 'chat', details: { backend: 'acp' } })
+          throw new Error(error)
+        }
+        const session = sessions.get(params.sessionId)
+        const title = fresh ? acpFreshTitle : acpAcceptedTitle
+        session.header = { ...session.header, title, titleSource: 'generated', hasStarted: true }
+        window.webContents.send('daemon:event', { id: 0, event: 'session.title', data: '', sessionId: params.sessionId,
+          details: { backend: 'acp', sessionId: params.sessionId, title, generating: false } })
+        await new Promise(resolve => { resolveAcpReply = resolve })
+        session.messages.push({ role: 'user', text: params.message }, { role: 'assistant', text: acpReply })
+        return { id: 822, event: 'done', data: acpReply }
+      }
       const session = sessions.get(params.sessionId)
       if (session?.header.id === compactSession.id) {
         assert.ok(!pendingRecoveryChat)
@@ -318,32 +471,63 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
   let folderPickerCalls = 0
   handle('app:select-workspace', () => { folderPickerCalls++; return pickedWorkspace })
-  const browserTabs = ['浏览器验收一', '浏览器验收二'].map((title, index) => ({
-    id: `fixture-tab-${index + 1}`, title, url: 'about:blank', loading: false, canGoBack: false, canGoForward: false,
+  const browserOrigin = 'https://browser-fixture.invalid'
+  const browserFavicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#335bbe"/></svg>')
+  const blankBrowserTab = { url: 'about:blank', loading: false, canGoBack: false, canGoForward: false }
+  const browserTabs = ['页面一', '页面二'].map((title, index) => ({
+    ...blankBrowserTab, id: `fixture-tab-${index + 1}`, title, url: `${browserOrigin}/page-${index + 1}`,
+    faviconUrl: browserFavicon, agentControlled: index === 0, canGoBack: index === 0,
   }))
+  const newBrowserTab = { ...blankBrowserTab, id: 'fixture-tab-new', title: '新页面' }
   const browserScope = 'visual-fixture-browser'
   let browserState = null
   const browserCommands = []
+  const externalBrowserLinks = []
+  const browserDecisions = []
   let browserOverlay = false
+  let browserLayout = null
+  const browserLayouts = []
   handle('browser:state', id => browserState?.sessionId === id ? browserState : null)
   handle('browser:open', ({ sessionId }) => {
     assert.equal(sessionId, saved.id)
     return browserState ??= {
       scope: browserScope, sessionId, tabs: browserTabs,
-      activeTabId: browserTabs[0].id, paused: false, busy: false
+      activeTabId: browserTabs[0].id, paused: false, busy: true
     }
   })
   handle('browser:command', (scope, command) => {
     browserCommands.push({ scope, command })
     assert.equal(scope, browserScope)
-    assert.equal(command.action, 'close')
-    assert.ok(browserState.tabs.some(tab => tab.id === command.tab_id))
-    const tabs = browserState.tabs.filter(tab => tab.id !== command.tab_id)
-    const activeTabId = tabs.some(tab => tab.id === browserState.activeTabId) ? browserState.activeTabId : tabs[0]?.id
-    return browserState = { ...browserState, tabs, activeTabId }
+    const { tabs, activeTabId } = browserState
+    const target = tabs.find(tab => tab.id === (command.tab_id ?? activeTabId))
+    if (command.action === 'open') {
+      return browserState = { ...browserState, tabs: [...tabs, newBrowserTab], activeTabId: newBrowserTab.id }
+    }
+    assert.ok(target)
+    if (command.action === 'select') return browserState = { ...browserState, activeTabId: target.id }
+    if (command.action === 'close') {
+      const remaining = tabs.filter(tab => tab !== target)
+      return browserState = { ...browserState, tabs: remaining, activeTabId: target.id === activeTabId ? remaining[0]?.id : activeTabId }
+    }
+    const changes = {
+      back: { url: `${browserOrigin}/previous`, canGoBack: false, canGoForward: true },
+      forward: { url: browserTabs[0].url, canGoBack: true, canGoForward: false },
+      reload: {},
+      navigate: { url: command.url },
+    }[command.action]
+    assert.ok(changes, `Unexpected fixture browser command: ${command.action}`)
+    return browserState = { ...browserState, tabs: tabs.map(tab => tab === target ? { ...tab, ...changes } : tab) }
   })
+  handle('app:open-link', href => {
+    externalBrowserLinks.push(href)
+    return { ok: true, kind: 'external', target: href }
+  })
+  handle('browser:approval-decide', decision => { browserDecisions.push(decision) })
   handle('browser:overlay', visible => { browserOverlay = visible })
-  handle('browser:layout', () => { })
+  handle('browser:layout', layout => {
+    browserLayout = layout
+    browserLayouts.push(layout)
+  })
 
   const window = new BrowserWindow({
     width: 1360, height: 880, minWidth: 760, minHeight: 620, useContentSize: true,
@@ -1243,80 +1427,262 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
 
   async function browserScenario() {
+    const panel = selectors.browserPanel
+    const collapse = selectors.browserCollapse
     const more = '.conversation-toolbar button[aria-label="更多操作"]'
+    const button = label => `${panel} button[aria-label="${label}"]`
+    const add = button('新标签页')
+    const expand = button('放大会话浏览器')
+    const restore = button('还原浏览器分栏')
+    const external = button('在外部浏览器中打开')
+    const address = `${panel} input[aria-label="浏览器地址"]`
+    const separator = `${panel} [role="separator"]`
+    const strip = `${panel} .browser-tab-strip`
     const [first, second] = browserTabs
-    const tab = item => '[role="tab"][title="' + item.title + '"]'
-    const close = item => 'button[aria-label="关闭标签页：' + item.title + '"]'
+    const tab = item => `${panel} [role="tab"][title="${item.title}"]`
+    const close = item => button('关闭标签页：' + item.title)
+    const addressIs = url => evaluate((s, value) => document.querySelector(s)?.value === value, address, url)
     const closeVisible = item => evaluate(s => {
       const style = getComputedStyle(document.querySelector(s))
       return Number(style.opacity) > 0 && style.pointerEvents !== 'none'
     }, close(item))
+    const hasFavicon = item => evaluate(s => {
+      const image = document.querySelector(s + ' .browser-tab-favicon')
+      return Boolean(image?.complete && image.naturalWidth)
+    }, tab(item))
+    const publish = patch => contents.send('browser:changed', browserState = { ...browserState, ...patch })
     const open = async () => {
       await click(more)
       await click('[role="menu"][aria-label="更多会话操作"] [role="menuitem"]', '会话浏览器')
-      await until(() => visible(selectors.browserPanel), 'conversation browser opens')
+      await until(() => visible(panel), 'conversation browser opens')
     }
-    await open()
-    await captionClear(selectors.browserCollapse)
-    const headerGeometry = await evaluate((panelSelector, collapseSelector) => {
-      const header = document.querySelector(panelSelector)?.querySelector(':scope > .workspace-side-panel-header')
-      const heading = header?.querySelector('.workspace-side-panel-heading')
-      const actions = header?.querySelector('.workspace-side-panel-actions')
-      const button = actions?.querySelector(collapseSelector)
-      if (!heading || !button) return null
-      const rect = element => element.getBoundingClientRect().toJSON()
-      const headerStyle = getComputedStyle(header)
-      const headerRect = rect(header)
+    const metrics = () => evaluate(s => {
+      const rect = el => el.getBoundingClientRect().toJSON()
+      const dock = document.querySelector(s)
+      const head = dock.querySelector(':scope > header')
+      const nav = dock.querySelector(':scope > .browser-navigation')
+      const viewport = dock.querySelector(':scope > .browser-viewport')
       return {
-        header: headerRect, heading: rect(heading), actions: rect(actions), button: rect(button),
-        contentRight: headerRect.right - parseFloat(headerStyle.borderRightWidth) - parseFloat(headerStyle.paddingRight),
-        enabled: !button.disabled && button.getAttribute('aria-disabled') !== 'true',
+        dock: rect(dock), workspace: rect(dock.parentElement), chat: rect(document.querySelector('.workspace-main')),
+        head: rect(head), nav: rect(nav), viewport: rect(viewport),
+        expanded: dock.classList.contains('is-expanded'),
+        sidebarAnimating: dock.closest('.app-body').getAnimations().some(animation =>
+          animation.transitionProperty === 'grid-template-columns' && animation.playState !== 'finished'),
+        twoRows: head.nextElementSibling === nav && nav.nextElementSibling === viewport &&
+          head.querySelector('[role="tablist"]') && !head.querySelector('h2, .browser-panel-title'),
+        addressRadius: parseFloat(getComputedStyle(nav.querySelector('input')).borderTopLeftRadius),
       }
-    }, selectors.browserPanel, selectors.browserCollapse)
-    assert.ok(headerGeometry, 'Browser collapse control must belong to the shared side panel header actions')
-    const { header, heading, actions, button, contentRight, enabled } = headerGeometry
-    const tolerance = 2
-    assert.ok(enabled && button.width && button.height && button.top >= header.top && button.bottom <= header.bottom &&
-      heading.right <= actions.left + tolerance && button.left >= actions.left - tolerance &&
-      Math.abs(button.right - actions.right) <= tolerance && Math.abs(button.right - contentRight) <= tolerance,
-      'Browser collapse control must fit at the trailing edge of the shared header: ' + JSON.stringify(headerGeometry))
-    await layout('conversation browser', [selectors.browserCollapse, tab(first), tab(second)])
-    await evaluate(async () => {
-      await new Promise(resolve => requestAnimationFrame(resolve))
-      const finite = document.getAnimations().filter(animation => animation.effect?.getTiming().iterations !== Infinity)
-      await Promise.allSettled(finite.map(animation => animation.finished))
-    })
+    }, panel)
+    const viewportBounds = ({ x, y, width, height }) => ({ x, y, width, height })
+    async function checkBrowserBounds(label, { expanded = false, width } = {}) {
+      let geometry
+      await until(async () => {
+        geometry = await metrics()
+        return geometry.expanded === expanded && !geometry.sidebarAnimating &&
+          (width === undefined || geometry.dock.width === width) &&
+          browserLayout?.visible && browserLayout.scope === browserScope &&
+          JSON.stringify(browserLayout.bounds) === JSON.stringify(viewportBounds(geometry.viewport))
+      }, `${label}: native view matches the viewport in the requested layout${width === undefined ? '' : ` (${width}px dock)`}`)
+      const { dock, workspace, chat, head, nav, viewport, addressRadius, twoRows } = geometry
+      assert.ok(twoRows && nav.height <= 38 && addressRadius >= 14, `${label}: tab bar above compact navigation`)
+      assert.ok(head.bottom <= nav.top && nav.bottom <= viewport.top && viewport.bottom <= dock.bottom,
+        `${label}: native bounds leave both toolbars clear`)
+      assert.ok(expanded ? !chat.width && Math.abs(dock.left - workspace.left) < 2 : chat.width > 0 && chat.right <= dock.left,
+        `${label}: browser and chat do not overlap`)
+      assert.ok(Math.abs(dock.right - workspace.right) < 2)
+      for (const control of [add, expanded ? restore : expand, collapse]) await captionClear(control)
+      return geometry
+    }
+
+    async function checkBrowserTransition(label, control, options) {
+      const from = browserLayouts.length
+      await click(control)
+      const { viewport } = await checkBrowserBounds(label, options)
+      const layouts = browserLayouts.slice(from)
+      const detached = layouts.indexOf(null)
+      assert.ok(detached !== -1, `${label}: view hides before changing layout`)
+      const visibleLayouts = layouts.slice(detached + 1).filter(layout => layout?.visible)
+      assert.ok(visibleLayouts.length > 0, `${label}: view is reattached`)
+      for (const layout of visibleLayouts) {
+        assert.equal(layout.scope, browserScope)
+        assert.deepEqual(layout.bounds, viewportBounds(viewport), `${label}: no intermediate bounds reach the native view`)
+      }
+    }
+
+    await open()
+    await checkBrowserBounds('split browser')
+    await layout('conversation browser', [collapse, add, expand, tab(first), tab(second), address, external, selectors.composer])
+    const browserFonts = await evaluate((...controls) => controls.map(s => getComputedStyle(document.querySelector(s)).fontFamily), tab(first), address)
+    assert.ok(browserFonts.every(font => font.includes('HarmonyOS Sans SC')), 'Browser chrome uses HarmonyOS Sans SC')
+    await until(() => visible(`${tab(first)} .browser-tab-agent-icon`), 'AI cursor replaces the controlled tab favicon')
+    await until(() => hasFavicon(second), 'uncontrolled tab keeps its site favicon while the agent is busy')
+    assert.equal(await visible(`${tab(first)} .browser-tab-favicon`), false)
+    assert.equal(await visible(`${tab(second)} .browser-tab-agent-icon`), false)
+    await movePointer(collapse)
+    await screenshot('22-wide-conversation-browser')
+    publish({ tabs: [{ ...first, agentControlled: false }, { ...second, agentControlled: true }] })
+    await until(() => hasFavicon(first), 'human takeover restores the same site favicon')
+    await until(() => visible(`${tab(second)} .browser-tab-agent-icon`), 'the other tab keeps its own agent status')
+    publish({ busy: false, tabs: [browserState.tabs[0], { ...second, faviconUrl: 'data:image/png;base64,AAAA' }] })
+    await until(() => visible(`${tab(second)} .browser-tab-fallback-icon`), 'invalid favicon falls back to the browser glyph')
+
+    await click(button('后退'))
+    await until(() => addressIs(`${browserOrigin}/previous`), 'back updates the address')
+    await click(button('前进'))
+    await until(() => addressIs(first.url), 'forward restores the address')
+    await click(button('刷新页面'))
+    await until(() => browserCommands.at(-1)?.command.action === 'reload', 'reload uses the browser command bridge')
+    await click(tab(second))
+    await until(() => addressIs(second.url), 'tab selection updates the address')
+    await click(external)
+    await until(() => externalBrowserLinks.length === 1, 'external browser goes through the existing IPC')
+    assert.deepEqual(externalBrowserLinks, [second.url])
+
+    await click(add)
+    await until(async () => browserState.activeTabId === newBrowserTab.id && await visible(`${tab(newBrowserTab)}[aria-selected="true"]`), 'new tab is selected')
+    await until(() => addressIs('') && browserLayout?.visible === false, 'blank tab hides the native view')
+    assert.ok(await visible(`${tab(newBrowserTab)} .browser-tab-fallback-icon`))
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, external), true)
+    await click(address)
+    await cdp('Input.insertText', { text: 'browser-fixture.invalid/new' })
+    // Chromium's implicit form submission uses the character event for Enter.
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await until(() => addressIs(`${browserOrigin}/new`), 'enter submits the new address')
+    assert.deepEqual(browserCommands.at(-1)?.command, { action: 'navigate', url: `${browserOrigin}/new` })
+    await click(close(newBrowserTab))
+    await until(() => addressIs(first.url), 'closing new tab returns to the original page')
+
     await click(selectors.search)
     await until(() => visible(selectors.searchPopover), 'search opens above the conversation browser')
-    await until(() => browserOverlay, 'native browser overlay bridge hides the view while search is open')
-    await pressKey('Escape', 'Escape', 27)
-    await until(() => !browserOverlay, 'native browser overlay bridge restores the view after search')
-    await movePointer(selectors.browserCollapse)
+    await until(() => browserOverlay && browserLayout?.visible === false, 'search hides the native view')
+    await pressEscape()
+    await until(() => !browserOverlay && browserLayout?.visible, 'search restores the native view')
+    contents.send('browser:approval-request', {
+      id: 'fixture-browser-approval', kind: 'permission', scope: browserScope, sessionId: saved.id,
+      origin: browserOrigin, url: first.url, permission: 'notifications'
+    })
+    const approval = '.browser-approval-dialog'
+    await until(() => visible(approval), 'browser approval opens above its native view')
+    await until(() => browserOverlay && browserLayout?.visible === false, 'approval hides the native view')
+    await click(approval + ' button', '拒绝')
+    await until(() => browserDecisions.length === 1 && !browserOverlay && browserLayout?.visible, 'dismissed approval restores native view')
+    assert.equal(browserDecisions[0].approved, false)
+
+    await movePointer(collapse)
     const fineHover = await evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches)
-    assert.equal(await closeVisible(second), !fineHover, 'Idle tab close is tucked away for a fine hover pointer')
-    await screenshot('22-wide-conversation-browser')
+    assert.equal(await closeVisible(first), true, 'The selected tab always shows its close button')
+    assert.equal(await closeVisible(second), !fineHover, 'An idle inactive tab tucks away its close button on desktop')
     await movePointer(tab(second))
-    await until(() => closeVisible(second), 'hovering a browser tab reveals its close button')
+    await until(() => closeVisible(second), 'hover reveals the inactive tab close button')
     await captionClear(close(second))
-    if (fineHover) assert.equal(await closeVisible(first), false, 'Hover only reveals close on the pointed tab')
     await screenshot('23-wide-browser-tab-close-hover')
-    await movePointer(selectors.browserCollapse)
+    await movePointer(collapse)
     await evaluate(s => document.querySelector(s).focus(), tab(second))
     await pressKey('Tab', 'Tab', 9)
-    await until(() => focusIs(close(second)), 'Tab reaches the browser tab close')
-    await until(() => closeVisible(second), 'keyboard focus reveals the tab close')
+    await until(async () => await focusIs(close(second)) && await closeVisible(second), 'keyboard reaches the inactive tab close button')
     await click(close(second))
-    await until(async () => !(await visible(tab(second))), 'close removes just the targeted browser tab')
-    assert.deepEqual(browserCommands, [{ scope: browserScope, command: { action: 'close', tab_id: second.id } }])
+    await until(async () => !(await visible(tab(second))), 'close removes only the targeted browser tab')
+    assert.deepEqual(browserCommands.at(-1)?.command, { action: 'close', tab_id: second.id })
     assert.ok(await visible(tab(first)))
-    await click(selectors.browserCollapse)
-    await until(async () => !(await visible(selectors.browserPanel)), 'collapse hides the browser panel')
+
+    const splitWidth = (await metrics()).dock.width
+    const { x, y } = await controlPoint(separator, undefined, true)
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
+    await until(() => browserLayout === null, 'the native view detaches before dragging can expose chat')
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + 56, y, button: 'left', buttons: 1 })
+    await until(async () => (await metrics()).dock.width < splitWidth - 40, 'drag shrinks the dock')
+    assert.equal(browserLayout, null, 'No stale native view covers the resized chat during the drag')
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x + 56, y, button: 'left', clickCount: 1 })
+    const draggedWidth = splitWidth - 56
+    await checkBrowserBounds('after dragging', { width: draggedWidth })
+
+    await evaluate(() => window.dispatchEvent(new CustomEvent('seekclaw:image-preview-open', {
+      detail: {
+        src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQlVIBAACbAFSo0dzGAAAAAElFTkSuQmCC',
+        name: '离线图片预览',
+      },
+    })))
+    await until(async () => await visible('.image-preview-panel') && !(await visible(panel)) && browserLayout === null,
+      'image preview suspends the browser and clears native bounds')
+    await click('.image-preview-panel .workspace-side-panel-dismiss')
+    await until(() => visible(panel), 'browser resumes after closing image preview')
+    await checkBrowserBounds('after image preview', { width: draggedWidth })
+
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: '浏览器预览中的草稿' })
+    const draft = await evaluate(s => document.querySelector(s).value, selectors.composer)
+    await checkBrowserTransition('expanded browser', expand, { expanded: true })
+    assert.ok(await visible(selectors.sidebar), 'Expanded preview keeps the task sidebar')
+    assert.equal(await visible(separator), false)
+    await screenshot('26-wide-conversation-browser-expanded')
+    await checkBrowserTransition('restored browser split', restore, { width: draggedWidth })
+    assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), draft)
+    await click(selectors.composer)
+    await pressKey('a', 'KeyA', 65, process.platform === 'darwin' ? 4 : 2)
+    await pressKey('Backspace', 'Backspace', 8)
+
+    const overflowTabs = [first, ...Array.from({ length: 5 }, (_, i) => ({
+      ...first, id: `overflow-tab-${i}`, title: `验收长标签页 ${i + 1}`, agentControlled: false,
+    }))]
+    publish({ tabs: overflowTabs, activeTabId: overflowTabs.at(-1).id })
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' },
+    ] })
+    await until(() => evaluate(() => matchMedia('(prefers-reduced-motion: no-preference)').matches), 'browser motion preference applies')
+    window.setContentSize(760, 680)
+    await until(() => evaluate(() => innerWidth <= 760), 'narrow browser window')
+    await until(async () => !(await visible(selectors.sidebar)), 'narrow split auto-collapses the sidebar')
+    const narrowWidth = (await checkBrowserBounds('narrow browser split')).dock.width
+    await evaluate(() => {
+      const shell = document.querySelector('.app-body')
+      const onTransition = event => {
+        if (event.target !== shell || event.propertyName !== 'grid-template-columns') return
+        window.fixtureBrowserSidebarAnimated = true
+        shell.removeEventListener('transitionrun', onTransition)
+      }
+      shell.addEventListener('transitionrun', onTransition)
+    })
+    await checkBrowserTransition('narrow browser expands with sidebar motion', expand, { expanded: true })
+    assert.ok(await visible(selectors.sidebar), 'Expanding the narrow browser restores the sidebar')
+    assert.ok(await evaluate(() => window.fixtureBrowserSidebarAnimated), 'The sidebar still animates open')
+    await checkBrowserTransition('narrow browser restores with sidebar motion', restore, { width: narrowWidth })
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' },
+    ] })
+    await until(() => evaluate((s, selected) => {
+      const strip = document.querySelector(s)
+      const last = document.querySelector(selected).parentElement
+      return strip.scrollLeft > 0 && last.getBoundingClientRect().right <= strip.getBoundingClientRect().right + 1
+    }, strip, tab(overflowTabs.at(-1))), 'selected tab scrolls into the visible strip')
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, add), true, 'six-tab limit remains enforced')
+    const scrollBefore = await evaluate(s => document.querySelector(s).scrollLeft, strip)
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...await controlPoint(strip, undefined, false), deltaX: 0, deltaY: -200 })
+    await until(() => evaluate((s, before) => document.querySelector(s).scrollLeft < before, strip, scrollBefore), 'wheel scrolls only the tab strip')
+    await layout('narrow browser', [add, expand, collapse, address, external, selectors.composer])
+    await screenshot('27-narrow-conversation-browser')
+    publish({ tabs: [{ ...first, agentControlled: false }], activeTabId: first.id })
+    window.setContentSize(1360, 880)
+    await until(() => visible(selectors.sidebar), 'wide window restores sidebar')
+    await checkBrowserBounds('wide browser after resize', { width: draggedWidth })
+
+    const commandCount = browserCommands.length
+    await click(expand)
+    await click(collapse)
+    await until(async () => !(await visible(panel)) && browserLayout === null && await visible(selectors.composer),
+      'collapsing expanded browser restores chat and detaches the view')
     await open()
-    assert.ok(await visible(tab(first)), 'Collapse must preserve the remaining tab')
-    await click(selectors.browserCollapse)
-    await until(async () => !(await visible(selectors.browserPanel)), 'browser panel closed for other scenarios')
-    assert.equal(browserCommands.length, 1, 'Collapse must not send a browser-tab close command')
-    assert.deepEqual(windowCloseRequests, [], 'Browser controls must not request a window close')
+    assert.ok(await visible(tab(first)), 'Collapsing leaves the tab open')
+    await checkBrowserBounds('reopened in the split', { width: draggedWidth })
+    await click('.thread-row', other.title)
+    await until(async () => await findText('.conversation-title strong', other.title) &&
+      !(await visible(panel)) && browserLayout === null, 'changing conversation detaches the old browser')
+    await click('.thread-row', sessionTitle)
+    await until(async () => await findText('.conversation-title strong', sessionTitle) &&
+      await findText('.conversation-content h3', reply), 'original chat is ready after switching back')
+    assert.equal(browserCommands.length, commandCount, 'Collapse and switching conversations do not close tabs')
+    assert.deepEqual(windowCloseRequests, [], 'Browser controls leave the window open')
+    console.log('PASS: browser chrome, per-tab icons, navigation, native bounds during restore and sidebar motion, approvals, resize and session isolation')
   }
 
   async function modelSelectionScenario() {
@@ -1859,9 +2225,428 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await window.loadFile(join(out, 'renderer', 'index.html'))
     // Capturing the fixture and dispatching CDP input also work with a hidden window.
     console.log('Desktop renderer loaded')
-    await until(() => findText('.thread-row', sessionTitle), 'fixture chat row')
+    await until(() => findText('.thread-row', onlyAcp ? '未命名任务' : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (nativeOnly) {
+      activeScenario = 'native-only Desktop build'
+      assert.equal(await evaluate(() => typeof window.seekclaw.acp), 'undefined')
+      await click(selectors.settings)
+      await click('.settings-nav-item', '连接')
+      assert.equal(await evaluate(() => document.querySelector('[aria-label="Antigravity ACP"]') === null), true)
+      await click(selectors.closeSettings)
+      await startNewTask()
+      await until(() => focusIs(selectors.composer), 'native draft focuses composer')
+      assert.ok(await visible(selectors.model))
+      assert.equal(await visible('[aria-label="Antigravity 思考强度"], [data-acp-quota-trigger]'), false)
+      const prompt = 'Native-only Desktop smoke test'
+      await cdp('Input.insertText', { text: prompt })
+      await until(() => evaluate(s => !document.querySelector(s).disabled, selectors.send), 'native prompt is ready to send')
+      await click(selectors.send)
+      await until(() => findText('.conversation-content p', modelReply), 'native response renders in the conversation')
+      assert.equal(requests.some(({ method }) => method.startsWith('acp.')), false)
+      const chat = requests.find(({ method }) => method === 'chat')
+      assert.equal(chat?.params.message, prompt)
+      assert.equal(chat?.params.acpModel, undefined)
+      assert.equal(chat?.params.acpMode, undefined)
+      assert.deepEqual(errors, [])
+      assert.deepEqual(unexpected, [])
+      console.log('PASS: native-only Desktop hides ACP and sends a native turn')
+      return
+    }
+    if (onlyAcp) {
+      activeScenario = 'optional Antigravity ACP settings and consent'
+      const modeButton = 'button[aria-label="Antigravity 执行模式"]'
+      const modelButton = 'button[aria-label="Antigravity 模型"]'
+      const reasoningButton = 'button[aria-label="Antigravity 思考强度"]'
+      const list = label => `.custom-select-menu[aria-label="Antigravity ${label}"]`
+      const optionLabel = label => `${list(label)} [role=option] strong`
+      const closeChoices = label => until(async () => !await visible(list(label)), `Antigravity ${label} listbox closed`)
+      const checkChoices = async (button, label, choices, selected = choices[0]) => {
+        await closeChoices(label)
+        await until(() => evaluate(s => document.querySelector(s)?.disabled === false, button), `Antigravity ${label} enabled`)
+        await click(button)
+        await until(() => visible(list(label)), `Antigravity ${label} listbox`)
+        const rows = await evaluate(s => [...document.querySelectorAll(`${s} [role=option]`)].map(row => ({
+          label: row.querySelector('strong')?.textContent.trim(),
+          defaultTag: [...row.querySelectorAll('*')].some(element => !element.childElementCount &&
+            element.getClientRects().length > 0 && element.textContent.trim() === '默认'),
+          selected: row.getAttribute('aria-selected') === 'true',
+          checkmark: Boolean(row.querySelector('svg.lucide-check')?.getClientRects().length),
+          legacyCopy: /CLI\s*(默认|当前)/.test(row.textContent),
+        })), list(label))
+        assert.deepEqual(rows, choices.map((choice, index) => ({
+          label: choice.name, defaultTag: index === 0, selected: choice === selected,
+          checkmark: choice === selected, legacyCopy: false,
+        })), `Antigravity ${label} lists advertised options and marks the default and selected values independently`)
+      }
+      const quotaTrigger = '[data-acp-quota-trigger]'
+      const quotaPopover = '[data-acp-quota-popover][role="dialog"]'
+      const checkQuotaPopover = async () => {
+        await until(() => visible(quotaTrigger), 'ACP model quota trigger is visible')
+        await click(quotaTrigger)
+        await until(() => findText(`${quotaPopover} [data-acp-quota-group] h3`, acpQuota.groups[1].label), 'ACP quota groups are visible')
+        const groups = await evaluate(selector => [...document.querySelectorAll(`${selector} [data-acp-quota-group]`)].map(group => ({
+          label: group.querySelector('h3')?.textContent.trim(),
+          limits: [...group.querySelectorAll('[data-acp-quota-limit]')].map(limit => ({
+            kind: limit.getAttribute('data-acp-quota-limit'),
+            remaining: limit.querySelector('[data-acp-quota-remaining]')?.textContent.trim(),
+          })),
+        })), quotaPopover)
+        assert.deepEqual(groups, acpQuota.groups.map(group => ({
+          label: group.label,
+          limits: group.limits.map(limit => ({ kind: limit.kind, remaining: `${limit.remainingPercent}% 剩余` })),
+        })), 'The quota popover reports the weekly and five-hour percentages for both groups')
+        await pressEscape()
+        await until(async () => !await visible(quotaPopover) && await focusIs(quotaTrigger), 'Escape closes the quota popover and restores focus')
+      }
+      const ring = '.context-window-trigger'
+      const usage = '.context-window-popover'
+      const footer = '.composer-region > .composer-caption'
+      const statsToggle = 'input[aria-label="显示会话统计"]'
+      const titleSkeleton = '[aria-label="正在生成任务标题"]'
+      const hasRoundStats = () => evaluate(s => document.querySelector(s)?.textContent.includes('1 轮') === true, footer)
+      const readStatsPreference = () => evaluate(() => localStorage.getItem('seekclaw-show-session-stats'))
+      const titleVisible = async title => await findText('.conversation-title strong', title) && await findText('.thread-row-title', title)
+      const setDraft = text => evaluate(({ selector, text }) => {
+        const field = document.querySelector(selector)
+        field.value = text
+        field.dispatchEvent(new Event('input', { bubbles: true }))
+      }, { selector: selectors.composer, text })
+      const checkFooter = async () => {
+        assert.deepEqual(await evaluate(s => {
+          const caption = document.querySelector(s)
+          const frame = document.querySelector('.composer-region .composer-frame')
+          return {
+            below: caption.previousElementSibling === frame && caption.getBoundingClientRect().top >= frame.getBoundingClientRect().bottom,
+            centered: getComputedStyle(caption).textAlign === 'center',
+            onlyNotice: document.querySelectorAll(s).length === 1 && !caption.textContent.includes('1 轮'),
+          }
+        }, footer), { below: true, centered: true, onlyNotice: true })
+      }
+      const checkUsage = async () => {
+        await click(ring)
+        await until(() => visible(usage), 'context usage popover opens')
+        assert.ok(await findText(`${usage} dd`, '321 tokens'))
+        assert.ok(await findText(`${usage} dd`, '64,000 tokens'))
+        assert.ok(await findText(`${usage} dd`, 'Antigravity CLI'))
+        assert.equal(await evaluate(s => document.querySelector(s).textContent.includes('模型用量'), usage), false)
+        await pressEscape()
+        await until(async () => await focusIs(ring) && !await visible(usage), 'context popover closes and restores focus')
+      }
+      assert.ok(await visible(selectors.model))
+      await until(hasRoundStats, 'native stats before enabling ACP')
+      await click(selectors.settings)
+      await click('.settings-nav-item', '外观')
+      await until(() => visible(statsToggle), 'stats switch before enabling ACP')
+      assert.equal(await evaluate(s => document.querySelector(s).checked, statsToggle), true)
+      await click('.settings-nav-item', '连接')
+      const section = '[aria-label="Antigravity ACP"]'
+      const path = `${section} input[type=text]`
+      const toggle = `${section} input[type=checkbox]`
+      await until(() => visible(path), 'ACP connection settings')
+      assert.equal(await evaluate(s => document.querySelector(s).checked, toggle), false)
+      const candidate = join(workspace, 'fake-agy.exe')
+      await evaluate(({ selector, candidate }) => {
+        const field = document.querySelector(selector)
+        field.value = candidate
+        field.dispatchEvent(new Event('input', { bubbles: true }))
+      }, { selector: path, candidate })
+      await click(`${section} button`, '重新检测')
+      await until(() => findText(`${section} small`, '检测结果来自当前输入路径。点击保存后生效。'), 'candidate probe remains a draft')
+      assert.equal(await evaluate(s => document.querySelector(s).value, path), candidate)
+      assert.equal(await evaluate(s => [...document.querySelectorAll(`${s} button`)].find(b => b.textContent.trim() === '保存').disabled, section), false)
+      assert.equal(acpStatus.executablePath, undefined)
+      await click(`${section} button`, '保存')
+      await until(() => findText(`${section} small`, '版本 1.5.20'), 'saved path re-probed')
+      assert.equal(acpStatus.executablePath, candidate)
+      await evaluate(s => document.querySelector(s).click(), toggle)
+      await until(() => evaluate(s => document.querySelector(s)?.checked, toggle), 'ACP toggle enabled')
+      await click('.settings-nav-item', '外观')
+      assert.equal(await evaluate(s => document.querySelector(s) !== null, statsToggle), false)
+      assert.equal(await readStatsPreference(), null)
+      await click(selectors.closeSettings)
+      await until(() => findText(`${modeButton} .custom-select-value`, 'Plan'), 'custom Plan mode visible')
+      await until(() => titleVisible(acpLegacyTitle), 'saved ACP input title in conversation and sidebar')
+
+      activeScenario = 'Antigravity ACP selection on an untouched draft'
+      const draftStart = requests.length
+      await startNewTask()
+      await until(() => findText(`${modeButton} .custom-select-value`, 'Plan'), 'new ACP thread starts in Plan')
+      assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), '')
+      await checkQuotaPopover()
+      await until(() => findText(quotaTrigger, '36%'), 'Default model quota ring shows the five-hour minimum')
+      await checkChoices(reasoningButton, '思考强度', defaultAcpEfforts)
+      await click(optionLabel('思考强度'), focusedAcpEffort.name)
+      await checkChoices(modelButton, '模型', acpModels)
+      await click(optionLabel('模型'), alternateAcpModel.name)
+      await until(() => findText(quotaTrigger, '17%'), 'Alternate model quota ring shows the weekly minimum of its group')
+      await checkChoices(reasoningButton, '思考强度', alternateAcpEfforts)
+      assert.ok(requests.slice(draftStart).some(({ method, params }) =>
+        method === 'acp.options' && params?.acpModel === alternateAcpModel.modelId && !params.sessionId),
+        'The draft probes the selected model before creating its chat session')
+      await click(optionLabel('思考强度'), alternateAcpEffort.name)
+      await checkChoices(modelButton, '模型', acpModels, alternateAcpModel)
+      await pressEscape()
+      await closeChoices('模型')
+      await checkChoices(reasoningButton, '思考强度', alternateAcpEfforts, alternateAcpEffort)
+      await pressEscape()
+      await closeChoices('思考强度')
+      assert.deepEqual(requests.slice(draftStart).filter(({ method }) => method === 'chat'), [],
+        'Opening and changing ACP draft selectors must not send a prompt')
+      await click(modeButton)
+      await until(() => visible(list('执行模式')), 'draft execution modes available after capability probe')
+      assert.deepEqual(await evaluate(s => [...document.querySelectorAll(s)].map(item => item.textContent.trim()), optionLabel('执行模式')),
+        acpModes.map(({ name }) => name))
+      assert.ok(await findText(`${list('执行模式')} [aria-selected=true] strong`, 'Plan'), 'Provider probe Default does not override the draft Plan')
+      await click(optionLabel('执行模式'), 'Accept edits')
+      await until(() => findText(`${modeButton} .custom-select-value`, 'Accept edits'), 'Accept edits selected before the first prompt')
+      await setDraft(acpFreshTitle)
+      await click(selectors.send)
+      await until(() => acceptFreshAcpTitle, 'fresh ACP turn is queued at the fake CLI')
+      assert.ok(await findText('.conversation-title strong', '新任务'))
+      assert.equal(await visible(titleSkeleton), false)
+      const previousReplyGate = resolveAcpReply
+      acceptFreshAcpTitle()
+      await until(() => titleVisible(acpFreshTitle) && resolveAcpReply !== previousReplyGate, 'fresh ACP title accepted before assistant reply')
+      assert.equal(await visible(titleSkeleton), false)
+      resolveAcpReply()
+      await until(() => findText('.conversation-content p', acpReply), 'fresh ACP turn completed')
+      assert.ok(await titleVisible(acpFreshTitle))
+      assert.equal(await visible(titleSkeleton), false)
+
+      activeScenario = 'Antigravity ACP default selection and singleton menus'
+      await checkChoices(modelButton, '模型', acpModels, alternateAcpModel)
+      await click(optionLabel('模型'), defaultAcpModel.name)
+      await until(() => findText(`${modelButton} .custom-select-value`, defaultAcpModel.name), 'default model restored')
+      await until(() => findText(quotaTrigger, '36%'), 'Restoring the default model restores its quota ring')
+      await checkChoices(reasoningButton, '思考强度', defaultAcpEfforts)
+      await click(optionLabel('思考强度'), defaultAcpEffort.name)
+      await until(() => findText(`${reasoningButton} .custom-select-value`, defaultAcpEffort.name), 'default effort restored')
+      await setDraft(acpResetPrompt)
+      await click(selectors.send)
+      await until(() => findText('.conversation-content p', acpResetReply), 'ACP follow-up applies defaults')
+      await checkChoices(modelButton, '模型', [defaultAcpModel])
+      await pressEscape()
+      await closeChoices('模型')
+      await checkChoices(reasoningButton, '思考强度', [defaultAcpEffort])
+      await pressEscape()
+      await closeChoices('思考强度')
+
+      activeScenario = 'Antigravity ACP history consent and crash recovery'
+      await click('.thread-row-title', acpLegacyTitle)
+      await until(() => titleVisible(acpLegacyTitle), 'previous ACP conversation restored')
+      await checkFooter()
+      assert.equal(await visible(selectors.model), false)
+      assert.equal(await visible('.composer-toolbar select'), false)
+      await click(ring)
+      await until(() => findText(`${usage} dd`, '等待 Antigravity 上报'), 'unreported context is unavailable')
+      await pressEscape()
+      const beforeLegacyChat = requests.filter(r => r.method === 'chat').length
+      await setDraft('ACP draft')
+      await until(() => evaluate(s => document.querySelector(s)?.disabled === false, selectors.send), 'Restored ACP session is ready to send')
+      await click(selectors.send)
+      await until(() => findText('.confirmation-dialog p', '用户：离线历史预览'), 'historical consent')
+      assert.ok(await evaluate(s => document.querySelector(s).disabled, modeButton))
+      assert.ok(await evaluate(s => document.querySelector(s).disabled, ring))
+      await click('.confirmation-dialog button', '取消')
+      await until(async () => !await visible('.confirmation-dialog'), 'historical consent dismissed')
+      assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), 'ACP draft')
+      assert.equal(requests.filter(r => r.method === 'chat').length, beforeLegacyChat)
+      await click(selectors.send)
+      await until(() => findText('.confirmation-dialog p', '用户：离线历史预览'), 'historical consent shown again')
+      await click('.confirmation-dialog button', '发送历史并继续')
+      await until(() => titleVisible(acpAcceptedTitle), 'title arrives before ACP reply')
+      assert.equal(await visible(titleSkeleton), false)
+      assert.ok(await visible('button[aria-label="停止生成"]'))
+      await checkUsage()
+      resolveAcpReply()
+      await until(() => findText('.conversation-content p', acpReply), 'ACP assistant response')
+      await until(() => findText(`${modelButton} .custom-select-value`, 'ACP Fixture Model'), 'reported model')
+      assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), '')
+      assert.equal(await visible(titleSkeleton), false)
+      assert.ok(await titleVisible(acpAcceptedTitle))
+      await checkFooter()
+      const acpPlacement = () => evaluate(({ modeButton, modelButton, reasoningButton, quotaTrigger, ring, send }) => {
+        const controls = [modelButton, reasoningButton, quotaTrigger, ring, send].map(selector => document.querySelector(selector))
+        const buttons = controls.map(control => control.getBoundingClientRect())
+        const [, reasoning, quota, context] = buttons
+        return {
+          left: Boolean(document.querySelector(modeButton).closest('.composer-toolbar-left')),
+          right: controls.every(control => control.closest('.composer-toolbar-right')),
+          oneRow: Math.max(...buttons.map(button => button.top)) - Math.min(...buttons.map(button => button.top)) < 5,
+          quotaBetweenReasoningAndContext: reasoning.right <= quota.left && quota.right <= context.left,
+          noSelects: document.querySelectorAll('.composer-toolbar select').length === 0,
+        }
+      }, { modeButton, modelButton, reasoningButton, quotaTrigger, ring, send: selectors.send })
+      assert.deepEqual(await acpPlacement(), {
+        left: true, right: true, oneRow: true, quotaBetweenReasoningAndContext: true, noSelects: true
+      })
+      await screenshot('40-acp-wide-light-composer')
+      await checkChoices(modelButton, '模型', acpModels)
+      await click(optionLabel('模型'), alternateAcpModel.name)
+      await until(() => focusIs(modelButton), 'model selection restores focus')
+      await checkChoices(reasoningButton, '思考强度', alternateAcpEfforts)
+      await pressKey('End', 'End', 35)
+      await pressKey('Enter', 'Enter', 13)
+      await until(() => findText(`${reasoningButton} .custom-select-value`, 'Expansive'), 'dynamic ACP reasoning selected by keyboard')
+      await click(modeButton)
+      await until(() => visible(list('执行模式')), 'custom ACP execution listbox')
+      assert.ok(await findText(`${list('执行模式')} [aria-selected=true] strong`, 'Plan'))
+      await pressEscape()
+      await until(async () => await focusIs(modeButton) && !await visible(list('执行模式')), 'Escape closes ACP menu and restores focus')
+      await pressKey('ArrowDown', 'ArrowDown', 40)
+      await pressKey('Home', 'Home', 36)
+      await pressKey('Enter', 'Enter', 13)
+      await until(() => findText(`${modeButton} .custom-select-value`, 'Default'), 'Default mode selected by keyboard')
+
+      await click(selectors.settings)
+      await click('.settings-nav-item', '外观')
+      await click('button[title="深色模式"]')
+      await colorMode('dark', 'dark')
+      await click(selectors.closeSettings)
+      window.setContentSize(760, 680)
+      await until(() => evaluate(() => innerWidth === 760), '760px ACP viewport')
+      if (await visible(selectors.sidebar)) {
+        await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
+        await until(async () => !(await visible(selectors.sidebar)), 'ACP narrow sidebar collapsed')
+      }
+      assert.deepEqual(await acpPlacement(), {
+        left: true, right: true, oneRow: true, quotaBetweenReasoningAndContext: true, noSelects: true
+      })
+      await checkFooter()
+      await screenshot('41-acp-narrow-dark-composer')
+      await click(ring)
+      await until(() => visible(usage), 'narrow ACP usage popover')
+      await screenshot('42-acp-narrow-dark-context-usage')
+      await pressEscape()
+      await until(async () => !await visible(usage), 'narrow context usage closes before resizing')
+      // Exercise a composer as narrow as a split workspace can make it.
+      window.setMinimumSize(420, 620)
+      window.setContentSize(420, 680)
+      await until(() => evaluate(() => innerWidth === 420), '420px approval viewport')
+      await setDraft('ACP crash draft')
+      await until(() => evaluate(s => document.querySelector(s)?.disabled === false, selectors.send), 'send enabled in the approval viewport')
+      // Drive the send handler independently of CDP hit-testing during the native resize.
+      await evaluate(s => document.querySelector(s).click(), selectors.send)
+      await until(() => findText('.confirmation-dialog p', '用户：离线历史预览'), 'historical consent before simulated crash')
+      await click('.confirmation-dialog button', '发送历史并继续')
+      await until(() => findText('.inline-approval-tag', 'Antigravity'), 'ACP tagged approval')
+      await until(() => visible('button[aria-label="停止生成"]'), 'stop active while ACP waits for approval')
+      for (const selector of [modeButton, modelButton, reasoningButton]) {
+        assert.ok(await evaluate(s => document.querySelector(s).disabled, selector))
+      }
+      assert.equal(await visible(titleSkeleton), false)
+
+      const card = '.inline-approval-card'
+      const preview = `${card} .inline-approval-preview`
+      const allow = `${card} button[title="仅允许本次调用 (Enter)"]`
+      const deny = `${card} button[title="拒绝此次操作 (Esc)"]`
+      const explain = `${card} button[title="拒绝并附带原因指导 AI"]`
+      const expand = `${card} .inline-approval-expand`
+      const approvalDecision = id => requests.find(({ method, params }) => method === 'agent.approve' && params.approvalId === id)?.params
+      const checkApprovalBounds = () => evaluate(selector => {
+        const card = document.querySelector(selector)
+        const { left, right } = card.getBoundingClientRect()
+        const children = [...card.querySelectorAll('header, strong, pre, input, footer, button')]
+        return children.flatMap(el => {
+          const rect = el.getBoundingClientRect()
+          return rect.left < left || rect.right > right || el.scrollWidth > el.clientWidth + 1
+            ? [`${el.className}: ${rect.left}–${rect.right}, ${el.scrollWidth}/${el.clientWidth}`] : []
+        })
+      }, card)
+
+      await until(() => evaluate(s => document.querySelector(s)?.textContent, preview), 'ACP command preview')
+      await screenshot('43-acp-narrow-command-approval')
+      assert.deepEqual(await checkApprovalBounds(), [], 'Command title, preview and actions fit within the approval card')
+      assert.ok(await findText(`${card} strong`, '请求批准执行命令'))
+      assert.equal(await evaluate(s => document.querySelector(s).textContent, preview), approvalCommand)
+      assert.ok(await evaluate(s => {
+        const el = document.querySelector(s)
+        el.scrollTop = el.scrollHeight
+        return el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1
+      }, preview), 'The complete wrapped command can be scrolled into view')
+      assert.equal(await visible(`${card} button.secondary`), false)
+      for (const button of [allow, deny, explain, expand]) await controlPoint(button, undefined, true)
+      await click(expand)
+      assert.deepEqual(JSON.parse(await evaluate(s => document.querySelector(s).textContent, preview)), approvalArgs)
+      assert.deepEqual(await checkApprovalBounds(), [], 'Expanded arguments also fit')
+      await click(allow)
+      await until(() => approvalDecision('visual-acp-allow'), 'ACP allow decision sent')
+      assert.deepEqual(approvalDecision('visual-acp-allow'), { approvalId: 'visual-acp-allow', approved: true })
+
+      await until(() => findText(preview, approvalTitle), 'ACP title-only command preview')
+      assert.deepEqual(await checkApprovalBounds(), [], 'Title-only approval also fits')
+      await click(explain)
+      await until(() => focusIs(`${card} input`), 'Deny reason field receives focus')
+      assert.deepEqual(await checkApprovalBounds(), [], 'Deny reason and actions fit within the approval card')
+      await click(`${card} button`, '取消')
+      await click(deny)
+      await until(() => approvalDecision('visual-acp-deny'), 'ACP deny decision sent')
+      assert.deepEqual(approvalDecision('visual-acp-deny'), { approvalId: 'visual-acp-deny', approved: false })
+
+      window.setContentSize(760, 680)
+      await until(() => evaluate(() => innerWidth === 760), '760px ACP viewport restored')
+      window.setMinimumSize(760, 620)
+      await until(() => visible(preview), 'Last approval is visible before the simulated crash')
+      await checkUsage()
+      resolveAcpCrash()
+      await until(async () => !await visible('.inline-approval-tag') && !await visible('button[aria-label="停止生成"]'), 'ACP crash clears approval and active state')
+      await until(() => evaluate(s => document.querySelector(s).value === 'ACP crash draft', selectors.composer), 'ACP crash restores draft')
+      window.setContentSize(1360, 880)
+      await until(() => evaluate(() => innerWidth === 1360), 'ACP restored wide viewport')
+      if (!await visible(selectors.settings)) {
+        await click(selectors.restore)
+        await until(() => visible(selectors.settings), 'settings available in restored sidebar')
+      }
+      await click(selectors.settings)
+      await click('.settings-nav-item', '连接')
+      await evaluate(s => document.querySelector(s).click(), toggle)
+      await until(() => evaluate(s => document.querySelector(s)?.checked === false, toggle), 'ACP toggle disabled')
+      await click('.settings-nav-item', '外观')
+      await until(() => visible(statsToggle), 'stats switch restored')
+      assert.equal(await evaluate(s => document.querySelector(s).checked, statsToggle), true)
+      await click(selectors.closeSettings)
+      await until(() => visible(selectors.model), 'native model picker restored')
+      assert.equal(await visible(modeButton), false)
+      assert.equal(await visible(quotaTrigger), false)
+      assert.equal(await visible(titleSkeleton), false)
+      await until(hasRoundStats, 'native stats restored')
+
+      await click(selectors.settings)
+      await click('.settings-nav-item', '外观')
+      await evaluate(s => document.querySelector(s).click(), statsToggle)
+      assert.equal(await readStatsPreference(), 'false')
+      await click('.settings-nav-item', '连接')
+      acpQuotaSnapshot = acpQuotaUnavailable
+      await evaluate(s => document.querySelector(s).click(), toggle)
+      await until(() => evaluate(s => document.querySelector(s)?.checked, toggle), 'ACP re-enabled with stats preference off')
+      await click(selectors.closeSettings)
+      await until(() => findText(`${modeButton} .custom-select-value`, 'Default'), 'per-thread mode preserved')
+      await checkFooter()
+      assert.equal(await readStatsPreference(), 'false')
+      await until(() => visible(quotaTrigger), 'quota trigger is available after re-enabling ACP')
+      await click(quotaTrigger)
+      await until(() => findText(`${quotaPopover} [data-acp-quota-status]`, acpQuotaUnavailable.detail), 'Unavailable quota explains the empty state')
+      assert.ok(await findText(quotaTrigger, '—'), 'An unavailable snapshot leaves the ring percentage unknown')
+      await pressEscape()
+      await until(async () => !await visible(quotaPopover), 'Unavailable quota popover closes')
+
+      await click(selectors.settings)
+      await click('.settings-nav-item', '连接')
+      await evaluate(s => document.querySelector(s).click(), toggle)
+      await until(() => evaluate(s => document.querySelector(s)?.checked === false, toggle), 'ACP disabled with stats preference off')
+      await click('.settings-nav-item', '外观')
+      await until(() => visible(statsToggle), 'stats switch restored with preference off')
+      assert.equal(await evaluate(s => document.querySelector(s).checked, statsToggle), false)
+      await click(selectors.closeSettings)
+      await until(() => visible(selectors.model), 'native picker restored with stats preference off')
+      assert.equal(await hasRoundStats(), false)
+      assert.ok(await titleVisible(acpAcceptedTitle))
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      console.log('PASS: ACP draft selectors, defaults, first-turn overrides, model quotas, context usage, titles, preferences, narrow approvals and crash recovery')
+      return
+    }
     activeScenario = 'inline context compaction'
     await compactionScenario()
     if (onlyCompaction) {

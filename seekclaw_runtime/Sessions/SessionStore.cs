@@ -275,7 +275,9 @@ public sealed partial class SessionStore : ISessionStore
         AppendCore(session, message, true, turnStartIndex, usage);
 
     private void AppendCore(AgentSession session, ChatMessage message, bool suggestInputTitle,
-        int turnStartIndex, SessionTurnUsage? usage)
+        int turnStartIndex, SessionTurnUsage? usage,
+        Action<SqliteConnection, SqliteTransaction>? beforeInsert = null,
+        Action<SqliteConnection, SqliteTransaction, long>? afterInsert = null)
     {
         var record = ToRecord(message);
         var payload = JsonSerializer.Serialize(record, SeekClawJsonContext.Compact.SessionMessage);
@@ -295,7 +297,9 @@ public sealed partial class SessionStore : ISessionStore
             var saveUsage = usage is not null && session.MessageIds.Count == session.Messages.Count
                 && turnStartIndex >= 0 && turnStartIndex < session.Messages.Count && session.Messages[turnStartIndex].StartsTurn
                 && HasCurrentTurnPrefix(connection, transaction, session, turnStartIndex);
+            beforeInsert?.Invoke(connection, transaction);
             var messageId = InsertMessage(connection, transaction, session, record, payload);
+            afterInsert?.Invoke(connection, transaction, messageId);
             if (saveUsage)
                 WriteTurnUsage(connection, transaction, session, session.MessageIds[turnStartIndex], messageId, usage!);
             using (var update = connection.CreateCommand())

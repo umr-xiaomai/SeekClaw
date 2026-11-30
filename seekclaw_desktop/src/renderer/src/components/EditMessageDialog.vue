@@ -179,7 +179,6 @@ function fileShortName(path: string): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--font-mono);
 }
 
 .dialog-footer {

@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Events;
+using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Workspaces;
@@ -103,6 +104,9 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
     /// <summary>Runs every enabled task whose next run time has passed.</summary>
     internal async Task TickAsync(CancellationToken ct)
     {
+        var backend = _runtime.BackendGate.ReadStatus();
+        if (backend.IsSwitching || backend.Settings.Enabled) return;
+
         var now = _clock.GetUtcNow();
         var dueTasks = new List<Task>();
         foreach (var task in _store.List())
@@ -114,7 +118,7 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
                 PublishUpcomingNoticeIfNeeded(task, now, next);
                 continue;
             }
-            dueTasks.Add(RunTaskAsync(task, ct));
+            dueTasks.Add(RunTaskAsync(task, ct, manual: false));
         }
         if (dueTasks.Count > 0)
             await Task.WhenAll(dueTasks).ConfigureAwait(false);
@@ -133,7 +137,7 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
     public async Task RunNowAsync(string id, CancellationToken ct)
     {
         var task = _store.Get(id) ?? throw new InvalidOperationException($"Scheduled task not found: {id}");
-        await RunTaskAsync(task, ct).ConfigureAwait(false);
+        await RunTaskAsync(task, ct, manual: true).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -143,35 +147,56 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
     public void StartRun(string id)
     {
         var task = _store.Get(id) ?? throw new InvalidOperationException($"Scheduled task not found: {id}");
-        _ = RunTaskAsync(task, _lifetime.Token);
+        _ = RunTaskAsync(task, _lifetime.Token, manual: true);
     }
 
-    private Task RunTaskAsync(ScheduledTask task, CancellationToken ct)
+    private Task RunTaskAsync(ScheduledTask task, CancellationToken ct, bool manual)
     {
         lock (_state)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             // Claim before waiting for the machine slot, so repeated manual triggers cannot queue duplicates.
             if (!_running.TryAdd(task.Id, 0)) return Task.CompletedTask;
-            return _runs[task.Id] = Task.Run(() => RunClaimedAsync(task, ct), CancellationToken.None);
+            ExecutionBackendLease? backendLease = null;
+            try
+            {
+                // Surface a denied manual trigger synchronously, before daemon acknowledgement.
+                if (manual) backendLease = _runtime.BackendGate.EnterNative(ct);
+                return _runs[task.Id] = Task.Run(() => RunClaimedAsync(task, backendLease, ct), CancellationToken.None);
+            }
+            catch
+            {
+                backendLease?.Dispose();
+                _running.TryRemove(task.Id, out _);
+                throw;
+            }
         }
     }
 
-    private async Task RunClaimedAsync(ScheduledTask task, CancellationToken ct)
+    private async Task RunClaimedAsync(ScheduledTask task, ExecutionBackendLease? backendLease, CancellationToken ct)
     {
-        // A hung turn must not wedge the scheduler forever: give every run a hard
-        // wall-clock budget, then record the timeout and free the task's slot.
-        var timeoutSeconds = Math.Clamp(_runtime.ConfigStore.Config.Agent.ScheduledTurnTimeoutSeconds, 60, 86_400);
-        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
-        runCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
-        var runCt = runCts.Token;
         string? sessionId = null;
         var entered = false;
+        var timeoutSeconds = 60;
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        var runCt = runCts.Token;
 
         try
         {
+            // Bound the run and its wait for the scheduler's execution slot.
+            timeoutSeconds = Math.Clamp(_runtime.ConfigStore.Config.Agent.ScheduledTurnTimeoutSeconds, 60, 86_400);
+            runCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
             await _gate.WaitAsync(runCt).ConfigureAwait(false);
             entered = true;
+            if (backendLease is null)
+            {
+                try { backendLease = _runtime.BackendGate.EnterNative(runCt); }
+                catch (Exception ex) when (ex is ExecutionBackendUnavailableException or InvalidDataException)
+                {
+                    // A paused tick neither creates a session nor changes the stored next occurrence.
+                    return;
+                }
+            }
             var workspace = ResolveWorkspace(task);
             var session = task.SessionId is { Length: > 0 } existing
                 ? _runtime.Sessions.Load(workspace, existing)
@@ -214,6 +239,7 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
         {
             _running.TryRemove(task.Id, out _);
             if (entered) _gate.Release();
+            backendLease?.Dispose();
         }
     }
 

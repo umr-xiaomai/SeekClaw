@@ -77,10 +77,6 @@ async function handleSubmit(): Promise<void> {
   text-align: start;
 }
 
-.web-login-input-wrap input::placeholder {
-  font-family: var(--font-sans);
-}
-
 .web-login-submit {
   color: var(--accent-foreground);
 }

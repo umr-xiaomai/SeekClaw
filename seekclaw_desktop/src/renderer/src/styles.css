@@ -1295,7 +1295,6 @@ body.is-resizing-sidebar .app-body {
   gap: 8px;
   padding: 3px 0;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
   font-size: 12px;
 }
 
@@ -1418,7 +1417,6 @@ body.is-resizing-sidebar .app-body {
   min-width: 0;
   flex: 1;
   overflow: hidden;
-  font-family: var(--font-mono);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1785,7 +1783,6 @@ body.is-resizing-sidebar .app-body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 700;
   letter-spacing: -0.03em;
@@ -3147,7 +3144,6 @@ body.is-resizing-sidebar .app-body {
 .git-status-row code {
   min-width: 0;
   overflow: hidden;
-  font-family: var(--font-mono);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3356,7 +3352,6 @@ body.is-resizing-sidebar .app-body {
   border-radius: 3px;
   font-size: 10px;
   font-weight: 600;
-  font-family: var(--font-mono);
   line-height: 1;
   text-transform: uppercase;
   letter-spacing: 0.2px;
@@ -3436,7 +3431,6 @@ body.is-resizing-sidebar .app-body {
   height: 16px;
   border-radius: 3px;
   font-size: 10px;
-  font-family: var(--font-mono);
   background: var(--surface-raised);
   color: var(--text-secondary);
   border: 1px solid var(--border);
@@ -3506,7 +3500,6 @@ body.is-resizing-sidebar .app-body {
   background: var(--surface-raised);
   border: 1px solid var(--border);
   color: var(--text-secondary);
-  font-family: var(--font-mono);
   font-size: 10px;
   cursor: copy;
   flex-shrink: 0;
@@ -4457,7 +4450,6 @@ input:focus-visible + .toggle-switch,
   margin-top: 5px;
   color: var(--text-muted);
   font-size: 12px;
-  font-family: var(--font-mono);
 }
 
 .model-editor-eyebrow {
@@ -6254,7 +6246,6 @@ input:focus-visible + .toggle-switch,
 .anomaly-error-detail code {
   color: var(--danger-text);
   word-break: break-all;
-  font-family: var(--font-mono);
 }
 
 .anomaly-file-info {
@@ -6469,10 +6460,6 @@ input:focus-visible + .toggle-switch,
 .custom-font-input:focus {
   border-color: var(--accent);
   outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
-}
-
-.custom-font-input.mono-input {
-  font-family: var(--font-mono);
 }
 
 .font-preview-card {
@@ -7402,7 +7389,6 @@ input:focus-visible + .toggle-switch,
   background: color-mix(in srgb, var(--text-muted) 8%, var(--surface-raised));
   border: 1px solid var(--border);
   color: var(--text-muted);
-  font-family: var(--font-mono);
   font-size: 11px;
   text-align: center;
   user-select: none;
@@ -8332,6 +8318,7 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 /* Inline Per-Thread Tool Approval Card */
 .inline-approval-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   width: min(100%, var(--conversation-composer-width, 940px));
   margin: 0 auto 10px;
@@ -8344,6 +8331,7 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 
 .inline-approval-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -8351,6 +8339,7 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 
 .inline-approval-title-row {
   display: flex;
+  flex: 1 1 12rem;
   align-items: center;
   flex-wrap: wrap;
   gap: 7px;
@@ -8359,6 +8348,7 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 
 .inline-approval-badge {
   display: inline-grid;
+  flex: none;
   place-items: center;
   width: 24px;
   height: 24px;
@@ -8368,13 +8358,14 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 }
 
 .inline-approval-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
 }
 
 .inline-approval-title code {
-  font-family: var(--font-mono);
   font-size: 12.5px;
   font-weight: 600;
 }
@@ -8411,6 +8402,7 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 }
 
 .inline-approval-preview {
+  max-width: 100%;
   margin: 0;
   padding: 8px 10px;
   max-height: 140px;
@@ -8437,19 +8429,25 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 .inline-approval-actions-left,
 .inline-approval-actions-right {
   display: flex;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
+.inline-approval-actions-right {
+  margin-inline-start: auto;
+}
+
 .inline-approval-reason-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 .inline-approval-reason-input {
-  flex: 1 1 auto;
+  flex: 1 1 12rem;
   min-width: 0;
   height: 32px;
   padding: 0 10px;
@@ -8464,7 +8462,9 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
+  max-width: 100%;
+  min-height: 30px;
+  overflow-wrap: anywhere;
   padding: 0 11px;
   font-size: 12.5px;
   font-weight: 500;
@@ -8509,7 +8509,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 
 .approval-kbd {
   padding: 0 4px;
-  font-family: var(--font-mono);
   font-size: 10px;
   opacity: .75;
   border: 1px solid currentColor;
@@ -8728,7 +8727,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
   border: none;
   background: transparent;
   color: var(--text);
-  font-family: var(--font-mono);
   font-size: 13px;
   outline: none;
 }
@@ -8827,7 +8825,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 .remote-url-row code {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--text);
   overflow: hidden;
@@ -8904,7 +8901,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
   border: none;
   background: transparent;
   color: var(--text);
-  font-family: var(--font-mono);
   font-size: 12.5px;
   outline: none;
 }
@@ -9454,7 +9450,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 }
 
 .ssh-config-header code {
-  font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text);
 }
@@ -9505,7 +9500,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 
 .ssh-config-chip span {
   color: var(--text-muted);
-  font-family: var(--font-mono);
   font-size: 11px;
 }
 
@@ -9826,7 +9820,6 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 }
 
 .ssh-connection-meta code {
-  font-family: var(--font-mono);
   color: var(--text-secondary);
 }
 

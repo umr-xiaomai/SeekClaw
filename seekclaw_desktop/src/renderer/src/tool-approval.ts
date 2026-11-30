@@ -1,5 +1,6 @@
 export interface PendingToolApproval {
   approvalId: string
+  acp?: boolean
   callId: string
   sessionId?: string
   threadId: string

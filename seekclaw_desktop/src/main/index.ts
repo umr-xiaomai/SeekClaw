@@ -11,6 +11,7 @@ import { isExecutableLinkPath, resolveMarkdownLinkTarget } from '../shared/markd
 import { readLocalLinkPreview } from './file-preview.js'
 import { ConversationBrowser } from './conversation-browser.js'
 import type { BrowserApprovalDecision, BrowserApprovalRequest, BrowserCommand, BrowserPanelLayout } from '../shared/browser.js'
+import { isAcpMethod, stampClientSurface } from '../shared/acp.js'
 import { DaemonClient } from './daemon-client.js'
 import { configureDesktopPaths } from './desktop-paths.js'
 import { readUsageDashboard } from './usage-dashboard.js'
@@ -352,6 +353,11 @@ function createWindow(): void {
         pendingBrowserApprovals.set(req.id, finish)
         targetWindow.webContents.send('browser:approval-request', req)
       })
+    },
+    {
+      preload: join(__dirname, '../preload/browser-window.cjs'),
+      rendererFile: join(__dirname, '../renderer/index.html'),
+      rendererUrl: is.dev ? process.env.ELECTRON_RENDERER_URL : undefined
     }
   )
 
@@ -622,22 +628,20 @@ function registerIpc(): void {
     const browser = browserFor(event)
     const response = await daemon.request('browser.scope', params)
     const { scope, sessionId } = JSON.parse(response.data) as { scope: string; sessionId: string }
-    const state = browser.ensure(scope, sessionId)
-    if (!state.tabs.length) await browser.execute(scope, sessionId, { action: 'open' })
-    return browser.state(scope)
+    return browser.openPanel(scope, sessionId)
   })
-  ipcMain.handle('browser:state', (event, id: string) => browserFor(event).stateForSession(id))
+  ipcMain.handle('browser:state', (event, id: string) => browserFor(event).stateForSession(id, 'panel'))
   ipcMain.handle('browser:command', async (event, scope: string, command: BrowserCommand) => {
     const browser = browserFor(event)
-    const state = browser.state(scope)
+    const state = browser.state(scope, 'panel')
     try {
       await browser.execute(scope, state.sessionId, command)
     } catch (error) {
       browser.recordCommandError(scope, command, error)
     }
-    return browser.state(scope)
+    return browser.state(scope, 'panel')
   })
-  ipcMain.handle('browser:pause', (event, scope: string, paused: boolean) => browserFor(event).pause(scope, !!paused))
+  ipcMain.handle('browser:pause', (event, scope: string, paused: boolean) => browserFor(event).pause(scope, !!paused, 'panel'))
   ipcMain.handle('browser:layout', (event, layout: BrowserPanelLayout | null) => browserFor(event).setLayout(layout))
   ipcMain.handle('browser:overlay', (event, visible: boolean) => browserFor(event).setModalVisible(!!visible))
   ipcMain.handle('browser:approval-decide', (_event, decision: BrowserApprovalDecision) => {
@@ -647,6 +651,19 @@ function registerIpc(): void {
       finish({ id: decision.id, approved: Boolean(decision.approved), rememberSession: Boolean(decision.rememberSession) })
     }
   })
+
+  function requirePrimaryFrame(event: Electron.IpcMainInvokeEvent): BrowserWindow {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame)
+      throw new Error('This operation is available only in the local SeekClaw Desktop window.')
+    return mainWindow
+  }
+
+  if (__SEEKCLAW_ENABLE_ACP__) {
+    const register = import.meta.glob<(requireFrame: typeof requirePrimaryFrame) => void>(
+      './antigravity-ipc.ts', { eager: true, import: 'registerAntigravityIpc' }
+    )['./antigravity-ipc.ts']
+    register?.(requirePrimaryFrame)
+  }
 
   ipcMain.handle('daemon:connect', async () => {
     const state = await daemon.connect()
@@ -666,12 +683,13 @@ function registerIpc(): void {
   })
   ipcMain.handle(
     'daemon:request',
-    async (_event, method: string, params?: Record<string, unknown>, options?: DaemonRequestOptions) => {
+    async (event, method: string, params?: Record<string, unknown>, options?: DaemonRequestOptions) => {
+      requirePrimaryFrame(event)
       if (method === 'chat') await attachBrowser()
-      const response = await daemon.request(method, params, options)
+      const response = await daemon.request(method, stampClientSurface(params, 'desktop'), options)
       if (method === 'agent.approve' || method === 'agent.approval')
         pendingApprovals.acknowledge(params?.approvalId)
-      if (isMutatingDaemonMethod(method)) lanWebServer.broadcastSyncRefresh(method)
+      if (!isAcpMethod(method) && isMutatingDaemonMethod(method)) lanWebServer.broadcastSyncRefresh(method)
       return response
     })
 
@@ -705,7 +723,7 @@ function registerIpc(): void {
         const params = message.sessionId
           ? { sessionId: message.sessionId }
           : { requestId: message.id }
-        void daemon.request('agent.cancel', params).catch(() => undefined)
+        void daemon.request('agent.cancel', stampClientSurface(params, 'desktop')).catch(() => undefined)
       })
     } else if (message.event === 'tool_done' && (message.data?.includes('computer') || isComputerOverlayActive())) {
       scheduleHideComputerOverlay(900)

@@ -1,5 +1,6 @@
 using System.CommandLine;
 using SeekClaw.Runtime;
+using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Providers;
 using Spectre.Console;
 
@@ -176,10 +177,19 @@ public static class ModelCommands
             }
 
             (bool Success, string Detail, double LatencyMs) result = default;
-            await AnsiConsole.Status().StartAsync($"Testing {model.Ref}…", async _ =>
+            try
             {
-                result = await rt.Providers.TestModelAsync(model, ct);
-            });
+                using var backendLease = await rt.BackendGate.EnterNativeAsync(ct).ConfigureAwait(false);
+                await AnsiConsole.Status().StartAsync($"Testing {model.Ref}…", async _ =>
+                {
+                    result = await rt.Providers.TestModelAsync(model, ct);
+                });
+            }
+            catch (ExecutionBackendUnavailableException ex)
+            {
+                AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(ex.Message)}[/]");
+                return 1;
+            }
 
             var detail = Markup.Escape(result.Detail ?? "");
             AnsiConsole.MarkupLine(result.Success

@@ -355,14 +355,14 @@
   .workspace-destination.embedded-page .settings-group :is(.settings-select, .font-select) { max-width: 100%; }
 }
 
-.workspace-dock :is(.git-panel-tabs, .file-viewer-toolbar, .browser-tab-strip, .browser-navigation, .git-workbench-toolbar, .git-file-filter-bar) {
+.workspace-dock :is(.git-panel-tabs, .file-viewer-toolbar, .git-workbench-toolbar, .git-file-filter-bar) {
   gap: 4px;
   padding: 4px 8px;
   border-color: var(--workspace-divider);
   background: var(--workspace-dock);
 }
 
-aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab, .browser-tab) {
+aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab) {
   min-height: 28px;
   height: auto;
   border: 1px solid transparent;
@@ -371,7 +371,7 @@ aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab, .browser-tab)
   box-shadow: none;
 }
 
-aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab, .browser-tab).active {
+aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab).active {
   color: var(--text);
   border-color: var(--workspace-divider);
   background: var(--workspace-selected);
@@ -379,8 +379,6 @@ aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab, .browser-tab)
 }
 
 aside.workspace-dock .file-viewer-tab { padding: 3px 6px 3px 8px; }
-aside.workspace-dock .browser-tab button { padding-block: 5px; }
-aside.workspace-dock .browser-navigation input { height: 28px; background: var(--workspace-card); }
 aside.workspace-dock .browser-viewport:has(.browser-empty, .browser-error-page) { background: var(--workspace-dock); }
 /* The shell's caption clearance follows the live width during a Git resize. */
 .workspace-dock.git-panel.is-resizing { --active-dock-width: var(--git-panel-width); }

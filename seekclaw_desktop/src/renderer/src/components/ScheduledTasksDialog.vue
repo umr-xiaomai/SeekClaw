@@ -720,7 +720,6 @@ onBeforeUnmount(() => {
 .quick-task-cron {
   font-size: 11px;
   color: var(--text-muted);
-  font-family: var(--font-mono);
 }
 
 .scheduled-main {
@@ -866,7 +865,6 @@ onBeforeUnmount(() => {
   background: var(--surface-hover);
   border: 1px solid var(--border);
   border-radius: 5px;
-  font-family: var(--font-mono);
   font-size: 11.5px;
   overflow-wrap: anywhere;
   color: var(--text-secondary);
@@ -996,7 +994,6 @@ onBeforeUnmount(() => {
 
 .scheduled-cron-input {
   flex: 1 1 220px;
-  font-family: var(--font-mono);
 }
 
 .scheduled-form-grid .scheduled-enabled-row {

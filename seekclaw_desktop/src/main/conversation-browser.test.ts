@@ -59,7 +59,7 @@ vi.mock('electron', async () => {
     }
   }
 })
-import { browserCursorMoveScript, getVirtualCursorSvg } from './browser-cursor.js'
+import { browserCursorMoveScript } from './browser-cursor.js'
 import { ConversationBrowser, formatPermissionLabel } from './conversation-browser.js'
 
 function host(approvalHandler?: ConstructorParameters<typeof ConversationBrowser>[2]) {
@@ -159,9 +159,8 @@ describe('conversation browser lifecycle', () => {
   })
 
   it('supports AI virtual cursor SVGs, hover/right_click/double_click/drag, combo shortcuts, evaluate, console, and network logs', async () => {
-    expect(getVirtualCursorSvg('arrow')).toContain('#2563eb')
-    expect(getVirtualCursorSvg('text')).toContain('<svg')
-    expect(browserCursorMoveScript({ x: 120, y: 240, mode: 'arrow', effect: 'click' })).toContain('__seekclaw_ai_cursor_host__')
+    expect(browserCursorMoveScript(120, 240, 'click')).toContain('__seekclaw_ai_cursor_host__')
+    expect(browserCursorMoveScript(120, 240)).toContain('#151a24')
     expect(formatPermissionLabel('geolocation')).toContain('位置')
 
     const browser = host()
@@ -216,6 +215,25 @@ describe('conversation browser lifecycle', () => {
     const netOut = await browser.execute(a, 'first', { action: 'network', status_filter: 'error' }, 'req-net')
     expect(netOut.count).toBe(1)
 
+    browser.dispose()
+  })
+
+  it('releases a cancelled drag outside the viewport and clears temporary Chromium input state', async () => {
+    const browser = host()
+    await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' })
+    const { debugger: api } = mocks.views[0].webContents
+    const drag = browser.execute(a, 'first', { action: 'drag', x: 100, y: 100, to_x: 300, to_y: 400, steps: 30 }, 'cancel-drag')
+      .catch((error: unknown) => error)
+    await vi.waitFor(() => expect(api.sendCommand).toHaveBeenCalledWith('Input.dispatchMouseEvent', expect.objectContaining({
+      type: 'mousePressed', buttons: 1
+    })))
+    browser.pause(a, true)
+    expect(await drag).toMatchObject({ message: expect.stringContaining('已取消') })
+    expect(api.sendCommand).toHaveBeenCalledWith('Input.dispatchMouseEvent', expect.objectContaining({
+      type: 'mouseReleased', x: -1, y: -1, buttons: 0, clickCount: 0
+    }))
+    expect(api.sendCommand).toHaveBeenCalledWith('Input.setInterceptDrags', { enabled: false })
+    expect(api.sendCommand).toHaveBeenLastCalledWith('Emulation.setFocusEmulationEnabled', { enabled: false })
     browser.dispose()
   })
 

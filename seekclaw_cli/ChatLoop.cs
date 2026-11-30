@@ -4,6 +4,7 @@ using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Events;
+using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Tools;
@@ -70,19 +71,20 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
     public async Task<int> RunOneShotAsync (
         string prompt, bool continueLast, string? resumeId = null, CancellationToken ct = default)
     {
-        var session = ResolveSession(continueLast, resumeId);
-        using var renderer = new TerminalRenderer(
-            runtime.Events,
-            getModeText: GetModeDisplay,
-            getContextWindow: () => GetActiveModel(session)?.Model.EffectiveContextWindow,
-            getActiveModel: () => GetActiveModel(session)?.Ref,
-            getWorkingDirectory: () => runtime.Workspace.Root,
-            palette: ResolvePalette(_themeSettings.Load() ?? CliTheme.Auto));
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
         ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += onCancel;
         try
         {
+            using var backendLease = await runtime.BackendGate.EnterNativeAsync(cancel.Token).ConfigureAwait(false);
+            var session = ResolveSession(continueLast, resumeId);
+            using var renderer = new TerminalRenderer(
+                runtime.Events,
+                getModeText: GetModeDisplay,
+                getContextWindow: () => GetActiveModel(session)?.Model.EffectiveContextWindow,
+                getActiveModel: () => GetActiveModel(session)?.Ref,
+                getWorkingDirectory: () => runtime.Workspace.Root,
+                palette: ResolvePalette(_themeSettings.Load() ?? CliTheme.Auto));
             var result = await RunChatTurnAsync(session, runtime.Workspace, prompt, cancel.Token).ConfigureAwait(false);
             if (result.Maintenance is { } maintenance)
                 await maintenance.ConfigureAwait(false);
@@ -91,6 +93,11 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
             return 130;
+        }
+        catch (ExecutionBackendUnavailableException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
         }
         finally { Console.CancelKeyPress -= onCancel; }
     }
@@ -110,6 +117,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
                 return 2;
             }
 
+            using var backendLease = await runtime.BackendGate.EnterNativeAsync(ct).ConfigureAwait(false);
             var session = ResolveSession(continueLast, resumeId);
             using var subscription = runtime.Events.Subscribe();
             var pump = CliIo.WriteProgressAsync(subscription, error);
@@ -312,6 +320,14 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
                     _turnCts = null;
                 }
 
+                ExecutionBackendLease backendLease;
+                try { backendLease = runtime.BackendGate.EnterNative(ct); }
+                catch (Exception ex) when (ex is ExecutionBackendUnavailableException or IOException or UnauthorizedAccessException)
+                {
+                    renderer.WriteLine(Ansi.StripControls(ex.Message).Style(Ansi.Yellow));
+                    continue;
+                }
+
                 // Start a new agent turn asynchronously so LineEditor remains responsive for user steering!
                 _turnCts = new CancellationTokenSource();
                 var currentCts = _turnCts;
@@ -324,6 +340,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
 
                 activeTurnTask = Task.Run(async () =>
                 {
+                    using var admittedTurn = backendLease;
                     try
                     {
                         var result = await RunChatTurnAsync(
@@ -490,6 +507,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
         _turnCts = compactionCts;
         try
         {
+            using var backendLease = await runtime.BackendGate.EnterNativeAsync(compactionCts.Token).ConfigureAwait(false);
             var result = await runtime.Agent.CompactSessionAsync(sessionState.Session, runtime.Workspace, compactionCts.Token,
                 sessionStorageWorkspace: sessionState.StorageWorkspace).ConfigureAwait(false);
             var (fallback, color) = result.Status switch

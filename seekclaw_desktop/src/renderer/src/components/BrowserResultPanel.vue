@@ -77,9 +77,9 @@ function startResize(event: PointerEvent): void {
 .browser-result-content :is(p, h3, pre, ul) { margin: 0; overflow-wrap: anywhere; }
 .browser-result-content h3 { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .browser-result-url, .browser-result-empty { color: var(--text-muted); font-size: 12px; }
-.browser-result-text { color: var(--text-secondary); font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+.browser-result-text { color: var(--text-secondary); font-family: inherit; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
 .browser-result-elements { color: var(--text-secondary); font-size: 12px; }
 .browser-result-elements > summary { width: fit-content; cursor: pointer; }
-.browser-result-elements ul { padding: 7px 0 0; list-style: none; font: 11px/1.6 var(--font-mono); }
+.browser-result-elements ul { padding: 7px 0 0; list-style: none; font-size: 11px; line-height: 1.6; }
 .browser-result-panel :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>

@@ -58,11 +58,12 @@ describe('LanWebServer', () => {
     const port = await pickFreePort()
     const daemon = new FakeDaemon()
     const syncReasons: string[] = []
+    const pendingApprovals = new PendingApprovalCache()
 
     const server = new LanWebServer({
       userDataPath: userData,
       daemon: daemon as unknown as DaemonClient,
-      pendingApprovals: new PendingApprovalCache(),
+      pendingApprovals,
       getBrowser: () => null,
       ensureBrowserAttached: async () => undefined,
       getAppInfo: () => ({
@@ -152,6 +153,25 @@ describe('LanWebServer', () => {
     })
     expect(upsertRes.status).toBe(200)
     expect(syncReasons).toEqual(['config.save', 'project.upsert'])
+
+    const rpc = (method: string, params: Record<string, unknown> = {}) => fetch(`${baseUrl}/api/daemon/request`, {
+      method: 'POST', headers: { Authorization: 'Bearer test-token-1234', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, params })
+    })
+    for (const method of ['acp.status', 'acp.probe', 'acp.update', 'acp.historyPreview']) {
+      expect((await rpc(method, { clientSurface: 'desktop' })).status).toBe(403)
+      expect(daemon.requests.some((request) => request.method === method)).toBe(false)
+    }
+    expect((await rpc('chat', { message: 'Hello', clientSurface: 'desktop', acpMode: 'plan', acpHistoryRevision: 'fake' })).status).toBe(200)
+    expect(daemon.requests.at(-1)).toEqual({ method: 'chat', params: { message: 'Hello', clientSurface: 'lan' } })
+    pendingApprovals.remember({ id: 101, event: 'approval_request', data: 'local ACP action', details: {
+      approvalId: 'private-id', callId: 'private-call', backend: 'acp'
+    } })
+    pendingApprovals.remember({ id: 102, event: 'approval_request', data: 'native action', details: { approvalId: 'native-id' } })
+    const approvals = await fetch(`${baseUrl}/api/daemon/pending-approvals`, { headers: { Authorization: 'Bearer test-token-1234' } })
+    expect(await approvals.json()).toEqual([expect.objectContaining({ id: 102 })])
+    expect((await rpc('agent.approve', { approvalId: 'private-id', approved: true })).status).toBe(403)
+    expect((await rpc('agent.approval', { callId: 'private-call', approved: true })).status).toBe(403)
 
     // Regenerating token invalidates previous token immediately
     const regenStatus = await server.regenerateToken()

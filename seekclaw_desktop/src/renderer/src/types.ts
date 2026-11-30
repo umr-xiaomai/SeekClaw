@@ -219,6 +219,7 @@ export interface ThreadItem {
   title: string
   titleSource?: 'pending' | 'input' | 'generated' | 'manual'
   titleGenerating?: boolean
+  provisionalTitle?: string
   projectId?: string
   sshConnectionId?: string
   updatedAt: number

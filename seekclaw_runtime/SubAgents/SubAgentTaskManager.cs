@@ -8,10 +8,12 @@ using SeekClaw.Runtime.Providers;
 namespace SeekClaw.Runtime.SubAgents;
 
 /// <summary>Durable task identity and independently controlled in-process execution.</summary>
-public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus? events = null) : IAsyncDisposable
+public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus? events = null,
+    ExecutionBackendGate? backendGate = null) : IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, RunningTask> _running = new(StringComparer.Ordinal);
     private readonly SessionTurnCoordinator _operations = new(records.LockDirectory);
+    private readonly ExecutionBackendGate _backendGate = backendGate ?? new(Path.GetDirectoryName(records.LockDirectory)!);
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _state = new();
     private readonly SemaphoreSlim _slots = new(8, 8);
@@ -43,6 +45,24 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
     {
         var id = record["id"]!.GetValue<string>();
         using var lease = await _operations.AcquireAsync(id, ct).ConfigureAwait(false);
+        // Detached runs may outlive the parent turn. Admission is nonblocking so a parent
+        // can unwind when a transition is already waiting for its lease to drain.
+        var backendLease = _backendGate.EnterNative(ct);
+        try
+        {
+            return StartAdmitted(parent, record, run, id, backendLease);
+        }
+        catch
+        {
+            backendLease.Dispose();
+            throw;
+        }
+    }
+
+    private JsonObject StartAdmitted(string parent, JsonObject record,
+        Func<AgentSteeringQueue, CancellationToken, Task<AgentTurnResult>> run, string id,
+        ExecutionBackendLease backendLease)
+    {
         lock (_state)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -71,6 +91,7 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
             // Schedule after registration so status/cancel always observe a complete handle.
             running.Task = Task.Run(async () =>
             {
+                using var admittedRun = backendLease;
                 try
                 {
                     var result = await run(running.Steering, cancellation.Token).ConfigureAwait(false);

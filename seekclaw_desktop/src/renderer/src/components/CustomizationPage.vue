@@ -1730,7 +1730,6 @@ onBeforeUnmount(() => {
 }
 
 .cmd-text {
-  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
   max-width: 320px;

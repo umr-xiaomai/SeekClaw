@@ -6,6 +6,7 @@ const props = defineProps<{
   context: ContextWindowView
   contextKey?: string
   disabled?: boolean
+  acp?: boolean
 }>()
 
 const popoverId = useId()
@@ -15,10 +16,15 @@ const open = ref(false)
 const position = ref<CSSProperties>({})
 const unavailable = '暂不可用'
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 })
+const exact = new Intl.NumberFormat('zh-CN')
 const percentFormatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
 
 function tokens(value?: number): string {
   return value === undefined ? unavailable : compact.format(value)
+}
+
+function contextTokens(value?: number): string {
+  return props.acp && value !== undefined ? exact.format(value) : tokens(value)
 }
 
 function percent(value?: number): string {
@@ -40,8 +46,8 @@ const triggerLabel = computed(() => remaining.value === undefined ? '查看上�
 const occupied = computed(() => {
   const { usedTokens, capacity, estimated } = props.context
   if (usedTokens === undefined) return unavailable
-  const window = capacity === undefined ? '' : ` / ${tokens(capacity)}`
-  return `${estimated ? '约 ' : ''}${tokens(usedTokens)}${window} tokens`
+  const window = capacity === undefined || props.acp ? '' : ` / ${tokens(capacity)}`
+  return `${estimated ? '约 ' : ''}${contextTokens(usedTokens)}${window} tokens`
 })
 const turnLabel = computed(() => props.context.turnScope === 'current' ? '本轮' : '最近一轮')
 const breakdown = computed(() => {
@@ -124,7 +130,7 @@ watch(open, (visible) => {
   window.addEventListener('resize', place)
   window.addEventListener('scroll', place, true)
 })
-watch(() => [props.contextKey, props.context.modelRef, props.disabled], () => close())
+watch(() => [props.contextKey, props.context.modelRef, props.disabled, props.acp], () => close())
 onBeforeUnmount(detach)
 </script>
 
@@ -150,35 +156,40 @@ onBeforeUnmount(detach)
       <section v-if="open" :id="popoverId" ref="panel" class="context-window-popover" :style="position"
         role="dialog" aria-label="上下文用量" tabindex="-1">
         <header class="context-window-heading">
-          <strong>{{ context.remainingTokens === undefined ? '剩余上下文' : `剩余 ${context.estimated ? '约 ' : ''}${tokens(context.remainingTokens)} tokens` }}</strong>
+          <strong>{{ context.remainingTokens === undefined ? '剩余上下文' : `剩余 ${context.estimated ? '约 ' : ''}${contextTokens(context.remainingTokens)} tokens` }}</strong>
           <strong>{{ remaining === undefined ? unavailable : percent(remaining) }}</strong>
         </header>
         <dl class="context-window-group">
           <div v-if="context.contextModelRef && context.contextModelRef !== context.modelRef">
             <dt>实际请求模型</dt><dd>{{ context.contextModelRef }}</dd>
           </div>
-          <div><dt>上下文容量</dt><dd>{{ context.capacity === undefined ? unavailable : `${tokens(context.capacity)} tokens` }}</dd></div>
+          <div><dt>上下文容量</dt><dd>{{ context.capacity === undefined ? unavailable : `${contextTokens(context.capacity)} tokens` }}</dd></div>
           <div><dt>上下文已占用</dt><dd>{{ occupied }}</dd></div>
         </dl>
-        <dl class="context-window-group">
-          <div class="context-window-breakdown-row">
-            <dt>{{ turnLabel }}模型用量</dt>
-            <dd v-if="breakdown.length" class="context-window-breakdown">
-              <span v-for="[label, value] in breakdown" :key="label">{{ label }} <strong>{{ value }}</strong></span>
-            </dd>
-            <dd v-else>{{ context.turn ? '模型未提供 token 用量' : context.turnScope === 'current' ? '等待模型请求完成' : '暂无用量记录' }}</dd>
-          </div>
-          <div v-if="context.turnTotalTokens !== undefined"><dt>{{ turnLabel }} token 合计</dt><dd>{{ tokens(context.turnTotalTokens) }}</dd></div>
-          <div v-if="context.tokensPerSecond !== undefined">
-            <dt :title="context.speedUsesTotalRequestTime ? '按完整模型请求耗时计算，包含等待时间' : undefined">平均输出速率</dt>
-            <dd>{{ percentFormatter.format(context.tokensPerSecond) }} tokens/s</dd>
-          </div>
-          <div v-if="context.turn?.elapsedMs !== undefined"><dt>{{ turnLabel }}模型请求耗时</dt><dd>{{ duration(context.turn.elapsedMs) }}</dd></div>
+        <dl v-if="acp" class="context-window-group">
+          <div><dt>数据来源</dt><dd>{{ context.capacity === undefined ? '等待 Antigravity 上报' : 'Antigravity CLI' }}</dd></div>
         </dl>
-        <dl class="context-window-group">
-          <div v-if="context.sessionTotalTokens !== undefined"><dt>会话累计 tokens</dt><dd>{{ tokens(context.sessionTotalTokens) }}</dd></div>
-          <div><dt>最近一次工具上下文</dt><dd>{{ toolContext }}</dd></div>
-        </dl>
+        <template v-else>
+          <dl class="context-window-group">
+            <div class="context-window-breakdown-row">
+              <dt>{{ turnLabel }}模型用量</dt>
+              <dd v-if="breakdown.length" class="context-window-breakdown">
+                <span v-for="[label, value] in breakdown" :key="label">{{ label }} <strong>{{ value }}</strong></span>
+              </dd>
+              <dd v-else>{{ context.turn ? '模型未提供 token 用量' : context.turnScope === 'current' ? '等待模型请求完成' : '暂无用量记录' }}</dd>
+            </div>
+            <div v-if="context.turnTotalTokens !== undefined"><dt>{{ turnLabel }} token 合计</dt><dd>{{ tokens(context.turnTotalTokens) }}</dd></div>
+            <div v-if="context.tokensPerSecond !== undefined">
+              <dt :title="context.speedUsesTotalRequestTime ? '按完整模型请求耗时计算，包含等待时间' : undefined">平均输出速率</dt>
+              <dd>{{ percentFormatter.format(context.tokensPerSecond) }} tokens/s</dd>
+            </div>
+            <div v-if="context.turn?.elapsedMs !== undefined"><dt>{{ turnLabel }}模型请求耗时</dt><dd>{{ duration(context.turn.elapsedMs) }}</dd></div>
+          </dl>
+          <dl class="context-window-group">
+            <div v-if="context.sessionTotalTokens !== undefined"><dt>会话累计 tokens</dt><dd>{{ tokens(context.sessionTotalTokens) }}</dd></div>
+            <div><dt>最近一次工具上下文</dt><dd>{{ toolContext }}</dd></div>
+          </dl>
+        </template>
       </section>
     </Transition>
   </Teleport>

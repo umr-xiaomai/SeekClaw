@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { createConnection, type Socket } from 'node:net'
+import { isAcpMethod } from '../shared/acp.js'
 import type { DaemonMessage, DaemonRequestOptions, DaemonState } from '../shared/ipc.js'
 import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type UserQuestion } from '../shared/user-questions.js'
 
@@ -19,6 +20,8 @@ export class DaemonClient extends EventEmitter {
   private nextId = 1
   private connecting: Promise<DaemonState> | null = null
   private readonly pending = new Map<number, PendingRequest>()
+  // Keep ACP response routing even if the caller has already timed out.
+  private readonly localAcpRequests = new Map<number, string>()
   private readonly questions = new Map<string, UserQuestion>()
 
   constructor(readonly endpoint: string) {
@@ -102,6 +105,7 @@ export class DaemonClient extends EventEmitter {
     return new Promise<DaemonMessage>((resolve, reject) => {
       const pending: PendingRequest = { method, resolve, reject }
       this.pending.set(id, pending)
+      if (isAcpMethod(method)) this.localAcpRequests.set(id, method)
       // A request that never produces any event (for example a chat turn the
       // daemon never started) must not leave the UI waiting forever. Any first
       // event or terminal response clears the timer; the turn is then confirmed
@@ -122,7 +126,8 @@ export class DaemonClient extends EventEmitter {
             requestMethod: method,
             ...(sessionId ? { sessionId } : {})
           } satisfies DaemonMessage)
-          this.cancelTurn(id)
+          const surface = params.clientSurface
+          this.cancelTurn(id, surface === 'desktop' || surface === 'lan' ? surface : undefined)
         }
         const error = new Error(detail) as Error & { requestId?: number }
         error.requestId = id
@@ -133,6 +138,7 @@ export class DaemonClient extends EventEmitter {
         if (!error) return
         if (pending.idleTimer) clearTimeout(pending.idleTimer)
         this.pending.delete(id)
+        this.localAcpRequests.delete(id)
         reject(error)
       })
     })
@@ -198,7 +204,8 @@ export class DaemonClient extends EventEmitter {
       clearTimeout(request.idleTimer)
       request.idleTimer = undefined
     }
-    const event = request ? { ...message, requestMethod: request.method } : message
+    const requestMethod = request?.method ?? this.localAcpRequests.get(message.id)
+    const event = requestMethod ? { ...message, requestMethod } : message
     const question = parseQuestionRequest(event)
     if (question && request?.method === 'chat') this.questions.set(question.questionId, question)
     const resolved = parseQuestionResolved(event)
@@ -211,6 +218,7 @@ export class DaemonClient extends EventEmitter {
     }
     this.emit('event', event)
     if (!TERMINAL_EVENTS.has(message.event)) return
+    this.localAcpRequests.delete(message.id)
 
     if (!request) return
     this.pending.delete(message.id)
@@ -219,6 +227,7 @@ export class DaemonClient extends EventEmitter {
   }
 
   private rejectPending(error: Error): void {
+    this.localAcpRequests.clear()
     this.questions.clear()
     for (const request of this.pending.values()) {
       if (request.idleTimer) clearTimeout(request.idleTimer)
@@ -227,13 +236,13 @@ export class DaemonClient extends EventEmitter {
     this.pending.clear()
   }
 
-  private cancelTurn(requestId: number): void {
+  private cancelTurn(requestId: number, clientSurface?: 'desktop' | 'lan'): void {
     const socket = this.socket
     if (!socket || socket.readyState !== 'open') return
     const id = this.nextId++
     try {
       socket.write(
-        `${JSON.stringify({ id, method: 'agent.cancel', params: { requestId } })}\n`,
+        `${JSON.stringify({ id, method: 'agent.cancel', params: { requestId, ...(clientSurface ? { clientSurface } : {}) } })}\n`,
         () => undefined)
     } catch {
       // The request itself is already rejected; a failed cancellation must not mask it.

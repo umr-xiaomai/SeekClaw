@@ -6,6 +6,7 @@ using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Goals;
+using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Tools;
 using SeekClaw.Runtime.Tools.Builtin;
@@ -39,7 +40,9 @@ public sealed partial class Agent
 
         if (tool is null)
         {
-            var message = $"Unknown tool: {call.Name}";
+            var message = UiToolRouting.IsBrowser(call.Name)
+                ? $"The conversation browser is unavailable. {UiToolRouting.NoBrowserFallback}"
+                : $"Unknown tool: {call.Name}";
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
@@ -63,6 +66,7 @@ public sealed partial class Agent
             && IsToolDisabled(tool, disabled))
         {
             var message = $"Tool execution denied: '{tool.Name}' is disabled in this workspace.";
+            if (UiToolRouting.IsBrowser(tool.Name)) message += " " + UiToolRouting.NoBrowserFallback;
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
@@ -78,7 +82,8 @@ public sealed partial class Agent
 
         if (tool.RequiresNetwork && !networkEnabled)
         {
-            const string message = "Tool execution denied: network access is disabled for this conversation.";
+            var message = "Tool execution denied: network access is disabled for this conversation.";
+            if (UiToolRouting.IsBrowser(tool.Name)) message += " " + UiToolRouting.NoBrowserFallback;
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
@@ -125,6 +130,7 @@ public sealed partial class Agent
             if (!decision.Approved)
             {
                 var message = $"Tool execution denied: {decision.Reason ?? "the user rejected this action."}";
+                if (UiToolRouting.IsBrowser(tool.Name)) message += " " + UiToolRouting.NoBrowserFallback;
                 events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
                 return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
             }

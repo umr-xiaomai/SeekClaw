@@ -15,6 +15,14 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(EnableAcp)' == 'false'">
+    <DefineConstants>$(DefineConstants);SEEKCLAW_NATIVE_ONLY</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(EnableAcp)' == 'false'">
+    <Compile Remove="Acp*.cs;AntigravityQuotaTests.cs;ExecutionBackendGateTests.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>

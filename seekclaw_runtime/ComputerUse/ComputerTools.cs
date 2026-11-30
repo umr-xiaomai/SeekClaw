@@ -18,12 +18,15 @@ public sealed class ComputerInspectTool(
     IComputerDriver driver) : BuiltinTool(prompts)
 {
     public override string Name => "computer_inspect";
+    public override string Description => base.Description + " " + UiToolRouting.DesktopOnly;
+    protected override string DefaultDescription =>
+        "Inspect the foreground desktop window for visible control bounds, with an optional desktop screenshot.";
     public override string StatusLabel => "Inspecting desktop UI";
     public override bool Mutating => false;
     public override bool RequiresWorkspace => false;
 
     public override JsonObject ParameterSchema => ToolSchema.Object(
-        ("take_screenshot", ToolSchema.Boolean("Whether to also take and attach a screenshot along with UI elements"), false));
+        ("take_screenshot", ToolSchema.Boolean("Whether to attach a screenshot of the host desktop along with UI elements"), false));
 
     private readonly ComputerUseSession _session = ComputerUseSession.For(driver);
 
@@ -163,14 +166,25 @@ public sealed class ComputerTool(
     IComputerDriver driver,
     ComputerUseConfig config) : BuiltinTool(prompts)
 {
+    private const string Actions = "screenshot, left_click, right_click, middle_click, double_click, mouse_move, type, key, scroll, focus_window, list_windows";
+    private string SupportedActions => Actions + (driver.GetCapabilities().CanDrag ? ", drag" : "");
+
     public override string Name => "computer";
+    protected override string DefaultDescription => "Native desktop operations: " + SupportedActions + ".";
+    public override string Description =>
+        base.Description + " " + UiToolRouting.DesktopOnly +
+        " Windows pointer input moves the system cursor. Focus the intended visible window, then inspect or capture it before acting." +
+        (driver.GetCapabilities().CanDrag
+            ? " For drag, pass a start coordinate and to_coordinate inside the same foreground window. Both points use the same coordinate_space and screenshot observation. Take a fresh screenshot after dragging."
+            : "");
     public override string StatusLabel => "Operating computer";
     public override bool Mutating => true;
     public override bool RequiresWorkspace => false;
 
     public override JsonObject ParameterSchema => ToolSchema.Object(
-        ("action", ToolSchema.String("Action: 'screenshot', 'left_click', 'right_click', 'middle_click', 'double_click', 'mouse_move', 'type', 'key', 'scroll', 'focus_window', 'list_windows'"), true),
-        ("coordinate", ToolSchema.Array("Coordinate pair [x, y] to click or move to", ToolSchema.Integer("pixel value")), false),
+        ("action", ToolSchema.String("Action: " + SupportedActions), true),
+        ("coordinate", ToolSchema.Array("Coordinate pair [x, y] for pointer input, or the drag start", ToolSchema.Integer("pixel value")), false),
+        ("to_coordinate", ToolSchema.Array("Drag destination [x, y] in the same coordinate space as the start", ToolSchema.Integer("pixel value")), false),
         ("x", ToolSchema.Integer("X coordinate (alternative to coordinate array)"), false),
         ("y", ToolSchema.Integer("Y coordinate (alternative to coordinate array)"), false),
         ("text", ToolSchema.String("Text to type, key combo to press, or window title/id to focus"), false),
@@ -194,6 +208,17 @@ public sealed class ComputerTool(
         }
 
         var (x, y) = ResolveCoordinates(arguments);
+        var drag = rawAction == "drag";
+        var destination = default((int X, int Y));
+        if (drag)
+        {
+            if (!driver.GetCapabilities().CanDrag)
+                return ToolResult.Fail("This desktop driver does not support drag.");
+            if (arguments["coordinate"] is not null && !TryReadCoordinatePair(arguments["coordinate"], out _))
+                return ToolResult.Fail("Drag requires a valid start coordinate pair [x, y].");
+            if (!TryReadCoordinatePair(arguments["to_coordinate"], out destination))
+                return ToolResult.Fail("Drag requires a destination coordinate pair 'to_coordinate': [x, y].");
+        }
         var text = GetString(arguments, "text") ?? "";
         var deltaX = ReadIntNode(arguments["delta_x"]) ?? 0;
         var deltaY = ReadIntNode(arguments["delta_y"]) ?? 0;
@@ -204,7 +229,7 @@ public sealed class ComputerTool(
         var observationId = GetString(arguments, "observation_id");
         var space = GetString(arguments, "coordinate_space");
         var pointerAction = rawAction is "left_click" or "click" or "right_click" or "middle_click" or "double_click"
-            or "mouse_move" or "move" or "scroll";
+            or "mouse_move" or "move" or "scroll" or "drag";
         var inputAction = pointerAction || rawAction is "type" or "key";
         if (arguments["observation_id"] is not null && string.IsNullOrWhiteSpace(observationId))
             return ToolResult.Fail("observation_id must be a non-empty screenshot reference.");
@@ -226,8 +251,11 @@ public sealed class ComputerTool(
             if (!reference.TryMap(x.Value, y.Value, out var point))
                 return ToolResult.Fail("Coordinates are outside the referenced screenshot. Use a point inside the image.");
             (x, y) = point;
+            if (drag && !reference.TryMap(destination.X, destination.Y, out destination))
+                return ToolResult.Fail("The drag destination is outside the referenced screenshot. Use a point inside the image.");
         }
-        else if (pointerAction && x.HasValue && y.HasValue && space is null)
+        // With no reference, drag endpoints are absolute screen pixels. Never clamp a drag onto another target.
+        else if (!drag && pointerAction && x.HasValue && y.HasValue && space is null)
         {
             (x, y) = ScreenCoordinateTransformer.ToPhysicalCoordinates(x.Value, y.Value, null, driver.GetScreenMetrics());
         }
@@ -241,6 +269,8 @@ public sealed class ComputerTool(
 
         ct.ThrowIfCancellationRequested();
         if (inputAction || rawAction == "focus_window") _session.InvalidateOtherObservations(owner);
+        // A drag can move content even if it later fails or is canceled.
+        if (drag) _session.InvalidateObservation(owner);
         ActionResult result;
         switch (rawAction)
         {
@@ -267,6 +297,12 @@ public sealed class ComputerTool(
 
             case "mouse_move" or "move":
                 result = await driver.MoveMouseAsync(x.GetValueOrDefault(), y.GetValueOrDefault(), ct).ConfigureAwait(false);
+                break;
+
+            case "drag":
+                var request = new DesktopDragRequest((x.GetValueOrDefault(), y.GetValueOrDefault()), destination,
+                    reference?.ForegroundIdentity, reference?.LiveGeometry);
+                result = await driver.DragAsync(request, ct).ConfigureAwait(false);
                 break;
 
             case "type":
@@ -300,7 +336,7 @@ public sealed class ComputerTool(
                 break;
 
             default:
-                return ToolResult.Fail($"Unsupported action '{rawAction}'. Supported: screenshot, left_click, right_click, middle_click, double_click, mouse_move, type, key, scroll, focus_window, list_windows.");
+                return ToolResult.Fail($"Unsupported action '{rawAction}'. Supported: {SupportedActions}.");
         }
 
         if (config.ActionDelayMs > 0 && rawAction != "screenshot")
@@ -359,6 +395,8 @@ public sealed class ComputerTool(
                 ["success"] = result.Success,
                 ["screen_x"] = x,
                 ["screen_y"] = y,
+                ["to_screen_x"] = drag ? destination.X : null,
+                ["to_screen_y"] = drag ? destination.Y : null,
                 ["error"] = result.Success ? null : result.Message,
                 ["screenshot"] = observation.Frame?.ToJson(),
                 ["screenshot_error"] = observation.Error
@@ -378,6 +416,15 @@ public sealed class ComputerTool(
         var x = ReadIntNode(args["x"]);
         var y = ReadIntNode(args["y"]);
         return (x, y);
+    }
+
+    private static bool TryReadCoordinatePair(JsonNode? node, out (int X, int Y) point)
+    {
+        point = default;
+        if (node is not JsonArray { Count: 2 } pair || ReadIntNode(pair[0]) is not { } x || ReadIntNode(pair[1]) is not { } y)
+            return false;
+        point = (x, y);
+        return true;
     }
 
     private static int? ReadIntNode(JsonNode? node)
