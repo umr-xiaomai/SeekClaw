@@ -533,13 +533,16 @@ export class ConversationBrowser {
     const request: { scope: string; controller: AbortController; agent: boolean; tab?: Tab } = { scope, controller, agent: !!requestId }
     this.requests.set(operationId, request)
     const operation = owner.queue.catch(() => undefined).then(async () => {
-      this.check(owner, controller.signal, !!requestId)
+      this.check(owner, controller.signal, request.agent)
       if (sourceIsOpen && !sourceIsOpen()) throw new Error('浏览器操作来源已关闭')
       if (ensurePanel && owner.selected.panel) return {}
+      const agentInvocation = request.agent && command.presentation !== 'window' && (
+        command.action === 'open' || command.action === 'tabs' || this.agentTab(owner, command.tab_id)?.presentation !== 'window'
+      )
       owner.busy = true
-      this.publish(owner)
+      this.publish(owner, agentInvocation)
       try {
-        return await this.run(owner, command, controller.signal, !!requestId, uiPresentation, tab => { request.tab = tab })
+        return await this.run(owner, command, controller.signal, request.agent, uiPresentation, tab => { request.tab = tab })
       } finally {
         owner.busy = false
         this.publish(owner)
@@ -737,9 +740,9 @@ export class ConversationBrowser {
     }
   }
 
-  private agentTab(owner: BrowserSession): Tab | undefined {
+  private agentTab(owner: BrowserSession, tabId?: string): Tab | undefined {
     // Keep a closed agent target stale, so a later unaddressed input cannot land in another tab.
-    return owner.tabs.get(owner.agentTabId ?? owner.selected.panel ?? owner.selected.window ?? '')
+    return owner.tabs.get(tabId || (owner.agentTabId ?? owner.selected.panel ?? owner.selected.window ?? ''))
   }
 
   private owner(scope: string): BrowserSession {
@@ -753,9 +756,10 @@ export class ConversationBrowser {
     if (agent && owner.paused) throw new Error('用户已暂停 Agent 浏览器操作，请等待用户恢复')
   }
 
-  private publish(owner: BrowserSession): void {
+  private publish(owner: BrowserSession, agentInvocation = false): void {
     if (!this.disposed && !this.window.isDestroyed()) {
-      this.changed(this.state(owner.scope, 'panel'))
+      const panelState = this.state(owner.scope, 'panel')
+      this.changed(agentInvocation ? { ...panelState, agentInvocation: true } : panelState)
       const standalone = owner.standalone?.window
       if (standalone && !standalone.isDestroyed()) standalone.webContents.send('browser-window:changed', this.state(owner.scope, 'window'))
       this.syncRemoteScreencasts()
@@ -1295,8 +1299,8 @@ export class ConversationBrowser {
     if (command.action === 'open') browserUrl(command.url || 'about:blank')
     const tab = command.action === 'open'
       ? this.newTab(owner, presentation)
-      : command.tab_id ? owner.tabs.get(command.tab_id)
-        : agent ? this.agentTab(owner) : owner.tabs.get(owner.selected[uiPresentation] || '')
+      : agent ? this.agentTab(owner, command.tab_id)
+        : owner.tabs.get(command.tab_id || owner.selected[uiPresentation] || '')
     if (!tab || (!agent && tab.presentation !== uiPresentation)) throw new Error('标签页不存在，请先 open 或 tabs')
     bind(tab)
     if (agent) owner.agentTabId = tab.id

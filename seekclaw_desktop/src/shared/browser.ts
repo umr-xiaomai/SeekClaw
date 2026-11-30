@@ -75,6 +75,7 @@ export interface ConversationBrowserState {
   activeTabId?: string
   paused: boolean
   busy: boolean
+  agentInvocation?: true
   /** Total across both presentations, even when tabs is filtered for a host. */
   tabCount?: number
 }

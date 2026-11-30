@@ -59,19 +59,125 @@ vi.mock('electron', async () => {
     }
   }
 })
+vi.mock('./browser-window.js', () => ({
+  createBrowserWindow: vi.fn(() => ({
+    window: {
+      isDestroyed: () => false,
+      destroy: vi.fn(),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      webContents: { send: vi.fn() }
+    },
+    ready: Promise.resolve()
+  }))
+}))
+import type { ConversationBrowserState } from '../shared/browser.js'
 import { browserCursorMoveScript } from './browser-cursor.js'
+import { createBrowserWindow } from './browser-window.js'
 import { ConversationBrowser, formatPermissionLabel } from './conversation-browser.js'
 
-function host(approvalHandler?: ConstructorParameters<typeof ConversationBrowser>[2]) {
+function host(
+  approvalHandler?: ConstructorParameters<typeof ConversationBrowser>[2],
+  changed = vi.fn<(state: ConversationBrowserState) => void>(),
+  windowOptions?: ConstructorParameters<typeof ConversationBrowser>[3]
+) {
   const window = Object.assign(new EventEmitter(), {
     isDestroyed: () => false, webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1 }),
     getContentBounds: () => ({ width: 1200, height: 800 }), contentView: { addChildView: vi.fn(), removeChildView: vi.fn() }
   })
-  return new ConversationBrowser(window as unknown as BrowserWindow, vi.fn(), approvalHandler)
+  return new ConversationBrowser(window as unknown as BrowserWindow, changed, approvalHandler, windowOptions)
 }
 const a = 'a'.repeat(64), b = 'b'.repeat(64)
-beforeEach(() => { mocks.views.length = 0; mocks.sessions.clear() })
+beforeEach(() => { mocks.views.length = 0; mocks.sessions.clear(); vi.mocked(createBrowserWindow).mockClear() })
 describe('conversation browser lifecycle', () => {
+  it('marks only the start push of an agent invocation and keeps query snapshots clean while busy', async () => {
+    const changed = vi.fn<(state: ConversationBrowserState) => void>()
+    const browser = host(undefined, changed)
+    const states = () => changed.mock.calls.map(([state]) => state)
+    let release!: () => void
+    const opening = browser.execute(a, 'first', { action: 'open' }, 'open')
+    await vi.waitFor(() => expect(states()[0]).toMatchObject({
+      scope: a, sessionId: 'first', busy: true, tabs: [], agentInvocation: true
+    }))
+    expect(await opening).not.toHaveProperty('agentInvocation')
+    expect(states().slice(1).every(state => !Object.hasOwn(state, 'agentInvocation'))).toBe(true)
+
+    changed.mockClear()
+    mocks.views[0].webContents.executeJavaScriptInIsolatedWorld.mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve({ text: 'page' })
+    }))
+    const snapshot = browser.execute(a, 'first', { action: 'snapshot' }, 'snapshot')
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    expect(browser.state(a, 'panel')).toMatchObject({ busy: true })
+    expect(browser.state(a, 'panel')).not.toHaveProperty('agentInvocation')
+    expect(browser.stateForSession('first', 'panel')).not.toHaveProperty('agentInvocation')
+    mocks.views[0].webContents.emit('did-start-loading')
+    expect(states().at(-1)).not.toHaveProperty('agentInvocation')
+    release()
+    expect(await snapshot).not.toHaveProperty('agentInvocation')
+    expect(states()[0]).toMatchObject({ busy: true, agentInvocation: true })
+    expect(states().slice(1).every(state => !Object.hasOwn(state, 'agentInvocation'))).toBe(true)
+    expect(states().at(-1)).toMatchObject({ busy: false })
+    browser.dispose()
+  })
+
+  it('keeps standalone targets and manual commands unmarked while allowing agent tabs and panel opens', async () => {
+    const changed = vi.fn<(state: ConversationBrowserState) => void>()
+    const browser = host(undefined, changed, { preload: 'preload', rendererFile: 'renderer' })
+    const marked = () => changed.mock.calls.map(([state]) => state).filter(state => Object.hasOwn(state, 'agentInvocation'))
+    const windowTab = await browser.execute(a, 'first', { action: 'open', presentation: 'window' }, 'window')
+    expect(marked()).toHaveLength(0)
+    const { window } = vi.mocked(createBrowserWindow).mock.results[0]!.value
+    const [, handlers] = vi.mocked(createBrowserWindow).mock.calls[0]!
+
+    expect(await browser.openPanel(a, 'first')).not.toHaveProperty('agentInvocation')
+    const panelTabId = browser.state(a, 'panel').activeTabId
+    expect(panelTabId).toBeTruthy()
+    await browser.execute(a, 'first', { action: 'snapshot' }, 'implicit-window')
+    await browser.execute(a, 'first', { action: 'select', tab_id: panelTabId }, 'select-panel')
+    expect(marked()).toEqual([expect.objectContaining({ busy: true, agentInvocation: true })])
+    changed.mockClear()
+    await browser.execute(a, 'first', { action: 'snapshot', tab_id: windowTab.tab_id as string }, 'explicit-window-tab')
+    expect(await handlers.command({ action: 'tabs' })).not.toHaveProperty('agentInvocation')
+    expect(await browser.execute(a, 'first', { action: 'tabs' })).not.toHaveProperty('agentInvocation')
+    expect(marked()).toHaveLength(0)
+
+    expect(await browser.execute(a, 'first', { action: 'tabs', tab_id: windowTab.tab_id as string }, 'list')).not.toHaveProperty('agentInvocation')
+    await browser.execute(a, 'first', { action: 'open', presentation: 'panel' }, 'open-panel')
+    expect(marked()).toEqual(Array(2).fill(expect.objectContaining({ busy: true, agentInvocation: true })))
+    const sent = vi.mocked(window.webContents.send).mock.calls
+    expect(sent.length).toBeGreaterThan(0)
+    for (const [channel, state] of sent) {
+      expect(channel).toBe('browser-window:changed')
+      expect(state).not.toHaveProperty('agentInvocation')
+    }
+    expect(handlers.state()).not.toHaveProperty('agentInvocation')
+    browser.dispose()
+  })
+
+  it('does not mark queued cancellations or agent requests rejected by pause', async () => {
+    const changed = vi.fn<(state: ConversationBrowserState) => void>()
+    const browser = host(undefined, changed)
+    await browser.openPanel(a, 'first')
+    let release!: () => void
+    mocks.views[0].webContents.executeJavaScriptInIsolatedWorld.mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve({ text: 'page' })
+    }))
+    const active = browser.execute(a, 'first', { action: 'snapshot' })
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    changed.mockClear()
+    const queued = browser.execute(a, 'first', { action: 'tabs' }, 'queued')
+    await Promise.resolve()
+    expect(changed).not.toHaveBeenCalled()
+    browser.cancel('queued')
+    const cancelled = expect(queued).rejects.toThrow('已取消')
+    release()
+    await active
+    await cancelled
+    browser.pause(a, true)
+    await expect(browser.execute(a, 'first', { action: 'tabs' }, 'paused')).rejects.toThrow('已暂停')
+    for (const [state] of changed.mock.calls) expect(state).not.toHaveProperty('agentInvocation')
+    browser.dispose()
+  })
   it('isolates tabs, blocks popups to local files, and destroys views on disposal', async () => {
     const browser = host()
     await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' })

@@ -15,6 +15,7 @@ const out = resolve(process.argv[2] ?? join(root, 'out'))
 const onlyAcp = process.env.SEEKCLAW_VISUAL_ONLY_ACP === '1'
 const nativeOnly = process.env.SEEKCLAW_VISUAL_NATIVE_ONLY === '1'
 const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
+const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
 const sessionTitle = '检查桌面端响应式布局'
@@ -1433,6 +1434,53 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('PASS: Composer context ring and project Token details')
   }
 
+  async function browserSidebarScenario() {
+    const panel = '[aria-label="会话浏览器"].workspace-dock'
+    const git = '.git-panel'
+    const select = async title => {
+      await click('.thread-row', title)
+      await until(() => findText('.conversation-title strong', title), `selected ${title}`)
+    }
+    const publish = (id, invocation = false) => {
+      const state = {
+        sessionId: id, scope: `fixture:${id}`, tabs: [], paused: false, busy: invocation,
+        ...(invocation ? { agentInvocation: true } : {})
+      }
+      contents.send('browser:changed', state)
+    }
+
+    await click(selectors.composer)
+    publish(saved.id)
+    publish(saved.id, true)
+    await until(() => visible(panel), 'first browser invocation opens the side panel')
+    assert.ok(await focusIs(selectors.composer), 'auto-opening keeps composer focus')
+    assert.ok(await visible(selectors.composer), 'auto-opening keeps chat visible')
+    await click(selectors.browserCollapse)
+    await until(async () => !await visible(panel), 'manual browser collapse')
+
+    await click('button[aria-label="查看代码更改"]')
+    await until(() => visible(git), 'first session opens an independent Git panel')
+    publish(other.id, true)
+    publish(saved.id, true)
+    await select(other.title)
+    await until(() => visible(panel), 'background browser opens when its session is selected')
+    assert.equal(await visible(git), false)
+    await select(sessionTitle)
+    await until(() => visible(git), 'switching back restores the first session Git panel')
+    assert.equal(await visible(panel), false, 'later browser invocations respect manual collapse')
+
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText('.thread-row', sessionTitle), 'session list returns after reload')
+    await select(sessionTitle)
+    await until(() => visible(git), 'Git panel restores after renderer reload')
+    publish(saved.id, true)
+    await select(other.title)
+    await until(() => visible(panel), 'browser opens on the saved session after reload without live tabs')
+    await select(sessionTitle)
+    await until(() => visible(git), 'manual browser collapse survives renderer reload')
+    console.log('PASS: browser auto-open, focus, manual collapse, background invocation and per-session reload')
+  }
+
   async function browserScenario() {
     const panel = selectors.browserPanel
     const collapse = selectors.browserCollapse
@@ -2235,6 +2283,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => findText('.thread-row', onlyAcp ? '未命名任务' : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (onlyBrowserSidebar) {
+      activeScenario = 'conversation browser sidebar persistence'
+      await browserSidebarScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
     if (nativeOnly) {
       activeScenario = 'native-only Desktop build'
       assert.equal(await evaluate(() => typeof window.seekclaw.acp), 'undefined')

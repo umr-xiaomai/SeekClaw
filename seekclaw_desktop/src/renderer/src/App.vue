@@ -48,7 +48,9 @@ import {
   isImagePreviewSource,
   type ImagePreviewRequest
 } from './image-preview'
-import FileViewerPanel, { type FileViewerTab } from './components/FileViewerPanel.vue'
+import FileViewerPanel from './components/FileViewerPanel.vue'
+import WorkspaceSidePanel from './components/WorkspaceSidePanel.vue'
+import { createConversationSidePanels, type SidePanel, type SidePanelWidthKind } from './conversation-side-panel'
 import { SIDE_LINK_OPEN_REQUEST, type SideLinkOpenRequest } from './side-link-preview'
 import { resolveMarkdownLinkTarget } from '../../shared/markdown-links'
 import { computeThreePaneLayout, DESKTOP_SIDEBAR_WIDTH, loadDesktopSidebarWidth } from './three-pane-layout'
@@ -195,101 +197,35 @@ function handleSidebarResetWidth(): void {
   localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(DESKTOP_SIDEBAR_WIDTH))
 }
 const aboutOpen = ref(false)
-const gitPanelOpen = ref(false)
-const browserPanelOpen = ref(false)
-const browserPanelExpanded = ref(false)
-const DEFAULT_BROWSER_PANEL_WIDTH = 520
-const MIN_BROWSER_PANEL_WIDTH = 320
-const MAX_BROWSER_PANEL_WIDTH = 1400
-const BROWSER_PANEL_WIDTH_STORAGE_KEY = 'seekclaw-browser-panel-width-v1'
-
-function loadStoredBrowserPanelWidth(): number {
-  try {
-    const raw = localStorage.getItem(BROWSER_PANEL_WIDTH_STORAGE_KEY)
-    if (!raw) return DEFAULT_BROWSER_PANEL_WIDTH
-    const val = Number(raw)
-    if (Number.isFinite(val) && val >= MIN_BROWSER_PANEL_WIDTH && val <= MAX_BROWSER_PANEL_WIDTH) {
-      return val
-    }
-    return DEFAULT_BROWSER_PANEL_WIDTH
-  } catch {
-    return DEFAULT_BROWSER_PANEL_WIDTH
-  }
-}
-
-const browserPanelWidth = ref(loadStoredBrowserPanelWidth())
-
-function resizeBrowserPanel(width: number): void {
-  if (!Number.isFinite(width)) return
-  const maxWidth = Math.min(MAX_BROWSER_PANEL_WIDTH, Math.max(MIN_BROWSER_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85)))
-  const nextWidth = Math.min(maxWidth, Math.max(MIN_BROWSER_PANEL_WIDTH, Math.round(width)))
-  browserPanelWidth.value = nextWidth
-  localStorage.setItem(BROWSER_PANEL_WIDTH_STORAGE_KEY, String(nextWidth))
-}
-
-const selectedSubAgent = ref<{ agent: SubAgentActivity; threadId: string } | null>(null)
-const browserState = ref<ConversationBrowserState | null>(null)
-const browserResult = ref<{ tool: ToolActivity; sessionId?: string | null } | null>(null)
-const artifactPreview = shallowRef<ArtifactPreviewRequest | null>(null)
-const imagePreview = shallowRef<ImagePreviewRequest | null>(null)
+const sidePanels = createConversationSidePanels()
+const browserState = shallowRef<ConversationBrowserState | null>(null)
+const imagePreviews = shallowReactive(new Map<string, ImagePreviewRequest>())
 const imagePreviewPanel = ref<InstanceType<typeof ImagePreviewPanel> | null>(null)
-const fileViewerTabs = ref<FileViewerTab[]>([])
-const activeFileViewerTabId = ref('')
-const DEFAULT_FILE_VIEWER_WIDTH = 560
-const MIN_FILE_VIEWER_WIDTH = 340
-const MAX_FILE_VIEWER_WIDTH = 1400
-const FILE_VIEWER_WIDTH_STORAGE_KEY = 'seekclaw-file-viewer-width-v1'
-const DEFAULT_ARTIFACT_PANEL_WIDTH = 560
-const MIN_ARTIFACT_PANEL_WIDTH = 320
-const MAX_ARTIFACT_PANEL_WIDTH = 1400
-const ARTIFACT_PANEL_WIDTH_STORAGE_KEY = 'seekclaw-artifact-panel-width-v1'
-const IMAGE_PREVIEW_WIDTH_STORAGE_KEY = 'seekclaw-image-preview-width-v1'
+const panelWidths: Record<SidePanelWidthKind, { storageKey: string; width: number; min: number; max?: number }> = {
+  browser: { storageKey: 'seekclaw-browser-panel-width-v1', width: 520, min: 320 },
+  file: { storageKey: 'seekclaw-file-viewer-width-v1', width: 560, min: 340 },
+  artifact: { storageKey: 'seekclaw-artifact-panel-width-v1', width: 560, min: 320 },
+  image: { storageKey: 'seekclaw-image-preview-width-v1', width: DEFAULT_IMAGE_PREVIEW_WIDTH,
+    min: MIN_IMAGE_PREVIEW_WIDTH, max: MAX_IMAGE_PREVIEW_WIDTH },
+  git: { storageKey: 'seekclaw-git-panel-width-v2', width: 390, min: 180 },
+  subagent: { storageKey: 'seekclaw-subagent-panel-width-v1', width: 520, min: 320 }
+}
 
-function loadStoredPanelWidth(key: string, fallback: number, min: number, max: number): number {
+for (const panel of Object.values(panelWidths)) {
   try {
-    const raw = localStorage.getItem(key)
-    if (!raw) return fallback
-    const val = Number(raw)
-    if (Number.isFinite(val) && val >= min && val <= max) return val
-    return fallback
-  } catch {
-    return fallback
-  }
+    const width = Number(localStorage.getItem(panel.storageKey))
+    if (width >= panel.min && width <= (panel.max ?? 1400)) panel.width = width
+  } catch { }
 }
 
-const fileViewerPanelWidth = ref(
-  loadStoredPanelWidth(FILE_VIEWER_WIDTH_STORAGE_KEY, DEFAULT_FILE_VIEWER_WIDTH, MIN_FILE_VIEWER_WIDTH, MAX_FILE_VIEWER_WIDTH)
-)
-const artifactPanelWidth = ref(
-  loadStoredPanelWidth(ARTIFACT_PANEL_WIDTH_STORAGE_KEY, DEFAULT_ARTIFACT_PANEL_WIDTH, MIN_ARTIFACT_PANEL_WIDTH, MAX_ARTIFACT_PANEL_WIDTH)
-)
-
-const imagePreviewWidth = ref(
-  loadStoredPanelWidth(IMAGE_PREVIEW_WIDTH_STORAGE_KEY, DEFAULT_IMAGE_PREVIEW_WIDTH, MIN_IMAGE_PREVIEW_WIDTH, MAX_IMAGE_PREVIEW_WIDTH)
-)
-
-function resizeImagePreview(width: number): void {
+function resizeSidePanel(key: string, kind: SidePanelWidthKind, width: number): void {
   if (!Number.isFinite(width)) return
-  const nextWidth = Math.min(MAX_IMAGE_PREVIEW_WIDTH, Math.max(MIN_IMAGE_PREVIEW_WIDTH, Math.round(width)))
-  if (nextWidth === imagePreviewWidth.value) return
-  imagePreviewWidth.value = nextWidth
-  localStorage.setItem(IMAGE_PREVIEW_WIDTH_STORAGE_KEY, String(nextWidth))
-}
-
-function resizeFileViewerPanel(width: number): void {
-  if (!Number.isFinite(width)) return
-  const maxWidth = Math.min(MAX_FILE_VIEWER_WIDTH, Math.max(MIN_FILE_VIEWER_WIDTH, Math.floor(window.innerWidth * 0.85)))
-  const nextWidth = Math.min(maxWidth, Math.max(MIN_FILE_VIEWER_WIDTH, Math.round(width)))
-  fileViewerPanelWidth.value = nextWidth
-  localStorage.setItem(FILE_VIEWER_WIDTH_STORAGE_KEY, String(nextWidth))
-}
-
-function resizeArtifactPanel(width: number): void {
-  if (!Number.isFinite(width)) return
-  const maxWidth = Math.min(MAX_ARTIFACT_PANEL_WIDTH, Math.max(MIN_ARTIFACT_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85)))
-  const nextWidth = Math.min(maxWidth, Math.max(MIN_ARTIFACT_PANEL_WIDTH, Math.round(width)))
-  artifactPanelWidth.value = nextWidth
-  localStorage.setItem(ARTIFACT_PANEL_WIDTH_STORAGE_KEY, String(nextWidth))
+  const panel = panelWidths[kind]
+  const widthLimit = kind === 'image' ? Infinity : window.innerWidth * (kind === 'git' ? 0.9 : 0.85)
+  const max = Math.min(panel.max ?? 1400, Math.max(panel.min, Math.floor(widthLimit)))
+  const next = Math.min(max, Math.max(panel.min, Math.round(width)))
+  const widths = sidePanels.get(key).widths
+  if (next !== (widths[kind] ?? panel.width)) sidePanels.update(key, { widths: { ...widths, [kind]: next } })
 }
 const browserError = ref('')
 const browserApprovalQueue = ref<BrowserApprovalRequest[]>([])
@@ -308,26 +244,33 @@ async function decideBrowserApproval(decision: BrowserApprovalDecision): Promise
   await window.seekclaw.browser.decideApproval?.(decision).catch(() => undefined)
 }
 function closeConversationBrowser(): void {
-  browserPanelOpen.value = false
-  browserPanelExpanded.value = false
+  if (activeSidePanel.value?.kind === 'browser') closeConversationSidePanels()
 }
 
 function handleBrowserState(state: ConversationBrowserState): void {
   if (state.sessionId !== activeThread.value?.sessionId) return
   ++browserStateSequence
   browserState.value = state
-  if (!state.tabs.length && !state.busy) closeConversationBrowser()
+}
+
+function handleBrowserChange(state: ConversationBrowserState): void {
+  handleBrowserState(state)
+  if (!state.agentInvocation) return
+  const key = `session:${state.sessionId}`
+  if (sidePanels.get(key).browserHandled) return
+  if (key === sidePanelKey.value) ++browserOpenSequence
+  sidePanels.agentInvoked(key)
 }
 
 function showConversationBrowser(state: ConversationBrowserState): void {
-  closeConversationSidePanels()
+  if (state.sessionId !== activeThread.value?.sessionId) return
+  const panel = activeSidePanel.value
   handleBrowserState(state)
-  browserPanelOpen.value = true
+  openSidePanel({ kind: 'browser', expanded: panel?.kind === 'browser' && panel.expanded })
 }
 
 function openBrowserResult(tool: ToolActivity, sessionId: string | null | undefined = activeThread.value?.sessionId): void {
-  closeConversationSidePanels()
-  browserResult.value = { tool, sessionId }
+  openSidePanel({ kind: 'browser-result', tool, toolId: tool.callId ?? tool.id, sessionId })
 }
 
 const liveBrowserResult = computed(() => livePanelTarget(browserState.value, browserResult.value))
@@ -336,6 +279,7 @@ async function openLiveBrowserFromResult(): Promise<void> {
   const live = liveBrowserResult.value
   const result = browserResult.value
   if (!live) return
+  const sequence = ++browserOpenSequence
   let { state } = live
   if (live.tabId && live.tabId !== state.activeTabId) {
     try {
@@ -343,8 +287,9 @@ async function openLiveBrowserFromResult(): Promise<void> {
     } catch {
       return
     }
-    if (result !== browserResult.value || state.activeTabId !== live.tabId) return
+    if (state.activeTabId !== live.tabId) return
   }
+  if (sequence !== browserOpenSequence || result !== browserResult.value || activePage.value !== 'main') return
   showConversationBrowser(state)
 }
 
@@ -368,31 +313,6 @@ async function openConversationBrowser(): Promise<void> {
     }
   }
 }
-
-const gitPanelTab = ref<'diff' | 'history'>('diff')
-
-const DEFAULT_GIT_PANEL_WIDTH = 390
-const MIN_GIT_PANEL_WIDTH = 180
-const MAX_GIT_PANEL_WIDTH = 1400
-const GIT_PANEL_WIDTH_STORAGE_KEY = 'seekclaw-git-panel-width-v2'
-
-function loadStoredGitPanelWidth(): number {
-  try {
-    const raw = localStorage.getItem(GIT_PANEL_WIDTH_STORAGE_KEY)
-    if (!raw) return DEFAULT_GIT_PANEL_WIDTH
-    const val = Number(raw)
-    if (Number.isFinite(val) && val >= MIN_GIT_PANEL_WIDTH && val <= 800) {
-      return val
-    }
-    return DEFAULT_GIT_PANEL_WIDTH
-  } catch {
-    return DEFAULT_GIT_PANEL_WIDTH
-  }
-}
-
-const gitPanelWidth = ref(loadStoredGitPanelWidth())
-const toolDiff = shallowRef<ToolDiffPreview | null>(null)
-let diffPreviewTrigger: HTMLButtonElement | undefined
 
 const settingsSection = ref<'general' | 'appearance' | 'models' | 'mcp' | 'skills' | 'diagnostics' | 'connections' | 'remote' | 'advanced'>('general')
 const settingsReturnSection = ref<typeof settingsSection.value | null>(null)
@@ -570,64 +490,76 @@ const conversationContentOffset = ref(0)
 const conversationSelectionToken = { value: 0 }
 
 const activeThread = computed(() => threads.value.find((thread) => thread.id === activeThreadId.value))
-const activeSubAgent = computed(() => {
-  const selected = selectedSubAgent.value
-  if (!selected || selected.threadId !== activeThread.value?.id) return null
-  return activeThread.value.messages.flatMap((message) => message.subAgents ?? [])
-    .findLast((agent) => agent.id === selected.agent.id) ?? selected.agent
+
+function threadSidePanelKey(thread: ThreadItem): string {
+  return thread.sessionId ? `session:${thread.sessionId}` : `draft:${thread.id}:${thread.projectId ?? ''}`
+}
+
+const sidePanelKey = computed(() => activeThread.value
+  ? threadSidePanelKey(activeThread.value) : `workspace:${selectedProjectId.value}`)
+const activeSidePanel = computed(() => sidePanels.get(sidePanelKey.value).panel)
+const panelResize = computed(() => {
+  const key = sidePanelKey.value
+  return {
+    browser: (width: number) => resizeSidePanel(key, 'browser', width),
+    subagent: (width: number) => resizeSidePanel(key, 'subagent', width),
+    artifact: (width: number) => resizeSidePanel(key, 'artifact', width),
+    file: (width: number) => resizeSidePanel(key, 'file', width),
+    image: (width: number) => resizeSidePanel(key, 'image', width),
+    git: (width: number) => resizeSidePanel(key, 'git', width)
+  }
+})
+const imagePreview = computed(() => imagePreviews.get(sidePanelKey.value))
+const gitPanel = computed(() => activeSidePanel.value?.kind === 'git' ? activeSidePanel.value : null)
+const filePanel = computed(() => activeSidePanel.value?.kind === 'files' ? activeSidePanel.value : null)
+const artifactPreview = computed(() => {
+  const panel = activeSidePanel.value
+  return panel?.kind === 'artifact' ? panel.request : null
+})
+const browserResult = computed(() => {
+  const panel = activeSidePanel.value
+  if (panel?.kind !== 'browser-result') return null
+  const tool = panel.tool ?? (panel.sessionId === activeThread.value?.sessionId
+    ? activeThread.value?.messages.flatMap(message => message.tools ?? []).find(item => item.callId === panel.toolId)
+    : undefined)
+  return tool ? { tool, sessionId: panel.sessionId } : null
 })
 const activeThreadSubAgents = computed<ThreadSubAgentEntry[]>(() => {
   return collectThreadSubAgents(activeThread.value?.messages ?? [])
 })
-
-const DEFAULT_SUBAGENT_PANEL_WIDTH = 520
-const MIN_SUBAGENT_PANEL_WIDTH = 320
-const MAX_SUBAGENT_PANEL_WIDTH = 1400
-const SUBAGENT_PANEL_WIDTH_STORAGE_KEY = 'seekclaw-subagent-panel-width-v1'
-
-function loadStoredSubagentPanelWidth(): number {
-  try {
-    const raw = localStorage.getItem(SUBAGENT_PANEL_WIDTH_STORAGE_KEY)
-    if (!raw) return DEFAULT_SUBAGENT_PANEL_WIDTH
-    const val = Number(raw)
-    if (Number.isFinite(val) && val >= MIN_SUBAGENT_PANEL_WIDTH && val <= MAX_SUBAGENT_PANEL_WIDTH) {
-      return val
-    }
-    return DEFAULT_SUBAGENT_PANEL_WIDTH
-  } catch {
-    return DEFAULT_SUBAGENT_PANEL_WIDTH
-  }
-}
-
-const subagentPanelWidth = ref(loadStoredSubagentPanelWidth())
-
-function resizeSubagentPanel(width: number): void {
-  if (!Number.isFinite(width)) return
-  const maxWidth = Math.min(MAX_SUBAGENT_PANEL_WIDTH, Math.max(MIN_SUBAGENT_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85)))
-  const nextWidth = Math.min(maxWidth, Math.max(MIN_SUBAGENT_PANEL_WIDTH, Math.round(width)))
-  if (nextWidth === subagentPanelWidth.value) return
-  subagentPanelWidth.value = nextWidth
-  localStorage.setItem(SUBAGENT_PANEL_WIDTH_STORAGE_KEY, String(nextWidth))
-}
-
-watch(activeThreadId, () => {
-  selectedSubAgent.value = null
-  closeConversationBrowser()
-  browserResult.value = null
-  artifactPreview.value = null
-  if (toolDiff.value) closeGitPanel()
+const activeSubAgent = computed(() => {
+  const panel = activeSidePanel.value
+  if (panel?.kind !== 'subagent') return null
+  return activeThreadSubAgents.value.find(({ agent }) => agent.id === panel.id)?.agent ?? panel.agent ?? null
 })
+
+function bindSidePanelSession(thread: ThreadItem, sessionId: string): void {
+  const previousKey = threadSidePanelKey(thread)
+  const nextKey = `session:${sessionId}`
+  if (!thread.sessionId) {
+    sidePanels.migrate(previousKey, nextKey)
+    const image = imagePreviews.get(previousKey)
+    if (image) {
+      imagePreviews.set(nextKey, image)
+      imagePreviews.delete(previousKey)
+    }
+  }
+  thread.sessionId = sessionId
+}
 
 function openSubAgent(agent: SubAgentActivity): void {
   if (!activeThread.value?.sessionId) return
-  closeConversationSidePanels()
-  selectedSubAgent.value = { agent, threadId: activeThread.value.id }
+  openSidePanel({ kind: 'subagent', id: agent.id, agent })
 }
-watch(() => activeThread.value?.sessionId, async id => {
+
+watch(activeThreadId, () => { ++browserOpenSequence }, { flush: 'sync' })
+watch(() => [activeThread.value?.sessionId, daemonState.value.connected] as const, async ([id, connected], previous) => {
   const sequence = ++browserStateSequence
-  browserState.value = null
-  browserError.value = ''
-  if (id) {
+  if (id !== previous?.[0]) {
+    if (browserState.value?.sessionId !== id) browserState.value = null
+    browserError.value = ''
+  }
+  if (id && connected) {
     const state = await window.seekclaw.browser.state(id).catch(() => null)
     if (sequence === browserStateSequence) browserState.value = state
   }
@@ -681,7 +613,7 @@ async function prepareDraftSession(thread: ThreadItem, scope: Record<string, unk
       ...scope, ...selection, networkEnabled: thread.networkEnabled ?? true
     })
     const sessionId = response.data
-    thread.sessionId = sessionId
+    bindSidePanelSession(thread, sessionId)
     thread.modelRef = selection.modelRef
     thread.reasoningLevel ??= selection.reasoningLevel
     thread.sessionLoaded = true
@@ -1028,10 +960,7 @@ function showActiveProject(): void {
 }
 
 function openGitPanel(tab: 'diff' | 'history'): void {
-  if (!activeProject.value) return
-  closeConversationSidePanels()
-  gitPanelTab.value = tab
-  gitPanelOpen.value = true
+  if (activeProject.value) openSidePanel({ kind: 'git', tab })
 }
 
 function openDevTools(): void {
@@ -1039,38 +968,24 @@ function openDevTools(): void {
 }
 
 function openDiffPreview(preview: ToolDiffPreview, trigger?: HTMLButtonElement): void {
-  closeConversationSidePanels()
-  toolDiff.value = preview
-  diffPreviewTrigger = trigger
-  gitPanelTab.value = 'diff'
-  gitPanelOpen.value = true
+  openSidePanel({ kind: 'git', tab: 'diff', diff: preview, trigger })
 }
 
 function openToolDiff(path: string, diff: string): void {
   openDiffPreview(createToolDiffPreview([{ path, diff }]))
 }
 
-function closeGitPanel(): void {
-  gitPanelOpen.value = false
-  toolDiff.value = null
-  diffPreviewTrigger = undefined
-}
-
 function dismissGitPanel(): void {
-  const trigger = diffPreviewTrigger
-  closeGitPanel()
+  const trigger = gitPanel.value?.trigger
+  const key = sidePanelKey.value
+  closeConversationSidePanels()
   if (trigger) void nextTick(() => {
-    if (trigger.isConnected) trigger.focus({ preventScroll: true })
+    if (key === sidePanelKey.value && trigger.isConnected) trigger.focus({ preventScroll: true })
   })
 }
 
-function resizeGitPanel(width: number): void {
-  if (!Number.isFinite(width)) return
-  const maxWidth = Math.min(MAX_GIT_PANEL_WIDTH, Math.max(MIN_GIT_PANEL_WIDTH, Math.floor(window.innerWidth * 0.9)))
-  const nextWidth = Math.min(maxWidth, Math.max(MIN_GIT_PANEL_WIDTH, Math.round(width)))
-  if (nextWidth === gitPanelWidth.value) return
-  gitPanelWidth.value = nextWidth
-  localStorage.setItem(GIT_PANEL_WIDTH_STORAGE_KEY, String(nextWidth))
+function selectGitPanelTab(tab: 'diff' | 'history'): void {
+  if (gitPanel.value && gitPanel.value.tab !== tab) openSidePanel({ ...gitPanel.value, tab })
 }
 
 async function openProjectTerminal(): Promise<void> {
@@ -2576,7 +2491,7 @@ async function runMessageTurn(
         ...(acpOptions ? {} : { modelRef, reasoningLevel }),
         networkEnabled: thread.networkEnabled ?? true
       })
-      thread.sessionId = sessionResponse.data
+      bindSidePanelSession(thread, sessionResponse.data)
       if (!acpOptions) thread.modelRef = modelRef
       thread.sessionLoaded = true
       thread.hasStarted = false
@@ -3296,20 +3211,21 @@ function useStarterPrompt(prompt: string): void {
   composer.value?.setValue(prompt)
 }
 
-function closeOtherPanelsForFileViewer(): void {
+function openSidePanel(panel: SidePanel): void {
   ++browserOpenSequence
-  imagePreview.value = null
-  closeGitPanel()
-  closeConversationBrowser()
-  browserResult.value = null
-  selectedSubAgent.value = null
-  artifactPreview.value = null
+  imagePreviews.delete(sidePanelKey.value)
+  sidePanels.update(sidePanelKey.value, { panel })
 }
 
 function closeConversationSidePanels(): void {
-  closeOtherPanelsForFileViewer()
-  fileViewerTabs.value = []
-  activeFileViewerTabId.value = ''
+  ++browserOpenSequence
+  imagePreviews.delete(sidePanelKey.value)
+  sidePanels.close(sidePanelKey.value)
+}
+
+function toggleBrowserExpanded(): void {
+  const panel = activeSidePanel.value
+  if (panel?.kind === 'browser') sidePanels.update(sidePanelKey.value, { panel: { ...panel, expanded: !panel.expanded } })
 }
 
 function fileLabelFromTarget(targetPath: string, fallback?: string): string {
@@ -3365,52 +3281,38 @@ function openFileInSideViewer(href: string, workspace?: string, label?: string):
     ? fileLabelFromTarget(resolved.path, label)
     : (label || fileLabelFromTarget(href))
 
-  closeOtherPanelsForFileViewer()
-
-  const existingIdx = fileViewerTabs.value.findIndex((t) => t.id === tabId)
-  if (existingIdx >= 0) {
-    const nextTabs = [...fileViewerTabs.value]
-    const prev = nextTabs[existingIdx]!
-    nextTabs[existingIdx] = {
-      ...prev,
-      href,
-      workspace: effectiveWorkspace ?? prev.workspace,
-      line,
-      endLine,
-      focusNonce: (prev.focusNonce ?? 0) + 1
-    }
-    fileViewerTabs.value = nextTabs
-  } else {
-    fileViewerTabs.value = [
-      ...fileViewerTabs.value,
-      {
-        id: tabId,
-        href,
-        workspace: effectiveWorkspace,
-        label: tabLabel,
-        line,
-        endLine,
-        focusNonce: 1
-      }
-    ]
+  const tabs = [...(filePanel.value?.tabs ?? [])]
+  const existingIdx = tabs.findIndex(tab => tab.id === tabId)
+  const previous = tabs[existingIdx]
+  const tab = {
+    id: tabId, href, label: previous?.label ?? tabLabel,
+    workspace: effectiveWorkspace ?? previous?.workspace, line, endLine,
+    focusNonce: (previous?.focusNonce ?? 0) + 1
   }
-  activeFileViewerTabId.value = tabId
+  if (existingIdx < 0) tabs.push(tab)
+  else tabs[existingIdx] = tab
+  openSidePanel({ kind: 'files', tabs, activeTabId: tabId })
 }
 
 function closeFileViewerTab(tabId: string): void {
-  const idx = fileViewerTabs.value.findIndex((t) => t.id === tabId)
-  if (idx < 0) return
-  const next = fileViewerTabs.value.filter((t) => t.id !== tabId)
-  fileViewerTabs.value = next
-  if (activeFileViewerTabId.value === tabId) {
-    const fallback = next[Math.min(idx, next.length - 1)]
-    activeFileViewerTabId.value = fallback?.id ?? ''
+  const panel = filePanel.value
+  if (!panel) return
+  const index = panel.tabs.findIndex(tab => tab.id === tabId)
+  if (index < 0) return
+  const tabs = panel.tabs.filter(tab => tab.id !== tabId)
+  if (!tabs.length) {
+    closeConversationSidePanels()
+    return
   }
+  const activeTabId = panel.activeTabId === tabId ? tabs[Math.min(index, tabs.length - 1)]!.id : panel.activeTabId
+  openSidePanel({ kind: 'files', tabs, activeTabId })
 }
 
-function closeFileViewerPanel(): void {
-  fileViewerTabs.value = []
-  activeFileViewerTabId.value = ''
+function selectFileViewerTab(tabId: string): void {
+  const panel = filePanel.value
+  if (panel && panel.activeTabId !== tabId && panel.tabs.some(tab => tab.id === tabId)) {
+    openSidePanel({ ...panel, activeTabId: tabId })
+  }
 }
 
 function onSideLinkOpenRequest(event: Event): void {
@@ -3432,15 +3334,16 @@ function onSideLinkOpenRequest(event: Event): void {
 function onArtifactPreviewRequest(event: Event): void {
   const request = (event as CustomEvent<ArtifactPreviewRequest>).detail
   if (!request?.artifact || activePage.value !== 'main') return
-  closeConversationSidePanels()
-  artifactPreview.value = request
+  if (request.sessionId !== activeThread.value?.sessionId) return
+  openSidePanel({ kind: 'artifact', request })
 }
 
 function closeArtifactPreview(): void {
   const trigger = artifactPreview.value?.trigger
-  artifactPreview.value = null
+  const key = sidePanelKey.value
+  closeConversationSidePanels()
   if (trigger) void nextTick(() => {
-    if (trigger.isConnected) trigger.focus({ preventScroll: true })
+    if (key === sidePanelKey.value && trigger.isConnected) trigger.focus({ preventScroll: true })
   })
 }
 
@@ -3448,27 +3351,23 @@ function onImagePreviewRequest(event: Event): void {
   const request = (event as CustomEvent<ImagePreviewRequest>).detail
   if (activePage.value !== 'main' || !isImagePreviewSource(request?.src)) return
   ++browserOpenSequence
-  imagePreview.value = request
+  const key = sidePanelKey.value
+  imagePreviews.set(key, request)
   void nextTick(() => {
-    if (imagePreview.value === request) imagePreviewPanel.value?.focus()
+    if (key === sidePanelKey.value && imagePreview.value === request) imagePreviewPanel.value?.focus()
   })
 }
 
 function closeImagePreview(): void {
   const trigger = imagePreview.value?.trigger
-  const thread = activeThreadId.value
-  const session = activeThread.value?.sessionId
-  imagePreview.value = null
+  const key = sidePanelKey.value
+  imagePreviews.delete(key)
   void nextTick(() => {
-    if (imagePreview.value || activePage.value !== 'main' || thread !== activeThreadId.value || session !== activeThread.value?.sessionId) return
+    if (imagePreview.value || activePage.value !== 'main' || key !== sidePanelKey.value) return
     if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus({ preventScroll: true })
     else composer.value?.focus()
   })
 }
-
-watch([activePage, activeThreadId, () => activeThread.value?.sessionId], () => {
-  imagePreview.value = null
-}, { flush: 'sync' })
 
 let unsubscribeSyncRefresh: (() => void) | undefined
 let syncRefreshTimer: number | null = null
@@ -3488,37 +3387,26 @@ function measureAppBodyWidth(): void {
   }
 }
 
+const browserPanelOpen = computed(() => activePage.value === 'main' && activeSidePanel.value?.kind === 'browser')
 const visibleBrowserState = computed(() => {
   const state = browserState.value
-  return activePage.value === 'main' && browserPanelOpen.value && state?.sessionId === activeThread.value?.sessionId
-    ? state : null
+  return browserPanelOpen.value && state?.sessionId === activeThread.value?.sessionId ? state : null
 })
-const browserOccupiesChat = computed(() => browserPanelExpanded.value && Boolean(visibleBrowserState.value) && !imagePreview.value)
+const browserOccupiesChat = computed(() => activeSidePanel.value?.kind === 'browser' && activeSidePanel.value.expanded
+  && Boolean(visibleBrowserState.value) && !imagePreview.value)
 
-const activeRightPanelMeta = computed<{ preferred: number; min: number } | null>(() => {
+const activeRightPanelMeta = computed(() => {
   if (activePage.value !== 'main') return null
-  if (imagePreview.value) {
-    return { preferred: imagePreviewWidth.value, min: MIN_IMAGE_PREVIEW_WIDTH }
-  }
-  if (activeSubAgent.value && activeThread.value?.sessionId) {
-    return { preferred: subagentPanelWidth.value, min: MIN_SUBAGENT_PANEL_WIDTH }
-  }
-  if (visibleBrowserState.value) {
-    return { preferred: browserPanelWidth.value, min: MIN_BROWSER_PANEL_WIDTH }
-  }
-  if (browserResult.value) {
-    return { preferred: browserPanelWidth.value, min: MIN_BROWSER_PANEL_WIDTH }
-  }
-  if (artifactPreview.value) {
-    return { preferred: artifactPanelWidth.value, min: MIN_ARTIFACT_PANEL_WIDTH }
-  }
-  if (fileViewerTabs.value.length > 0) {
-    return { preferred: fileViewerPanelWidth.value, min: MIN_FILE_VIEWER_WIDTH }
-  }
-  if (gitPanelOpen.value) {
-    return { preferred: gitPanelWidth.value, min: 200 }
-  }
-  return null
+  let kind: SidePanelWidthKind
+  if (imagePreview.value) kind = 'image'
+  else if (browserPanelOpen.value || browserResult.value) kind = 'browser'
+  else if (activeSubAgent.value && activeThread.value?.sessionId) kind = 'subagent'
+  else if (artifactPreview.value) kind = 'artifact'
+  else if (filePanel.value) kind = 'file'
+  else if (gitPanel.value && (gitPanel.value.diff || activeProject.value)) kind = 'git'
+  else return null
+  const panel = panelWidths[kind]
+  return { preferred: sidePanels.get(sidePanelKey.value).widths[kind] ?? panel.width, min: kind === 'git' ? 200 : panel.min }
 })
 
 const threePaneLayout = computed(() =>
@@ -3540,9 +3428,8 @@ const effectiveRightPanelWidth = computed(() => browserOccupiesChat.value
 
 watch(activePage, () => {
   ++browserOpenSequence
-  browserPanelExpanded.value = false
   void nextTick(measureAppBodyWidth)
-})
+}, { flush: 'sync' })
 
 onMounted(async () => {
   applyTheme(theme.value)
@@ -3558,7 +3445,7 @@ onMounted(async () => {
   window.addEventListener(ARTIFACT_PREVIEW_REQUEST, onArtifactPreviewRequest)
   window.addEventListener(IMAGE_PREVIEW_REQUEST, onImagePreviewRequest)
   window.addEventListener(SIDE_LINK_OPEN_REQUEST, onSideLinkOpenRequest)
-  unsubscribeBrowser = window.seekclaw.browser.onChanged(handleBrowserState)
+  unsubscribeBrowser = window.seekclaw.browser.onChanged(handleBrowserChange)
   unsubscribeBrowserApproval = window.seekclaw.browser.onApprovalRequest?.(handleBrowserApprovalRequest)
   unsubscribeEvent = window.seekclaw.daemon.onEvent(handleDaemonMessage)
   unsubscribeState = window.seekclaw.daemon.onState(handleDaemonState)
@@ -3709,8 +3596,8 @@ watch(theme, applyTheme)
               :reconnecting="reconnecting"
               :connection-title="daemonState.error || daemonState.endpoint"
               :connection-label="runtimeConnectionLabel"
-              :changes-open="!imagePreview && gitPanelOpen && gitPanelTab === 'diff'"
-              :history-open="!imagePreview && gitPanelOpen && gitPanelTab === 'history'"
+              :changes-open="!imagePreview && gitPanel?.tab === 'diff'"
+              :history-open="!imagePreview && gitPanel?.tab === 'history'"
               :browser-open="!imagePreview && (browserPanelOpen || Boolean(browserResult))"
               :sidebar-open="effectiveSidebarOpen"
               @new-task="newTask(selectedProjectId || undefined)"
@@ -3956,14 +3843,15 @@ watch(theme, applyTheme)
         <Transition name="side-panel">
           <SubAgentConversationPanel
             v-if="activePage === 'main' && activeSubAgent && activeThread?.sessionId"
+            :key="sidePanelKey"
             :agent="activeSubAgent"
             :agents="activeThreadSubAgents"
             :session-id="activeThread.sessionId"
             :workspace="activeProject?.path"
             :width="effectiveRightPanelWidth"
-            @resize="resizeSubagentPanel"
-            @select-agent="selectedSubAgent = { agent: $event, threadId: activeThread!.id }"
-            @close="selectedSubAgent = null"
+            :on-resize="panelResize.subagent"
+            @select-agent="openSubAgent"
+            @close="closeConversationSidePanels"
             @open-browser-result="(tool, sessionId) => openBrowserResult(tool, sessionId ?? null)"
             @open-diff="openToolDiff"
             @open-diff-preview="openDiffPreview"
@@ -3971,8 +3859,8 @@ watch(theme, applyTheme)
         </Transition>
         <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
           :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat"
-          :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="resizeBrowserPanel"
-          @toggle-expand="browserPanelExpanded = !browserPanelExpanded" @close="closeConversationBrowser">
+          :suspended="Boolean(imagePreview)" @changed="handleBrowserState" :on-resize="panelResize.browser"
+          @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
           <template #leading>
             <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"
               type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false" @click="showSidebarFromToolbar">
@@ -3980,35 +3868,40 @@ watch(theme, applyTheme)
             </button>
           </template>
         </ConversationBrowserPanel>
+        <WorkspaceSidePanel v-else-if="browserPanelOpen && !imagePreview" title="会话浏览器" aria-label="会话浏览器"
+          collapse-label="收起会话浏览器面板" :style="{ '--workspace-panel-width': `${effectiveRightPanelWidth}px` }"
+          @collapse="closeConversationBrowser">
+          <div class="browser-dock-empty"><strong>未打开页面</strong><span>使用工具栏打开浏览器，或让 Agent 打开页面</span></div>
+        </WorkspaceSidePanel>
         <Transition name="side-panel">
-          <BrowserResultPanel v-if="activePage === 'main' && browserResult"
+          <BrowserResultPanel v-if="activePage === 'main' && browserResult" :key="sidePanelKey"
             :tool="browserResult.tool" :width="effectiveRightPanelWidth" :live-available="Boolean(liveBrowserResult)"
-            @resize="resizeBrowserPanel" @close="browserResult = null" @open-live="openLiveBrowserFromResult" />
+            :on-resize="panelResize.browser" @close="closeConversationSidePanels" @open-live="openLiveBrowserFromResult" />
         </Transition>
         <ArtifactPreviewDialog v-if="activePage === 'main' && artifactPreview"
-          :key="`${artifactPreview.sessionId}:${artifactPreview.artifact.id}`" :artifact="artifactPreview.artifact"
+          :key="`${sidePanelKey}:${artifactPreview.sessionId}:${artifactPreview.artifact.id}`" :artifact="artifactPreview.artifact"
           :session-id="artifactPreview.sessionId" :workspace="artifactPreview.workspace" :width="effectiveRightPanelWidth"
-          @resize="resizeArtifactPanel" @close="closeArtifactPreview" />
+          :on-resize="panelResize.artifact" @close="closeArtifactPreview" />
         <Transition name="side-panel">
-          <FileViewerPanel
-            v-if="activePage === 'main' && fileViewerTabs.length > 0"
-            :tabs="fileViewerTabs"
-            :active-tab-id="activeFileViewerTabId"
+          <FileViewerPanel v-if="activePage === 'main' && filePanel" :key="sidePanelKey"
+            :tabs="filePanel.tabs"
+            :active-tab-id="filePanel.activeTabId"
             :workspace="activeProject?.path"
             :width="effectiveRightPanelWidth"
-            @resize="resizeFileViewerPanel"
-            @select-tab="activeFileViewerTabId = $event"
+            :on-resize="panelResize.file"
+            @select-tab="selectFileViewerTab"
             @close-tab="closeFileViewerTab"
             @open-path="(href, ws) => openFileInSideViewer(href, ws)"
-            @close="closeFileViewerPanel"
+            @close="closeConversationSidePanels"
           />
         </Transition>
-        <ImagePreviewPanel v-if="activePage === 'main' && imagePreview" ref="imagePreviewPanel"
+        <ImagePreviewPanel v-if="activePage === 'main' && imagePreview" ref="imagePreviewPanel" :key="sidePanelKey"
           :src="imagePreview.src" :name="imagePreview.name" :width="effectiveRightPanelWidth"
-          @resize="resizeImagePreview" @close="closeImagePreview" />
-        <GitWorkspacePanel v-show="activePage === 'main'" :open="gitPanelOpen" :project="gitPanelProject"
-          :initial-tab="gitPanelTab" :diff-override="toolDiff" :width="effectiveRightPanelWidth" @close="dismissGitPanel"
-          @resize="resizeGitPanel" @open-terminal="openProjectTerminal" />
+          :on-resize="panelResize.image" @close="closeImagePreview" />
+        <GitWorkspacePanel v-if="activePage === 'main' && gitPanel && (gitPanel.diff || gitPanelProject)" :key="sidePanelKey"
+          :open="true" :project="gitPanelProject" :initial-tab="gitPanel.tab" :diff-override="gitPanel.diff"
+          :width="effectiveRightPanelWidth" @close="dismissGitPanel" @select-tab="selectGitPanelTab"
+          :on-resize="panelResize.git" @open-terminal="openProjectTerminal" />
       </div>
     </div>
 
@@ -4108,6 +4001,20 @@ watch(theme, applyTheme)
 </template>
 
 <style scoped>
+.browser-dock-empty {
+  flex: 1;
+  display: grid;
+  place-content: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.browser-dock-empty strong {
+  color: var(--text);
+}
+
 .conversation-scroll:has(> .empty-compaction) {
   display: flex;
   flex-direction: column;

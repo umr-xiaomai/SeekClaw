@@ -67,9 +67,10 @@ const emit = defineEmits<{
   close: []
   openTerminal: []
   resize: [width: number]
+  selectTab: [tab: PanelTab]
 }>()
 
-const tab = ref<PanelTab>('diff')
+const tab = computed(() => props.initialTab)
 const overview = ref<GitOverview | null>(null)
 const history = ref<GitHistory | null>(null)
 const loading = ref(false)
@@ -474,7 +475,7 @@ async function refresh(): Promise<void> {
 }
 
 function selectTab(value: PanelTab): void {
-  tab.value = value
+  emit('selectTab', value)
   if (value === 'diff') {
     closeCommitDiff()
   }
@@ -584,7 +585,6 @@ watch(() => [props.open, props.project?.path, props.initialTab, props.diffOverri
     requestId.value++
     return
   }
-  tab.value = props.initialTab
   if (oldValues && oldValues[1] !== projectPath) {
     collapsedFileIds.value = new Set()
     collapsedFolderPaths.value = new Set()
@@ -594,10 +594,6 @@ watch(() => [props.open, props.project?.path, props.initialTab, props.diffOverri
   }
   void refresh()
 }, { immediate: true })
-
-watch(tab, () => {
-  if (props.open) void refresh()
-})
 
 watch(() => props.open, (open) => {
   if (!open) {
