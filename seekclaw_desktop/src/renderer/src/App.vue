@@ -416,6 +416,7 @@ const modelCatalog = ref<RuntimeModelCatalogItem[]>([])
 const defaultModel = ref('')
 const savingDefaultModel = ref(false)
 const pendingModelChanges = reactive(new Set<string>())
+const savingReasoningLevels = shallowReactive(new Map<string, ReasoningLevel>())
 const nextTurnReasoning = shallowReactive(new Map<string, ReasoningLevel>())
 const sessionTruncations = reactive(new Set<string>())
 const modelChangeCompletions = new Map<string, Promise<void>>()
@@ -650,7 +651,8 @@ function reasoningForThread(thread: ThreadItem | undefined, modelRef: string): R
 const activeDefaultReasoningLevel = computed(() => defaultReasoningFor(activeModel.value))
 const activeReasoningLevel = computed(() => {
   const thread = activeThread.value
-  return (thread ? nextTurnReasoning.get(thread.id) : undefined) ?? reasoningForThread(thread, activeModel.value)
+  const selected = thread ? savingReasoningLevels.get(thread.id) ?? nextTurnReasoning.get(thread.id) : undefined
+  return selected ?? reasoningForThread(thread, activeModel.value)
 })
 const composerModelChangePending = computed(() => Boolean(activeThread.value && (
   pendingModelChanges.has(activeThread.value.id) || (savingDefaultModel.value && isUnstartedThread(activeThread.value))
@@ -2960,7 +2962,8 @@ async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningL
   const thread = activeThread.value
   if (!thread || thread.archived || thread.running || !modelRef || conversationLoading.value
     || composerModelChangePending.value || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
-  await preparingSessions.get(thread.id)?.catch(() => undefined)
+  const preparingSession = preparingSessions.get(thread.id)
+  if (preparingSession) await preparingSession.catch(() => undefined)
   if (thread !== activeThread.value || thread.archived || thread.running || conversationLoading.value
     || composerModelChangePending.value || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   const changesModel = modelRef !== (thread.modelRef ?? defaultModel.value)
@@ -2973,6 +2976,7 @@ async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningL
   const completion = new Promise<void>(resolve => { complete = resolve })
   modelChangeCompletions.set(thread.id, completion)
   pendingModelChanges.add(thread.id)
+  if (reasoningLevel !== undefined) savingReasoningLevels.set(thread.id, reasoningLevel)
   if (mayChangeDefault) {
     savingDefaultModel.value = true
     defaultModelChangeCompletion = completion
@@ -3012,6 +3016,7 @@ async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningL
       savingDefaultModel.value = false
       defaultModelChangeCompletion = undefined
     }
+    savingReasoningLevels.delete(thread.id)
     pendingModelChanges.delete(thread.id)
     modelChangeCompletions.delete(thread.id)
     complete()

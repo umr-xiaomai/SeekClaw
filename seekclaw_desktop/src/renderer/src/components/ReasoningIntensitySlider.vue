@@ -222,9 +222,10 @@ const burstDots = Array.from({ length: 10 }, (_, index) => {
 .slider-bar-track {
   --thumb-size: 28px;
   --half-thumb: 14px;
-  --travel-time: 200ms;
-  --snap-time: 90ms;
+  --travel-time: 140ms;
   --thumb-ease: cubic-bezier(.2, .8, .2, 1);
+  --reasoning-slider-progress: var(--position, 0);
+  transition: --reasoning-slider-progress var(--travel-time) var(--thumb-ease);
   --fill-start: #248eff;
   --fill-end: #5cb6ff;
   position: relative;
@@ -236,7 +237,8 @@ const burstDots = Array.from({ length: 10 }, (_, index) => {
 .slider-bar-track[data-level='none'] { --fill-start: #aab3c0; --fill-end: #c4cbd5; }
 .slider-bar-track[data-level='low'] { --fill-start: #799ec4; --fill-end: #a6c7e8; }
 .slider-bar-track[data-level='medium'] { --fill-start: #438cdc; --fill-end: #75b5f8; }
-.slider--dragging { --travel-time: 0ms; --snap-time: 0ms; }
+.slider--dragging { --travel-time: 0ms; }
+@property --reasoning-slider-progress { syntax: '<number>'; initial-value: 0; inherits: true; }
 
 .slider-rail {
   position: absolute;
@@ -252,8 +254,8 @@ const burstDots = Array.from({ length: 10 }, (_, index) => {
   overflow: hidden;
   border-radius: inherit;
   background: linear-gradient(90deg, var(--fill-start), var(--fill-end));
-  clip-path: inset(0 calc(var(--half-thumb) + (100% - var(--thumb-size)) * (1 - var(--position))) 0 0);
-  transition: clip-path var(--travel-time) ease-out, --fill-start 200ms ease-out, --fill-end 200ms ease-out;
+  clip-path: inset(0 calc(var(--half-thumb) + (100% - var(--thumb-size)) * (1 - var(--reasoning-slider-progress))) 0 0);
+  transition: --fill-start 200ms ease-out, --fill-end 200ms ease-out;
 }
 @property --fill-start { syntax: '<color>'; initial-value: #248eff; inherits: true; }
 @property --fill-end { syntax: '<color>'; initial-value: #5cb6ff; inherits: true; }
@@ -331,8 +333,7 @@ const burstDots = Array.from({ length: 10 }, (_, index) => {
 .slider-cursor {
   position: absolute;
   top: 50%;
-  left: calc(var(--position) * 100%);
-  transition: left var(--snap-time) var(--thumb-ease);
+  left: calc(var(--reasoning-slider-progress) * 100%);
 }
 .slider-bar-thumb {
   position: absolute;
@@ -377,7 +378,7 @@ const burstDots = Array.from({ length: 10 }, (_, index) => {
 @media (prefers-reduced-motion: reduce) {
   .slider-aurora, .slider-entry-sweep, .slider-burst { display: none; animation: none; }
   .slider-stars i { opacity: .55; animation: none; }
-  .slider-rail, .slider-fill, .slider-ultra-layer, .slider-step-dot, .slider-cursor, .slider-bar-thumb { transition: none; }
+  .slider-bar-track, .slider-rail, .slider-fill, .slider-ultra-layer, .slider-step-dot, .slider-bar-thumb { transition: none; }
 }
 @media (forced-colors: active) {
   .slider-rail, .slider-travel { visibility: hidden; }

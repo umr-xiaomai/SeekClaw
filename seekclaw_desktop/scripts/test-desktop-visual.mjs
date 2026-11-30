@@ -16,6 +16,7 @@ const onlyAcp = process.env.SEEKCLAW_VISUAL_ONLY_ACP === '1'
 const nativeOnly = process.env.SEEKCLAW_VISUAL_NATIVE_ONLY === '1'
 const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
 const onlyNextTurnReasoning = process.env.SEEKCLAW_VISUAL_ONLY_NEXT_TURN_REASONING === '1'
+const onlyReasoningSlider = process.env.SEEKCLAW_VISUAL_ONLY_REASONING_SLIDER === '1'
 const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
@@ -261,6 +262,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const reasoningTurnSecondPrompt = '用新思考强度执行下轮'
   let releaseFirstReasoningTurn
   let releaseReasoningSave
+  let releaseSliderSave
+  const sliderSaveError = 'Offline fixture rejected the reasoning level'
+  const notifications = []
   const reasoningAtTurnStart = []
   const recoveryRequestId = 701
   const result = data => ({ data: JSON.stringify(data) })
@@ -291,6 +295,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
   handle('app:set-theme', theme => { nativeTheme.themeSource = theme; updateNativeColors() })
   handle('app:set-zoom-factor', () => { })
+  if (onlyReasoningSlider) handle('app:notify', (title, body) => { notifications.push({ title, body }) })
   handle('daemon:connect', () => ({ connected: true, endpoint: 'offline:visual-fixture' }))
   handle('daemon:request', async (method, params) => {
     requests.push({ method, params })
@@ -361,6 +366,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       })
       if (onlyNextTurnReasoning && params.id === saved.id && params.reasoningLevel !== undefined) {
         await new Promise(resolve => { releaseReasoningSave = resolve })
+      } else if (onlyReasoningSlider && params.id === saved.id && params.reasoningLevel !== undefined) {
+        const rejectSave = await new Promise(resolve => { releaseSliderSave = resolve })
+        releaseSliderSave = undefined
+        if (rejectSave) throw new Error(sliderSaveError)
       }
       if (params.modelRef && params.reasoningLevel === undefined) {
         session.header.reasoningLevel = requestDefault(params.modelRef)
@@ -1977,6 +1986,107 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('PASS: changing reasoning during a turn stays selected and applies to the queued turn')
   }
 
+  async function reasoningSliderScenario() {
+    await cdp('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: 'light' },
+        { name: 'prefers-reduced-motion', value: 'no-preference' },
+      ],
+    })
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'open the reasoning slider on the saved session')
+    const detents = await evaluate(s => [...document.querySelectorAll(s)].map(el => {
+      const { left, top, width, height } = el.getBoundingClientRect()
+      return { x: left + width / 2, y: top + height / 2 }
+    }), selectors.sliderDots)
+    assert.equal(detents.length, 5, 'standard fixture has four ordinary levels and Ultra')
+    const stateFor = (index, title) => ({ index, position: index / 4, title })
+    const low = stateFor(0, '低')
+    const medium = stateFor(1, '中')
+    const high = stateFor(2, '高')
+    const xHigh = stateFor(3, '极高')
+    const sliderState = (monitorRelease = false) => evaluate((range, title, monitorRelease) => {
+      const read = () => {
+        const input = document.querySelector(range)
+        const track = input?.closest('.slider-bar-track')
+        return {
+          index: input?.valueAsNumber,
+          position: Number.parseFloat(track?.style.getPropertyValue('--position')),
+          title: document.querySelector(title)?.textContent.trim(),
+        }
+      }
+      if (!monitorRelease) return read()
+      const monitor = { frames: [], request: 0, listener: new AbortController() }
+      const sample = () => {
+        monitor.frames.push(read())
+        monitor.request = requestAnimationFrame(sample)
+      }
+      window.reasoningSliderMonitor = monitor
+      document.addEventListener('pointerup', () => { monitor.request = requestAnimationFrame(sample) },
+        { capture: true, once: true, signal: monitor.listener.signal })
+    }, selectors.range, selectors.modelLevel, monitorRelease)
+    const mouse = (type, point) => cdp('Input.dispatchMouseEvent', {
+      type, ...point, button: type === 'mouseMoved' ? 'none' : 'left',
+      buttons: type === 'mouseReleased' ? 0 : 1, ...(type === 'mouseMoved' ? {} : { clickCount: 1 }),
+    })
+
+    async function saveGesture({ from, to, level, drag = false, reject = false }) {
+      const requestStart = requests.length
+      const oldLevel = saved.reasoningLevel
+      assert.deepEqual(await sliderState(), from, 'gesture starts at the last confirmed state')
+      const target = detents[to.index]
+      const start = drag ? detents[from.index] : target
+      // Release between detents when dragging, so the final position must snap as well as keep the new index.
+      const end = drag ? { x: target.x + 0.125 * (start.x - target.x), y: target.y } : target
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...start })
+      assert.ok(await evaluate((point, s) => document.elementFromPoint(point.x, point.y)?.matches(s),
+        start, selectors.range), 'the range receives the pointer at the starting detent')
+      await mouse('mousePressed', start)
+      if (drag) await mouse('mouseMoved', end)
+      await until(async () => (await sliderState()).index === to.index, 'gesture previews the selected ordinary level')
+      assert.deepEqual(reasoningWrites(requestStart), [], 'pointer preview does not save before release')
+
+      // Start observing at the actual release, so even a one-frame reset before IPC reaches main is captured.
+      await sliderState(true)
+      try {
+        await mouse('mouseReleased', end)
+        await until(() => releaseSliderSave, `session.update for ${level} is held by the fixture`)
+        const frames = await evaluate(async () => {
+          const monitor = window.reasoningSliderMonitor
+          for (let i = 0; i < 8; i++) await new Promise(resolve => requestAnimationFrame(resolve))
+          return monitor.frames
+        })
+        assert.ok(frames.length >= 8, 'observed the slider across multiple frames with the save pending')
+        for (const [frame, state] of frames.entries()) {
+          assert.deepEqual(state, to, `saving ${level}: frame ${frame + 1} preserves the new index, position, and title`)
+        }
+        assert.equal(saved.reasoningLevel, oldLevel, 'fixture has not acknowledged the new level yet')
+        releaseSliderSave(reject)
+        if (reject) {
+          await until(() => notifications.some(({ body }) => body.includes(sliderSaveError)), 'save failure is reported')
+        }
+        const final = reject ? from : to
+        await until(async () => await evaluate(s => document.querySelector(s)?.disabled === false, selectors.range) &&
+          (await sliderState()).index === final.index, 'slider settles after the save response')
+        assert.deepEqual(await sliderState(), final, 'final index, position, and title reflect the save result')
+        assert.equal(saved.reasoningLevel, reject ? oldLevel : level)
+        assert.deepEqual(reasoningWrites(requestStart).map(({ params }) => [params.id, params.reasoningLevel]),
+          [[saved.id, level]], 'gesture saves exactly one level on the active session')
+      } finally {
+        releaseSliderSave?.(reject)
+        await evaluate(() => {
+          cancelAnimationFrame(window.reasoningSliderMonitor.request)
+          delete window.reasoningSliderMonitor
+        })
+      }
+    }
+
+    await saveGesture({ from: high, to: medium, level: 'medium' })
+    await saveGesture({ from: medium, to: xHigh, level: 'xhigh', drag: true })
+    await saveGesture({ from: xHigh, to: low, level: 'low', reject: true })
+    console.log('PASS: reasoning slider click and drag stay selected during save; rejected save restores the previous level')
+  }
+
   async function reasoningPickerScenario(session) {
     const within = (value, min, max, what) => assert.ok(value >= min && value <= max,
       `${what}: ${value}, expected ${min}–${max}`)
@@ -2337,6 +2447,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (onlyNextTurnReasoning) {
       activeScenario = 'next-turn reasoning selection'
       await nextTurnReasoningScenario()
+      assert.deepEqual({ errors, unexpected, networkAttempts }, { errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyReasoningSlider) {
+      activeScenario = 'reasoning slider persistence'
+      await reasoningSliderScenario()
       assert.deepEqual({ errors, unexpected, networkAttempts }, { errors: [], unexpected: [], networkAttempts: [] })
       return
     }
