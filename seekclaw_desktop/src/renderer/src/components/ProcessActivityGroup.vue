@@ -4,10 +4,11 @@ import { computed, ref } from 'vue'
 import type { ToolDiffPreview } from '../conversation-diffs'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import ToolCallRow from './ToolCallRow.vue'
-import { toolDiffStats, toolDisplayState, toolKind, toolLabel, toolTarget, type DisplayToolActivity } from './tool-presentation'
+import { groupExplorationTools, toolDiffStats, toolDisplayState, toolKind, toolLabel, toolTarget, type DisplayToolActivity } from './tool-presentation'
 
 const props = defineProps<{
   tools: readonly DisplayToolActivity[]
+  workspace?: string
   reasoning?: readonly string[]
   expanded: boolean
   activityDisclosures: ReadonlySet<string>
@@ -61,6 +62,8 @@ function awaitsApproval(tool: ToolActivity): boolean {
   return tool.state === 'running' && props.approvalCallIds?.has(tool.callId ?? tool.id) === true
 }
 
+const rows = computed(() => groupExplorationTools(props.tools, props.workspace))
+
 const summary = computed(() => {
   const counts = new Map<GroupKind, number>()
   const editedFiles = new Set<string>()
@@ -70,7 +73,7 @@ const summary = computed(() => {
   let addedLines = 0
   let removedLines = 0
 
-  for (const tool of props.tools) {
+  for (const tool of rows.value) {
     const kind = groupKind(tool)
     const state = toolDisplayState(tool)
     if (state === 'interrupted') {
@@ -135,7 +138,7 @@ const summary = computed(() => {
       <ChevronRight :size="14" class="group-chevron" aria-hidden="true" />
     </summary>
     <div v-if="expanded" class="tool-group-items">
-      <ToolCallRow v-for="tool in tools" :key="tool.id" :tool="tool" :expanded="activityDisclosures.has(`tool:${tool.id}`)"
+      <ToolCallRow v-for="tool in rows" :key="tool.id" :tool="tool" :expanded="activityDisclosures.has(`tool:${tool.id}`)"
         :awaiting-approval="awaitsApproval(tool)" @update:expanded="emit('setActivityDisclosure', `tool:${tool.id}`, $event)"
         @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
         @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"

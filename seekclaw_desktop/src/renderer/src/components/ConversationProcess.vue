@@ -15,13 +15,14 @@ import ProcessActivityGroup from './ProcessActivityGroup.vue'
 import SubAgentExecutionGroup from './SubAgentExecutionGroup.vue'
 import ToolCallRow from './ToolCallRow.vue'
 import ViewedImagesActivity from './ViewedImagesActivity.vue'
-import { groupCompletedFileEdits, phaseStatusText, preparingToolLabel, type DisplayToolActivity } from './tool-presentation'
+import { phaseStatusText, preparingToolLabel, type DisplayToolActivity } from './tool-presentation'
 
 const props = withDefaults(defineProps<{
   turn: ConversationTurnProjection
   assistantId?: string
   sessionId?: string
   workspace?: string
+  executionWorkspace?: string
   phase?: string
   contextCompaction?: 'running' | 'resuming'
   hiddenFooterMessageId?: string
@@ -198,18 +199,7 @@ const processSteps = computed(() => {
     const id = `context-compacted:${props.assistantId ?? props.turn.id}`
     steps.push({ kind: 'context-compaction', id, pending: true })
   }
-  const mergedEdits = groupCompletedFileEdits(steps.flatMap((step) => step.kind === 'activity' ? step.tools : []))
-  if (!mergedEdits.size) return steps
-  // Keep the first row in place, even when later edits crossed a message or tool section.
-  for (const step of steps) {
-    if (step.kind !== 'activity') continue
-    step.tools = step.tools.flatMap((tool) => {
-      const merged = mergedEdits.get(tool.id)
-      return merged === null ? [] : [merged ?? tool]
-    })
-  }
-  return steps.filter((step) => step.kind !== 'activity' || step.tools.length > 0
-    || (!props.turn.running && step.reasoning.length > 0))
+  return steps
 })
 function awaitsApproval(tool: ToolActivity): boolean {
   return props.approvalCallIds?.has(tool.callId ?? tool.id) === true
@@ -398,7 +388,8 @@ function onToggle(event: Event): void {
               @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
               @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
               @open-sub-agent="emit('openSubAgent', $event)" />
-            <ProcessActivityGroup v-else :tools="step.tools" :reasoning="turn.running ? undefined : step.reasoning"
+            <ProcessActivityGroup v-else :tools="step.tools" :workspace="executionWorkspace || workspace"
+              :reasoning="turn.running ? undefined : step.reasoning"
               :expanded="activityDisclosures.has(step.id)" :activity-disclosures="activityDisclosures"
               :approval-call-ids="turn.running ? approvalCallIds : undefined" :active-approval-call-id="activeApprovalCallId"
               @update:expanded="setActivityDisclosure(step.id, $event)" @set-activity-disclosure="setActivityDisclosure"

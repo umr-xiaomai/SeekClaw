@@ -8,6 +8,7 @@ import { toolDisplayState } from './tool-presentation'
 
 const props = withDefaults(defineProps<{
   tools: readonly ToolActivity[]
+  workspace?: string
   streaming?: boolean
 }>(), { streaming: false })
 const emit = defineEmits<{
@@ -51,7 +52,7 @@ function setDisclosure(id: string, expanded: boolean): void {
       <ToolCallRow v-if="group.tool" :tool="group.tool" :expanded="disclosures.has(group.id)"
         @update:expanded="setDisclosure(group.id, $event)" @open-diff="(path, diff) => emit('openDiff', path, diff)"
         @open-browser-result="emit('openBrowserResult', $event)" @open-sub-agent="emit('openSubAgent', $event)" />
-      <ProcessActivityGroup v-else :tools="group.tools" :expanded="disclosures.has(group.id)" :activity-disclosures="disclosures"
+      <ProcessActivityGroup v-else :tools="group.tools" :workspace="workspace" :expanded="disclosures.has(group.id)" :activity-disclosures="disclosures"
         @update:expanded="setDisclosure(group.id, $event)" @set-activity-disclosure="setDisclosure"
         @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)" />
     </template>

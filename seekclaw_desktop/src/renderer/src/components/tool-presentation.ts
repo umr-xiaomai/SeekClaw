@@ -155,6 +155,92 @@ export function toolDiffStats(tool: ToolActivity): { addedLines: number; removed
 
 export interface DisplayToolActivity extends ToolActivity {
   fileEdits?: readonly ToolActivity[]
+  explorationAttempts?: readonly ToolActivity[]
+}
+
+function explorationPath(path: string, workspace?: string): string {
+  let raw = path.replace(/\\/g, '/')
+  const root = /^(?:[a-z]:\/|\/|ssh:\/\/[^/]+\/)/i
+  if (!root.test(raw) && workspace && !/^(?:[a-z]:|~\/)/i.test(raw)) {
+    const base = workspace.replace(/\\/g, '/')
+    if (root.test(base)) raw = `${base.replace(/\/+$/, '')}/${raw}`
+  }
+  const prefix = raw.match(/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$)|ssh:\/\/[^/]+\/|\/)/i)?.[0] ?? ''
+  const segments: string[] = []
+  for (const segment of raw.slice(prefix.length).split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..' && segments.length && segments.at(-1) !== '..') segments.pop()
+    else if (segment !== '..' || !prefix) segments.push(segment)
+  }
+  const normalized = prefix.startsWith('//') && !segments.length
+    ? prefix.replace(/\/$/, '') : prefix + segments.join('/')
+  return (/^(?:[a-z]:\/|\/\/)/i.test(prefix) ? normalized.toLowerCase() : normalized) || '.'
+}
+
+function stableSearchArguments(_key: string, value: unknown): unknown {
+  const object = asRecord(value)
+  return object ? Object.fromEntries(Object.keys(object).sort().map(key => [key, object[key]])) : value
+}
+
+function explorationKey(tool: ToolActivity, workspace?: string): string | undefined {
+  if (toolDisplayState(tool) !== 'done') return undefined
+  const kind = toolKind(tool)
+  const args = jsonObject(tool.input) ?? jsonObject(tool.detail)
+  if (kind === 'read') {
+    const path = tool.filePath || firstText(args, ['path', 'file_path', 'file'])
+    return path ? `read:${explorationPath(path, workspace)}` : undefined
+  }
+  if (kind !== 'search' || !args) return undefined
+  const name = tool.name.toLowerCase()
+  const normalized = { ...args }
+  if (['grep', 'glob', 'list_dir'].includes(name) && normalized.path == null) normalized.path = '.'
+  if (name !== 'web_search') {
+    for (const key of ['path', 'file_path', 'file', 'directory', 'dir']) {
+      const path = normalized[key]
+      if (typeof path === 'string' && path) normalized[key] = explorationPath(path, workspace)
+    }
+  }
+  return `${name}:${JSON.stringify(normalized, stableSearchArguments)}`
+}
+
+export function groupExplorationTools(tools: readonly DisplayToolActivity[], workspace?: string): DisplayToolActivity[] {
+  const rows: DisplayToolActivity[] = []
+  const firstByKey = new Map<string, { index: number; attempts?: ToolActivity[] }>()
+  for (const tool of tools) {
+    if (toolKind(tool) === 'edit') firstByKey.clear()
+    const key = explorationKey(tool, workspace)
+    const first = key === undefined ? undefined : firstByKey.get(key)
+    if (!first) {
+      if (key !== undefined) firstByKey.set(key, { index: rows.length })
+      rows.push(tool)
+      continue
+    }
+    if (!first.attempts) {
+      const row = rows[first.index]!
+      first.attempts = [...(row.explorationAttempts ?? [row])]
+      rows[first.index] = { ...row, explorationAttempts: first.attempts }
+    }
+    first.attempts.push(...(tool.explorationAttempts ?? [tool]))
+  }
+  return rows
+}
+
+export function explorationAttemptRange(tool: ToolActivity): string {
+  if (toolKind(tool) !== 'read') return ''
+  const lineNumbers = (tool.output ?? '').matchAll(/^(\d+)\t/gm)
+  const first = lineNumbers.next().value?.[1]
+  if (first) {
+    let last = first
+    for (const match of lineNumbers) last = match[1]!
+    return first === last ? `L${first}` : `L${first}–${last}`
+  }
+  const args = jsonObject(tool.input) ?? jsonObject(tool.detail)
+  const offset = typeof args?.offset === 'number' && Number.isSafeInteger(args.offset) ? Math.max(1, args.offset) : 1
+  if (typeof args?.limit === 'number' && Number.isSafeInteger(args.limit)) {
+    const end = offset - 1 + Math.max(1, args.limit)
+    if (Number.isSafeInteger(end)) return end === offset ? `L${offset}` : `L${offset}–${end}`
+  }
+  return args?.offset !== undefined ? `L${offset} 起` : ''
 }
 
 function completedEditPath(tool: ToolActivity): string {

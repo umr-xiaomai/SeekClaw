@@ -6,7 +6,7 @@ import { subAgentsFromTool } from '../subagent-activity'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import McpToolContent from './McpToolContent.vue'
 import SubAgentActivityList from './SubAgentActivityList.vue'
-import { commandResult, toolDiffStats, toolDisplayState, toolInput, toolKind, toolLabel, toolPlan, toolTarget, type DisplayToolActivity } from './tool-presentation'
+import { commandResult, explorationAttemptRange, toolDiffStats, toolDisplayState, toolInput, toolKind, toolLabel, toolPlan, toolTarget, type DisplayToolActivity } from './tool-presentation'
 
 const props = withDefaults(defineProps<{
   tool: DisplayToolActivity
@@ -37,6 +37,11 @@ const target = computed(() => toolTarget(props.tool) || (kind.value === 'other' 
 const summaryTarget = computed(() => target.value.replace(/\s+/g, ' '))
 const label = computed(() => isWaiting.value ? '等待批准' : toolLabel(props.tool, state.value))
 const input = computed(() => toolInput(props.tool))
+const explorationDetails = computed(() => (props.tool.explorationAttempts ?? []).map(attempt => ({
+  attempt,
+  range: explorationAttemptRange(attempt),
+  input: toolInput(attempt)
+})))
 const plan = computed(() => toolPlan(props.tool))
 const planStatus = {
   pending: { icon: Circle, label: '待处理' },
@@ -106,7 +111,18 @@ function openFullDiff(event: MouseEvent): void {
       </span>
       <ChevronRight :size="12" class="activity-chevron" aria-hidden="true" />
     </summary>
-    <div v-if="isExpanded" class="tool-call-body">
+    <div v-if="isExpanded && tool.explorationAttempts" class="tool-call-body">
+      <section v-for="({ attempt, range, input: attemptInput }, index) in explorationDetails" :key="attempt.id" class="tool-exploration-attempt">
+        <div class="tool-call-meta">
+          <span>第 {{ index + 1 }} 次 · {{ toolLabel(attempt) }}</span>
+          <span v-if="range">{{ range }}</span>
+        </div>
+        <pre v-if="attemptInput" class="tool-call-code" aria-label="工具参数" tabindex="0">{{ attemptInput }}</pre>
+        <McpToolContent v-if="attempt.content?.length || attempt.structuredContent != null" :tool="attempt" embedded />
+        <pre v-else-if="attempt.output" class="tool-call-code" aria-label="工具输出" tabindex="0">{{ attempt.output }}</pre>
+      </section>
+    </div>
+    <div v-else-if="isExpanded" class="tool-call-body">
       <section v-if="kind === 'shell'" class="tool-terminal" aria-label="命令详情">
         <header class="tool-terminal-header">
           <span>Shell</span>

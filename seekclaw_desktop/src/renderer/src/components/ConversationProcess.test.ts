@@ -144,7 +144,7 @@ describe('conversation process presentation', () => {
     expect(preview?.files[0]?.edits[1]?.hunks[0]?.lines.map((line) => line.content)).toEqual(['first', 'second'])
   })
 
-  it('shows repeat edits to the same file in one row even across commentary', async () => {
+  it('keeps repeat edits to the same file in separate rows around commentary', async () => {
     const source = items()
     const first = source[1]!
     first.message.tools = [{
@@ -163,14 +163,14 @@ describe('conversation process presentation', () => {
     })
     const turn = projectConversationTurns(source, { running: true, assistantId: 'answer-1' })[0]!
     const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, {
-      turn, assistantId: 'answer-1', activityDisclosures: new Set(['tool:first-edit'])
+      turn, assistantId: 'answer-1', activityDisclosures: new Set(['tool:first-edit', 'tool:second-edit'])
     }) }))
 
-    expect(html.match(/<details class="tool-call/g)).toHaveLength(1)
-    expect(html).toContain('继续完善实现')
-    expect(html).toContain('新增 2 行，删除 2 行')
-    expect(html).toContain('oldContent')
-    expect(html).toContain('finalContent')
+    expect(html.match(/<details class="tool-call/g)).toHaveLength(2)
+    expect(html.match(/新增 1 行，删除 1 行/g)).toHaveLength(2)
+    const commentary = html.indexOf('继续完善实现')
+    expect(html.indexOf('oldContent')).toBeLessThan(commentary)
+    expect(html.indexOf('finalContent')).toBeGreaterThan(commentary)
   })
 
   it('restores the disclosure state supplied by the virtualized conversation', async () => {

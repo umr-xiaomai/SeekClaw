@@ -3698,6 +3698,7 @@ watch(theme, applyTheme)
                 <ConversationProcess :turn="turn" :image-sources="activeImageSources"
                   :context-compaction="automaticCompaction" :hidden-footer-message-id="hiddenCompactionFooterId"
                   :session-id="activeThread.sessionId" :workspace="activeProject?.path"
+                  :execution-workspace="activeThread.executionWorkspace"
                   :phase="activeThread.phase" :awaiting-user="Boolean(activeQuestion || activePendingApproval)"
                   :approval-call-ids="approvalCallIds" :active-approval-call-id="activePendingApproval?.callId"
                   :assistant-id="activeThread.assistantId" :query="conversationQuery"

@@ -283,7 +283,8 @@ const isVisible = computed(() => {
       <SubAgentActivityList v-if="!hideSubAgents" :agents="subAgents" :events="message.subAgentEvents"
         :show-summary="showSubAgentSummary" @open-sub-agent="emit('openSubAgent', $event)" />
       <div v-if="visibleTools.length" class="tool-list">
-        <ToolActivityList :tools="visibleTools" :streaming="streaming" @open-diff="(path, diff) => emit('openDiff', path, diff)" />
+        <ToolActivityList :tools="visibleTools" :workspace="workspace" :streaming="streaming"
+          @open-diff="(path, diff) => emit('openDiff', path, diff)" />
       </div>
       <ConversationWidgets :widgets="widgets" :session-id="sessionId" :workspace="workspace" :diff="turnDiff"
         @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
