@@ -15,6 +15,7 @@ const out = resolve(process.argv[2] ?? join(root, 'out'))
 const onlyAcp = process.env.SEEKCLAW_VISUAL_ONLY_ACP === '1'
 const nativeOnly = process.env.SEEKCLAW_VISUAL_NATIVE_ONLY === '1'
 const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
+const onlyNextTurnReasoning = process.env.SEEKCLAW_VISUAL_ONLY_NEXT_TURN_REASONING === '1'
 const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
@@ -256,6 +257,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   let pendingCompaction
   let pendingCompactionCancel
   let pendingRecoveryChat
+  const reasoningTurnFirstPrompt = '用当前思考强度执行本轮'
+  const reasoningTurnSecondPrompt = '用新思考强度执行下轮'
+  let releaseFirstReasoningTurn
+  let releaseReasoningSave
+  const reasoningAtTurnStart = []
   const recoveryRequestId = 701
   const result = data => ({ data: JSON.stringify(data) })
   const daemon = {
@@ -353,6 +359,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         contextUsage: params.id === saved.id ? contextUsage : null,
         turnUsage: params.id === saved.id ? savedTurnUsage : null
       })
+      if (onlyNextTurnReasoning && params.id === saved.id && params.reasoningLevel !== undefined) {
+        await new Promise(resolve => { releaseReasoningSave = resolve })
+      }
       if (params.modelRef && params.reasoningLevel === undefined) {
         session.header.reasoningLevel = requestDefault(params.modelRef)
       }
@@ -454,6 +463,14 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         return { id: 822, event: 'done', data: acpReply }
       }
       const session = sessions.get(params.sessionId)
+      if (onlyNextTurnReasoning && session?.header.id === saved.id) {
+        const level = params.reasoningLevel ?? session.header.reasoningLevel
+        reasoningAtTurnStart.push({ message: params.message, level })
+        if (params.message === reasoningTurnFirstPrompt) await new Promise(resolve => { releaseFirstReasoningTurn = resolve })
+        session.messages.push({ role: 'user', text: params.message },
+          { role: 'assistant', text: `本轮使用 ${level}`, modelRef: session.header.modelRef })
+        return { id: 100 + reasoningAtTurnStart.length, event: 'done', data: `本轮使用 ${level}` }
+      }
       if (session?.header.id === compactSession.id) {
         assert.ok(!pendingRecoveryChat)
         const request = pendingRecoveryChat = Promise.withResolvers()
@@ -1926,6 +1943,40 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     return longSession
   }
 
+  async function nextTurnReasoningScenario() {
+    const requestStart = requests.length
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: reasoningTurnFirstPrompt })
+    await click(selectors.send)
+    await until(() => releaseFirstReasoningTurn, 'first turn is running')
+    await click(selectors.model)
+    await until(() => visible(selectors.range), 'reasoning picker opens during generation')
+    await focusRange()
+    await pressKey('Home', 'Home', 36)
+    await until(async () => (await rangeState())?.value === 0, 'the first selection stays at Low while running')
+    await pressKey('End', 'End', 35)
+    await until(async () => (await rangeState())?.value === 4, 'the latest selection stays at Ultra while running')
+    assert.equal(reasoningWrites(requestStart).length, 0)
+    await pressEscape()
+    assert.match(await modelSummary(), /Ultra/)
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: reasoningTurnSecondPrompt })
+    await click('button[aria-label="排队发送消息"]')
+    releaseFirstReasoningTurn()
+    await until(() => releaseReasoningSave, 'only the latest setting is saved after the first turn')
+    assert.deepEqual(reasoningWrites(requestStart).map(({ params }) => params.reasoningLevel), ['ultra'])
+    assert.deepEqual(reasoningAtTurnStart, [{ message: reasoningTurnFirstPrompt, level: 'high' }])
+    assert.match(await modelSummary(), /Ultra/)
+    releaseReasoningSave()
+    await until(() => findText('.conversation-content p', '本轮使用 ultra'), 'queued turn uses the newly saved level')
+    assert.deepEqual(reasoningAtTurnStart, [
+      { message: reasoningTurnFirstPrompt, level: 'high' }, { message: reasoningTurnSecondPrompt, level: 'ultra' }
+    ])
+    assert.equal(sessions.get(saved.id).header.reasoningLevel, 'ultra')
+    assert.match(await modelSummary(), /Ultra/)
+    console.log('PASS: changing reasoning during a turn stays selected and applies to the queued turn')
+  }
+
   async function reasoningPickerScenario(session) {
     const within = (value, min, max, what) => assert.ok(value >= min && value <= max,
       `${what}: ${value}, expected ${min}–${max}`)
@@ -2283,6 +2334,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => findText('.thread-row', onlyAcp ? '未命名任务' : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (onlyNextTurnReasoning) {
+      activeScenario = 'next-turn reasoning selection'
+      await nextTurnReasoningScenario()
+      assert.deepEqual({ errors, unexpected, networkAttempts }, { errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
     if (onlyBrowserSidebar) {
       activeScenario = 'conversation browser sidebar persistence'
       await browserSidebarScenario()
@@ -2525,8 +2582,14 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       acceptFreshAcpTitle()
       await until(() => titleVisible(acpFreshTitle) && resolveAcpReply !== previousReplyGate, 'fresh ACP title accepted before assistant reply')
       assert.equal(await visible(titleSkeleton), false)
+      const runningAcpRequests = requests.filter(({ method }) => method === 'chat').length
+      await checkChoices(reasoningButton, '思考强度', alternateAcpEfforts, alternateAcpEffort)
+      await click(optionLabel('思考强度'), alternateAcpEfforts[0].name)
+      await until(() => findText(`${reasoningButton} .custom-select-value`, alternateAcpEfforts[0].name), 'ACP keeps the next effort selected during generation')
+      assert.equal(requests.filter(({ method }) => method === 'chat').length, runningAcpRequests)
       resolveAcpReply()
       await until(() => findText('.conversation-content p', acpReply), 'fresh ACP turn completed')
+      assert.ok(await findText(`${reasoningButton} .custom-select-value`, alternateAcpEfforts[0].name), 'ACP next-turn selection survives completion')
       assert.ok(await titleVisible(acpFreshTitle))
       assert.equal(await visible(titleSkeleton), false)
 
@@ -2648,9 +2711,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       await click('.confirmation-dialog button', '发送历史并继续')
       await until(() => findText('.inline-approval-tag', 'Antigravity'), 'ACP tagged approval')
       await until(() => visible('button[aria-label="停止生成"]'), 'stop active while ACP waits for approval')
-      for (const selector of [modeButton, modelButton, reasoningButton]) {
+      for (const selector of [modeButton, modelButton]) {
         assert.ok(await evaluate(s => document.querySelector(s).disabled, selector))
       }
+      assert.equal(await evaluate(s => document.querySelector(s).disabled, reasoningButton), false)
       assert.equal(await visible(titleSkeleton), false)
 
       const card = '.inline-approval-card'

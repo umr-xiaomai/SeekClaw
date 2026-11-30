@@ -59,7 +59,8 @@ const props = defineProps<{
 }>()
 
 const composerControlsDisabled = computed(() => props.disabled || props.modelChangePending)
-const acpOptionsDisabled = computed(() => composerControlsDisabled.value || props.obscured || props.busy || props.acpSendBlocked)
+const acpReasoningDisabled = computed(() => composerControlsDisabled.value || props.obscured || props.acpSendBlocked)
+const acpOptionsDisabled = computed(() => acpReasoningDisabled.value || props.busy)
 const acpModeDescriptions: Record<AcpMode, string> = {
   plan: '先分析并制定计划',
   default: '按 Antigravity 的权限设置请求确认',
@@ -1080,7 +1081,7 @@ watch(() => props.supportsImages, async (supported) => {
               label="Antigravity 思考强度"
               :model-value="acpReasoningLevel"
               :options="acpReasoning"
-              :disabled="acpOptionsDisabled"
+              :disabled="acpReasoningDisabled"
               @change="emit('changeAcpSelection', 'reasoning', $event)"
             />
           </template>

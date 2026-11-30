@@ -417,6 +417,7 @@ const modelCatalog = ref<RuntimeModelCatalogItem[]>([])
 const defaultModel = ref('')
 const savingDefaultModel = ref(false)
 const pendingModelChanges = reactive(new Set<string>())
+const nextTurnReasoning = shallowReactive(new Map<string, ReasoningLevel>())
 const sessionTruncations = reactive(new Set<string>())
 const modelChangeCompletions = new Map<string, Promise<void>>()
 let defaultModelChangeCompletion: Promise<void> | undefined
@@ -606,7 +607,8 @@ function pendingModelChangeFor(thread: ThreadItem): Promise<void> | undefined {
 
 function modelSettingsFor(thread: ThreadItem): { modelRef?: string; reasoningLevel: ReasoningLevel } {
   const modelRef = thread.modelRef ?? (defaultModel.value || undefined)
-  return { modelRef, reasoningLevel: reasoningForThread(thread, modelRef ?? '') }
+  const reasoningLevel = nextTurnReasoning.get(thread.id) ?? reasoningForThread(thread, modelRef ?? '')
+  return { modelRef, reasoningLevel }
 }
 
 async function prepareDraftSession(thread: ThreadItem, scope: Record<string, unknown>): Promise<string | undefined> {
@@ -647,7 +649,10 @@ function reasoningForThread(thread: ThreadItem | undefined, modelRef: string): R
 }
 
 const activeDefaultReasoningLevel = computed(() => defaultReasoningFor(activeModel.value))
-const activeReasoningLevel = computed(() => reasoningForThread(activeThread.value, activeModel.value))
+const activeReasoningLevel = computed(() => {
+  const thread = activeThread.value
+  return (thread ? nextTurnReasoning.get(thread.id) : undefined) ?? reasoningForThread(thread, activeModel.value)
+})
 const composerModelChangePending = computed(() => Boolean(activeThread.value && (
   pendingModelChanges.has(activeThread.value.id) || (savingDefaultModel.value && isUnstartedThread(activeThread.value))
 )))
@@ -2080,7 +2085,7 @@ const activeAcpSelection = computed(() => acpSelections.get(activeThread.value?.
 
 function changeAcpSelection(key: 'mode' | 'model' | 'reasoning', value: string): void {
   const thread = activeThread.value
-  if (!acpEnabled.value || !thread || thread.running || thread.archived || activeQuestion.value
+  if (!acpEnabled.value || !thread || (thread.running && key !== 'reasoning') || thread.archived || activeQuestion.value
     || acpPreflight.value || acpSwitching.value || conversationLoading.value || sessionTruncations.has(thread.id)) return
   const selection = { ...acpSelections.get(thread.id) }
   const options = activeAcpCapabilities.value
@@ -2457,6 +2462,7 @@ async function runMessageTurn(
   if (acpOptions && thread.id === activeThreadId.value) composer.value?.clearSubmittedDraft(thread.id)
   thread.contextBudgetNotice = undefined
   const { modelRef, reasoningLevel } = modelSettingsFor(thread)
+  const hasUnsavedReasoning = !acpOptions && nextTurnReasoning.has(thread.id)
   if (!acpOptions) {
     thread.reasoningLevel = reasoningLevel
     if (!thread.sessionId) thread.modelRef = modelRef
@@ -2525,6 +2531,7 @@ async function runMessageTurn(
       images: plainImages(images),
       sessionId: thread.sessionId,
       supportsUserQuestions: !acpOptions,
+      ...(hasUnsavedReasoning ? { reasoningLevel } : {}),
       ...(localAcp ? { expectedBackend: acpOptions ? 'acp' : 'native' } : {}),
       ...acpOptions,
       ...(resumeGoal ? { resumeGoal: true } : {}),
@@ -2586,6 +2593,7 @@ async function runMessageTurn(
     // by the finished-request guard, so walk all messages of this turn.
     const turnAssistantBubbles = thread.messages.slice(turnStartIndex).filter((item) => item.role === 'assistant')
     finalizeAssistantBubbles(turnAssistantBubbles, terminalAssistant.state === 'error' ? 'error' : 'done')
+    if (!acpOptions && nextTurnReasoning.has(thread.id)) await saveNextTurnReasoning(thread, project)
     thread.activeTurnToken = undefined
     thread.activeTurnStartId = undefined
     thread.running = false
@@ -2989,6 +2997,7 @@ async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningL
         model: modelRef, ...(reasoningLevel !== undefined ? { reasoningLevel } : {})
       })
     }
+    nextTurnReasoning.delete(thread.id)
     if (changedDefault) {
       modelSelectionRevision++
       defaultModel.value = modelRef
@@ -3023,8 +3032,37 @@ async function changeMode(nextMode: string): Promise<void> {
   } catch { /* Keep showing the active Runtime mode. */ }
 }
 
-function changeReasoningLevel(level: ReasoningLevel): Promise<void> {
-  return updateComposerModel(activeModel.value, level)
+async function saveNextTurnReasoning(thread: ThreadItem, project?: ProjectItem): Promise<void> {
+  const sessionId = thread.sessionId
+  if (!sessionId) return
+
+  let level = nextTurnReasoning.get(thread.id)
+  while (level !== undefined) {
+    try {
+      const response = await window.seekclaw.daemon.request('session.update', {
+        ...sessionScope(thread, project), id: sessionId, reasoningLevel: level
+      })
+      if (thread.sessionId !== sessionId) return
+      const saved = JSON.parse(response.data) as RuntimeSessionHeader
+      thread.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
+      if (nextTurnReasoning.get(thread.id) === level) nextTurnReasoning.delete(thread.id)
+      level = nextTurnReasoning.get(thread.id)
+    } catch (error) {
+      void window.seekclaw.notify('保存下轮思考强度失败', error instanceof Error ? error.message : String(error))
+      return
+    }
+  }
+}
+
+async function changeReasoningLevel(level: ReasoningLevel): Promise<void> {
+  const thread = activeThread.value
+  if (thread?.running) {
+    if (thread.archived || conversationLoading.value || !activeModel.value
+      || !activeModelReasoningLevels.value.includes(level)) return
+    nextTurnReasoning.set(thread.id, level)
+    return
+  }
+  await updateComposerModel(activeModel.value, level)
 }
 
 type CompactionResultStatus = 'busy' | 'cancelled' | 'noop' | 'compacted' | 'failed'
