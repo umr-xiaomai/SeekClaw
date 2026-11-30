@@ -32,7 +32,7 @@ const props = defineProps<{
   contextWindow?: ContextWindowView
   workspacePath?: string
   hasActiveSession?: boolean
-  compactStatus?: { status: string; message: string }
+  compactionStop?: 'manual' | 'cancelling' | 'automatic'
   model: string
   models: string[]
   modelLabels?: ReadonlyMap<string, { id: string; name: string }>
@@ -46,9 +46,11 @@ const props = defineProps<{
 }>()
 
 const composerControlsDisabled = computed(() => props.disabled || props.modelChangePending)
-const compacting = computed(() => props.compactStatus?.status === 'running' || props.compactStatus?.status === 'cancelling')
-const sendDisabled = computed(() => composerControlsDisabled.value || !isTypedCompactCommand(value.value) && (
-  compacting.value || (!value.value.trim() && images.value.length === 0 && attachedFiles.value.length === 0)
+const stopLabel = computed(() => props.compactionStop === 'cancelling' ? '正在取消压缩'
+  : props.compactionStop === 'manual' ? '停止压缩' : '停止生成')
+const hasDraft = computed(() => Boolean(value.value.trim() || images.value.length || attachedFiles.value.length))
+const sendDisabled = computed(() => composerControlsDisabled.value || Boolean(props.compactionStop) || !isTypedCompactCommand(value.value) && (
+  !hasDraft.value
   || (images.value.length > 0 && !props.supportsImages)
 ))
 
@@ -60,7 +62,6 @@ const emit = defineEmits<{
   changeReasoningLevel: [level: ReasoningLevel]
   changeNetwork: [enabled: boolean]
   command: [commandId: ComposerCommandId]
-  cancelCompact: []
 }>()
 
 const maxImageCount = 10
@@ -501,12 +502,12 @@ export type { ComposerDraft }
 
 function submit(): void {
   const message = value.value.trim()
-  if (composerControlsDisabled.value) return
+  if (composerControlsDisabled.value || props.compactionStop) return
   if (isTypedCompactCommand(message)) {
     submitCompactCommand()
     return
   }
-  if (compacting.value || (!message && images.value.length === 0 && attachedFiles.value.length === 0)) return
+  if (!hasDraft.value) return
   if (images.value.length > 0 && !props.supportsImages) {
     imageNotice.value = '当前模型不支持图片理解，请切换支持视觉的模型。'
     return
@@ -637,6 +638,7 @@ function selectMentionFile(item: WorkspaceFileItem): void {
 }
 
 function submitCompactCommand(): void {
+  if (composerControlsDisabled.value || props.compactionStop) return
   value.value = removeCompactCommandToken(value.value)
   triggerMatch.value = null
   triggerDismissed.value = false
@@ -677,6 +679,41 @@ function selectSlashCommand(item: SlashCommandItem): void {
   emit('command', item.id)
 }
 
+const slashMenuOpen = computed(() =>
+  showTriggerPopover.value && !props.obscured && triggerMatch.value?.kind === 'command'
+)
+
+// The menu is teleported to body, so it has its own DOM boundary.
+function isInsideSlashMenuBoundary(target: EventTarget | null): boolean {
+  return target instanceof Node && (target === textarea.value || Boolean(triggerMenu.value?.contains(target)))
+}
+
+function handleSlashMenuOutsidePointer(event: MouseEvent): void {
+  if (slashMenuOpen.value && !isInsideSlashMenuBoundary(event.target)) triggerDismissed.value = true
+}
+
+function handleSlashMenuFocusOut(event: FocusEvent): void {
+  if (slashMenuOpen.value && !isInsideSlashMenuBoundary(event.relatedTarget)) triggerDismissed.value = true
+}
+
+function handleSlashMenuWindowBlur(): void {
+  if (slashMenuOpen.value) triggerDismissed.value = true
+}
+
+function removeSlashMenuListeners(): void {
+  document.removeEventListener('mousedown', handleSlashMenuOutsidePointer, true)
+  window.removeEventListener('blur', handleSlashMenuWindowBlur)
+}
+
+watch(slashMenuOpen, (open) => {
+  if (open) {
+    document.addEventListener('mousedown', handleSlashMenuOutsidePointer, true)
+    window.addEventListener('blur', handleSlashMenuWindowBlur)
+  } else {
+    removeSlashMenuListeners()
+  }
+})
+
 function scrollTriggerHighlighted(): void {
   void nextTick(() => {
     triggerMenu.value?.querySelector<HTMLElement>(`[data-trigger-index="${triggerHighlighted.value}"]`)?.scrollIntoView({ block: 'nearest' })
@@ -693,6 +730,7 @@ watch(showTriggerPopover, (open) => {
 })
 
 onBeforeUnmount(() => {
+  removeSlashMenuListeners()
   window.removeEventListener('resize', positionTriggerPopover)
   if (mentionDebounceTimer) clearTimeout(mentionDebounceTimer)
 })
@@ -725,7 +763,7 @@ function handleKeydown(event: KeyboardEvent): void {
         scrollTriggerHighlighted()
         return
       }
-      if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+      if ((event.key === 'Enter' && !event.shiftKey) || (event.key === 'Tab' && triggerMatch.value?.kind === 'mention')) {
         event.preventDefault()
         if (triggerMatch.value?.kind === 'command') {
           const cmd = filteredCommands.value[triggerHighlighted.value]
@@ -893,14 +931,10 @@ watch(() => props.supportsImages, async (supported) => {
         </div>
       </div>
       <p v-if="imageNotice" class="composer-image-notice" role="status">{{ imageNotice }}</p>
-      <div v-if="compactStatus" class="composer-compaction-status">
-        <span role="status">{{ compactStatus.message }}</span>
-        <button v-if="compactStatus.status === 'running'" type="button" @click="emit('cancelCompact')">取消</button>
-      </div>
       <textarea ref="textarea" v-model="value" :disabled="composerControlsDisabled" rows="1"
         :placeholder="disabled ? (disabledPlaceholder || '恢复任务后可继续对话') : '随心输入（支持 @ 引用文件，/ 快捷命令）'"
         aria-label="消息" @input="evaluateTriggers(true)" @click="evaluateTriggers(false)"
-        @keydown="handleKeydown" @paste="handlePaste" />
+        @keydown="handleKeydown" @focusout="handleSlashMenuFocusOut" @paste="handlePaste" />
       <div class="composer-toolbar">
         <div class="composer-toolbar-left">
           <!-- + Action Button -->
@@ -962,7 +996,7 @@ watch(() => props.supportsImages, async (supported) => {
             :default-reasoning-level="defaultReasoningLevel"
             :context-key="taskId"
             :model-change-pending="modelChangePending"
-            :model-selection-locked="busy"
+            :model-selection-locked="busy || Boolean(compactionStop)"
             :disabled="disabled || obscured"
             @update:model="emit('changeModel', $event)"
             @update:reasoning-level="emit('changeReasoningLevel', $event)"
@@ -970,11 +1004,12 @@ watch(() => props.supportsImages, async (supported) => {
 
           <!-- Send / Stop Button -->
           <button
-            v-if="busy && !value.trim() && images.length === 0 && attachedFiles.length === 0"
+            v-if="compactionStop || (busy && !hasDraft)"
             class="send-button active"
             type="button"
-            title="停止"
-            aria-label="停止生成"
+            :title="compactionStop ? stopLabel : '停止'"
+            :aria-label="stopLabel"
+            :disabled="Boolean(compactionStop) && (disabled || compactionStop === 'cancelling')"
             @click="emit('stop')"
           >
             <Square :size="13" fill="currentColor" />
@@ -983,7 +1018,7 @@ watch(() => props.supportsImages, async (supported) => {
             v-else
             class="send-button"
             type="button"
-            :class="{ active: Boolean(value.trim() || images.length > 0 || attachedFiles.length > 0) }"
+            :class="{ active: hasDraft }"
             :title="busy ? '排队发送（本轮结束后自动发送）' : '发送'"
             :aria-label="busy ? '排队发送消息' : '发送消息'"
             :disabled="sendDisabled"
@@ -1041,6 +1076,7 @@ watch(() => props.supportsImages, async (supported) => {
         role="listbox"
         :aria-label="triggerMatch?.kind === 'command' ? '快捷斜杠命令' : '引用工作区文件'"
         :style="triggerStyle"
+        @focusout="handleSlashMenuFocusOut"
       >
         <template v-if="triggerMatch?.kind === 'command'">
           <header class="composer-trigger-header">
@@ -1106,23 +1142,3 @@ watch(() => props.supportsImages, async (supported) => {
   </Teleport>
 
 </template>
-
-<style scoped>
-.composer-compaction-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 12px;
-  color: var(--muted, inherit);
-  font-size: 12px;
-}
-
-.composer-compaction-status button {
-  border: 0;
-  padding: 2px 4px;
-  background: transparent;
-  color: inherit;
-  text-decoration: underline;
-  cursor: pointer;
-}
-</style>

@@ -36,6 +36,7 @@ const props = withDefaults(defineProps<{
   projectsReady: boolean
   threads: ThreadItem[]
   activeThreadId: string
+  isManuallyCompacting?: (threadId: string) => boolean
   width?: number
 }>(), {
   width: DESKTOP_SIDEBAR_WIDTH
@@ -219,8 +220,12 @@ function visibleThreads(projectId: string): ThreadItem[] {
   return sortThreads(filtered)
 }
 
+function showsTaskRunningIndicator(thread: ThreadItem): boolean {
+  return thread.running === true || props.isManuallyCompacting?.(thread.id) === true
+}
+
 function projectHasRunningTask(projectId: string): boolean {
-  return props.threads.some((thread) => thread.projectId === projectId && !thread.archived && thread.running)
+  return props.threads.some((thread) => thread.projectId === projectId && !thread.archived && showsTaskRunningIndicator(thread))
 }
 
 function createTask(projectId?: string): void {
@@ -370,7 +375,7 @@ onBeforeUnmount(stopResize)
               @click="emit('selectThread', thread.id)">
               <span v-if="thread.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
               <span v-else class="thread-row-title">{{ thread.title }}</span>
-              <LoaderCircle v-if="thread.running" class="thread-running-spinner" :size="15" aria-label="运行中" />
+              <LoaderCircle v-if="showsTaskRunningIndicator(thread)" class="thread-running-spinner" :size="15" aria-label="运行中" />
             </button>
             <div class="thread-row-actions">
               <button class="icon-button compact thread-row-action"
@@ -444,7 +449,7 @@ onBeforeUnmount(stopResize)
                     @click="emit('selectThread', thread.id)">
                     <span v-if="thread.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
                     <span v-else class="thread-row-title">{{ thread.title }}</span>
-                    <LoaderCircle v-if="thread.running" class="thread-running-spinner" :size="15" aria-label="运行中" />
+                    <LoaderCircle v-if="showsTaskRunningIndicator(thread)" class="thread-running-spinner" :size="15" aria-label="运行中" />
                   </button>
                   <div class="thread-row-actions">
                     <button class="icon-button compact thread-row-action"

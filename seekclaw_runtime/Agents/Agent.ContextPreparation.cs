@@ -23,6 +23,7 @@ public sealed partial class Agent
     private const string ContextTooLarge = "当前请求超过模型安全输入预算。请缩短输入、减少附件或切换到更大上下文的模型。";
     private const int MaximumBatchesPerCompaction = 4;
     private const int RecentFailedSummaryLimit = 256;
+    private const string TargetGainFailureSuffix = ":target-gain";
     private static readonly object SummaryFailuresLock = new();
     private static readonly HashSet<string> RecentSummaryFailures = [];
     private static readonly Queue<string> SummaryFailureOrder = new();
@@ -82,20 +83,21 @@ public sealed partial class Agent
         var activated = trigger switch
         {
             ContextCompactionTrigger.Automatic => configStore.Config.Agent.EnableContextCompaction && baseline.ShouldAutoCompact,
-            ContextCompactionTrigger.Manual => baseline.EstimatedInputTokens > baseline.TargetLine,
+            ContextCompactionTrigger.Manual => true,
             ContextCompactionTrigger.Overflow => true,
             _ => throw new ArgumentOutOfRangeException(nameof(trigger)),
         };
         if (!activated)
         {
             var maySend = !baseline.ExceedsSafeBudget || trigger == ContextCompactionTrigger.Automatic;
-            return new ContextRequestPreparation(baselineRequest, baseline, maySend, false, replay.AppliedFolds, [],
-                trigger == ContextCompactionTrigger.Manual ? "当前上下文已低于压缩目标。" : null);
+            return new ContextRequestPreparation(baselineRequest, baseline, maySend, false, replay.AppliedFolds, [], null);
         }
 
         // Use local estimates on both sides whenever a projection invalidates the real-usage anchor.
         var localBaseline = baseline.UsedAnchor ? ContextRequestBudget.Estimate(baselineRequest) : baseline;
-        var foldTarget = Math.Max(1, baseline.EstimatedInputTokens - baseline.TargetLine);
+        var manual = trigger == ContextCompactionTrigger.Manual;
+        // Manual compaction folds every eligible old result before considering a summary.
+        var foldTarget = manual ? long.MaxValue : Math.Max(1, baseline.EstimatedInputTokens - baseline.TargetLine);
         if (trigger == ContextCompactionTrigger.Overflow) foldTarget = Math.Max(foldTarget, baseline.MinimumMeaningfulSavings);
         var folds = ContextToolResultFolding.Project(source, storedFolds, foldTarget, protectFromIndex: protectedFrom);
         var foldedRequest = request with { Messages = folds.Messages };
@@ -106,16 +108,24 @@ public sealed partial class Agent
         var summarizable = FindSummarizablePrefix(transcriptIndices, foldedRequest.Messages, protectedFrom, covered);
         var remainingRequest = ReplaceSummarizedPrefix(foldedRequest, checkpointIndex, summarizable.Start, summarizable.End, null);
         var remainingEstimate = ContextRequestBudget.Estimate(remainingRequest);
-        var possibleSavings = summarizable.IsEmpty ? 0 : Math.Min(
-            ContextRequestBudget.Estimate(foldedRequest).EstimatedInputTokens - remainingEstimate.EstimatedInputTokens,
+        var localFoldedEstimate = folds.NewFolds.Count == 0 ? localBaseline : estimate;
+        var removableTokens = localFoldedEstimate.EstimatedInputTokens - remainingEstimate.EstimatedInputTokens;
+        var possibleSavings = summarizable.IsEmpty ? 0 : Math.Min(removableTokens,
             SummarizableContentTokens(foldedRequest.Messages, summarizable.Start, summarizable.End));
         var forceSummary = trigger == ContextCompactionTrigger.Overflow
             && !localBaseline.IsSignificantGain(localBaseline.EstimatedInputTokens - estimate.EstimatedInputTokens);
-        if (!remainingEstimate.ExceedsSafeBudget
-            && estimate.ShouldAttemptSummary(!summarizable.IsEmpty, possibleSavings, forceSummary))
+        var shouldSummarize = estimate.ShouldAttemptSummary(!summarizable.IsEmpty, possibleSavings, forceSummary);
+        if (manual && !summarizable.IsEmpty)
+        {
+            // Probe the cheapest nonempty checkpoint, including the wrapper and message overhead.
+            var minimumSummary = ContextPlanner.CheckpointMessage("x");
+            var minimumSummaryTokens = ContextRequestBudget.EstimateMessageSequence(foldedRequest, [minimumSummary]);
+            shouldSummarize = possibleSavings > (checkpointIndex < 0 ? 1 : 0) && removableTokens > minimumSummaryTokens;
+        }
+        if (!remainingEstimate.ExceedsSafeBudget && shouldSummarize)
         {
             var proposed = await SummarizeContextPrefixAsync(foldedRequest, session, workspace, turn, summarizable,
-                checkpointIndex, localBaseline, ct).ConfigureAwait(false);
+                checkpointIndex, localBaseline, manual, ct).ConfigureAwait(false);
             if (proposed is not null)
             {
                 // Repaired results can be reordered or synthetic. Commit through the last original row covered.
@@ -135,10 +145,13 @@ public sealed partial class Agent
         var changed = checkpointSaved || folds.NewFolds.Count > 0;
         var gained = changed ? localBaseline.EstimatedInputTokens - estimate.EstimatedInputTokens : 0;
         var canSend = !estimate.ExceedsSafeBudget && (trigger != ContextCompactionTrigger.Overflow || localBaseline.IsSignificantGain(gained));
-        var detail = !canSend ? (trigger == ContextCompactionTrigger.Overflow ? ContextInsufficientGain : ContextTooLarge)
-            : estimate.EstimatedInputTokens > estimate.TargetLine
-                ? $"上下文占用 {estimate.EstimatedInputTokens:N0}/{estimate.SafeInputBudget:N0} tokens。保留了当前及近期轮次，未达到压缩目标。"
-                : null;
+        string? detail = null;
+        if (!canSend)
+            detail = trigger == ContextCompactionTrigger.Overflow ? ContextInsufficientGain : ContextTooLarge;
+        else if (manual && !changed && summarizable.IsEmpty)
+            detail = "当前会话没有可压缩的历史。";
+        else if (estimate.EstimatedInputTokens > estimate.TargetLine)
+            detail = $"上下文占用 {estimate.EstimatedInputTokens:N0}/{estimate.SafeInputBudget:N0} tokens。保留了当前及近期轮次，未达到压缩目标。";
         return new ContextRequestPreparation(bestRequest, estimate, canSend, checkpointSaved, folds.AppliedFolds, folds.NewFolds, detail);
     }
 
@@ -274,7 +287,7 @@ public sealed partial class Agent
 
     private async Task<ProposedCheckpoint?> SummarizeContextPrefixAsync(LlmRequest request, AgentSession session, WorkspaceInfo workspace,
         ContextCompactionTurn turn, SummarizablePrefix prefix, int checkpointIndex, ContextRequestEstimate baseline,
-        CancellationToken ct)
+        bool manual, CancellationToken ct)
     {
         var instruction = promptProvider.TryGet("builtin/summarize");
         if (instruction is null) return null;
@@ -299,23 +312,26 @@ public sealed partial class Agent
         var pinned = new ModelInfo(request.Provider, request.Model);
         ProposedCheckpoint? best = null;
         var workingEstimate = ContextRequestBudget.Estimate(request);
+        var minimumSavings = manual ? 1 : baseline.MinimumMeaningfulSavings;
 
         for (var batch = 0; batch < MaximumBatchesPerCompaction && start < prefix.End; batch++)
         {
             ct.ThrowIfCancellationRequested();
-            // Stop adding whole rounds once the covered input should reach the 65% target.
-            // Allow a small first-checkpoint reserve, then use the actual previous summary cost.
+            // Manual compaction packs as many whole old rounds as the summary input budget allows.
+            // Target-driven compaction also reserves some space for the first checkpoint.
             var newSummaryReserve = summary is null ? Math.Min(maxOutput, Math.Max(32, baseline.SafeInputBudget / 100)) : 0;
-            var coverageTarget = Math.Max(baseline.MinimumMeaningfulSavings,
+            var coverageTarget = manual ? long.MaxValue : Math.Max(minimumSavings,
                 workingEstimate.EstimatedInputTokens - workingEstimate.TargetLine + newSummaryReserve);
             var (messages, end) = BuildHardBudgetedSummaryBatch(summaryRequest, source, start, prefix.End, summary,
                 suffix, coverageTarget, request);
-            if (end == start || !baseline.IsSignificantGain(SummarizableContentTokens(source, start, end))) break;
+            if (end == start || SummarizableContentTokens(source, start, end) < minimumSavings) break;
             var input = summaryRequest with { Messages = messages };
             var failureKey = SummaryFailureKey(session, input);
             var eligiblePrefixKey = SummaryFailureKey(session, summaryRequest, source, start, prefix.End, summary);
             lock (SummaryFailuresLock)
-                if (RecentSummaryFailures.Contains(failureKey) || RecentSummaryFailures.Contains(eligiblePrefixKey)) break;
+                if (RecentSummaryFailures.Contains(failureKey) || RecentSummaryFailures.Contains(eligiblePrefixKey)
+                    || (!manual && (RecentSummaryFailures.Contains(failureKey + TargetGainFailureSuffix)
+                        || RecentSummaryFailures.Contains(eligiblePrefixKey + TargetGainFailureSuffix)))) break;
             if (batch == 0)
             {
                 if (turn.Step is { } step) PublishWorkflow(step, "compact", "压缩记忆");
@@ -359,17 +375,19 @@ public sealed partial class Agent
             var candidate = ReplaceSummarizedPrefix(request, checkpointIndex, prefix.Start, end, nextSummary);
             var nextEstimate = ContextRequestBudget.Estimate(candidate);
             var contentGain = SummarizableContentTokens(source, start, end) + previousSummaryTokens - textTokens;
-            if (textTokens > maxOutput || !baseline.IsSignificantGain(contentGain)
-                || !baseline.IsSignificantGain(workingEstimate.EstimatedInputTokens - nextEstimate.EstimatedInputTokens))
+            var requestGain = workingEstimate.EstimatedInputTokens - nextEstimate.EstimatedInputTokens;
+            if (textTokens > maxOutput || contentGain < minimumSavings || requestGain < minimumSavings)
             {
-                RecordSummaryFailure(failureKey, eligiblePrefixKey);
+                // A positive gain below the automatic minimum can still be accepted by Manual.
+                var failureSuffix = textTokens <= maxOutput && contentGain > 0 && requestGain > 0 ? TargetGainFailureSuffix : "";
+                RecordSummaryFailure(failureKey + failureSuffix, eligiblePrefixKey + failureSuffix);
                 break;
             }
             summary = nextSummary;
             start = end;
             workingEstimate = nextEstimate;
             best = new ProposedCheckpoint(text, end, candidate, workingEstimate);
-            if (best is not null && best.Estimate.EstimatedInputTokens <= best.Estimate.TargetLine) break;
+            if (!manual && workingEstimate.EstimatedInputTokens <= workingEstimate.TargetLine) break;
         }
         return best;
     }

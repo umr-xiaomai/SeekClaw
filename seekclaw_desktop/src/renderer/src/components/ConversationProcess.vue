@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, ChevronRight, CircleAlert, ScrollText } from '@lucide/vue'
+import { Check, ChevronRight, CircleAlert } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { messageMatches } from '../app-helpers'
 import { collectTurnDiff, type ToolDiffPreview } from '../conversation-diffs'
@@ -9,6 +9,7 @@ import { messageSubAgents } from '../subagent-activity'
 import { extractThinkingHeading } from '../thinking-status'
 import type { ChatMessage, ImageReference, SubAgentActivity, SubAgentLifecycleEvent, ToolActivity } from '../types'
 import ConversationMessage from './ConversationMessage.vue'
+import ConversationCompactionNotice from './ConversationCompactionNotice.vue'
 import ConversationWidgets from './ConversationWidgets.vue'
 import ProcessActivityGroup from './ProcessActivityGroup.vue'
 import SubAgentActivityList from './SubAgentActivityList.vue'
@@ -22,6 +23,8 @@ const props = withDefaults(defineProps<{
   sessionId?: string
   workspace?: string
   phase?: string
+  contextCompaction?: 'running' | 'resuming'
+  hiddenFooterMessageId?: string
   /** Approval and clarification panels already indicate that the turn is paused. */
   awaitingUser?: boolean
   approvalCallIds?: ReadonlySet<string>
@@ -131,7 +134,7 @@ type MessageStep = { kind: 'message'; id: string; item: ConversationProcessItem 
 type LifecycleStep = { kind: 'lifecycle'; id: string; events: SubAgentLifecycleEvent[] }
 type ProcessStep = ActivityStep | MessageStep | LifecycleStep
   | { kind: 'viewed-images'; id: string; images: ImageReference[] }
-  | { kind: 'context-compacted'; id: string }
+  | { kind: 'context-compaction'; id: string; pending?: boolean }
 
 const processSteps = computed(() => {
   const steps: ProcessStep[] = []
@@ -217,7 +220,7 @@ const processSteps = computed(() => {
   function addModelNotices(message: ChatMessage): void {
     if (message.contextCompacted) {
       const id = `context-compacted:${message.id}`
-      steps.push({ kind: 'context-compacted', id })
+      steps.push({ kind: 'context-compaction', id })
       startSegmentAfter(id)
     }
     if (message.viewedImages?.length) {
@@ -250,6 +253,10 @@ const processSteps = computed(() => {
     } else {
       steps.push({ kind: 'activity', id: `reasoning:${props.turn.id}`, tools: [], reasoning: pendingReasoning })
     }
+  }
+  if (props.turn.running && props.contextCompaction === 'running') {
+    const id = `context-compacted:${props.assistantId ?? props.turn.id}`
+    steps.push({ kind: 'context-compaction', id, pending: true })
   }
   const mergedEdits = groupCompletedFileEdits(steps.flatMap((step) => step.kind === 'activity' ? step.tools : []))
   if (!mergedEdits.size) return steps
@@ -305,7 +312,7 @@ const turnDurationLabel = computed(() => {
   return formatTurnDuration(Math.max(...timestamps) - Math.min(...timestamps))
 })
 const liveStatus = computed(() => {
-  if (!props.turn.running || props.awaitingUser) return null
+  if (!props.turn.running || props.awaitingUser || props.contextCompaction) return null
   const messages = [...props.turn.process, ...(props.turn.response ? [props.turn.response] : [])]
     .map((item) => item.message)
   const current = messages.findLast((message) => message.id === props.assistantId) ?? messages.at(-1)
@@ -401,6 +408,9 @@ watch(currentVisualSignature, (nextSig) => {
 function isDimmed(message: ChatMessage): boolean {
   return Boolean(props.query.trim()) && !messageMatches(message, props.query)
 }
+function showsFooter(item: ConversationProcessItem): boolean {
+  return item.showFooter && item.message.id !== props.hiddenFooterMessageId
+}
 function isStreaming(message: ChatMessage): boolean {
   return props.turn.running && message.id === props.assistantId
 }
@@ -459,15 +469,14 @@ function onToggle(event: Event): void {
           </template>
           <ViewedImagesActivity v-else-if="step.kind === 'viewed-images'" :images="step.images" :image-sources="imageSources"
             :expanded="activityDisclosures.has(step.id)" @update:expanded="setActivityDisclosure(step.id, $event)" />
-          <div v-else-if="step.kind === 'context-compacted'" class="process-notice">
-            <ScrollText :size="14" aria-hidden="true" />
-            <span>上下文已自动压缩</span>
-          </div>
+          <ConversationCompactionNotice v-else-if="step.kind === 'context-compaction'"
+            :message="step.pending ? (phase === '正在压缩并重试' ? phase : '正在压缩上下文') : '上下文已自动压缩'"
+            :pending="step.pending" />
           <SubAgentActivityList v-else-if="step.kind === 'lifecycle'" :agents="agents" :events="step.events"
             :show-summary="false" @open-sub-agent="emit('openSubAgent', $event)" />
           <ConversationMessage v-else :message="step.item.message" :image-sources="imageSources" :widgets="step.item.widgets"
             :session-id="sessionId" :workspace="workspace" :streaming="isStreaming(step.item.message)"
-            :smooth-output="!query.trim()" :show-footer="step.item.showFooter" :is-intermediate="step.item.isIntermediate"
+            :smooth-output="!query.trim()" :show-footer="showsFooter(step.item)" :is-intermediate="step.item.isIntermediate"
             progress hide-tools hide-sub-agents :read-only="readOnly"
             :dimmed="isDimmed(step.item.message)" @open-diff="(path, diff) => emit('openDiff', path, diff)"
             @branch="emit('branch', $event)" @retry="emit('retry', $event)" @edit="emit('edit', $event)"
@@ -486,7 +495,7 @@ function onToggle(event: Event): void {
     <div v-if="turn.response" class="turn-response-host">
       <ConversationMessage :message="turn.response.message" :image-sources="imageSources"
         :widgets="turn.response.widgets" :turn-diff="turnDiff" :session-id="sessionId" :workspace="workspace"
-        :streaming="isStreaming(turn.response.message)" :show-footer="turn.response.showFooter"
+        :streaming="isStreaming(turn.response.message)" :show-footer="showsFooter(turn.response)"
         :smooth-output="!query.trim()" :read-only="readOnly"
         hide-tools
         :is-intermediate="turn.response.isIntermediate" :hide-sub-agents="true" :dimmed="isDimmed(turn.response.message)"
@@ -525,7 +534,6 @@ function onToggle(event: Event): void {
 .process-history { gap: 1px; margin: 4px 0 9px 6px; padding: 2px 0 2px 12px; border-inline-start: 1px solid var(--border); overflow: clip; block-size: auto; opacity: 1; transition: block-size 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease; }
 @starting-style { .conversation-process[open] > .process-history { block-size: 0; opacity: 0; } }
 .process-step { display: flow-root; min-width: 0; }
-.process-notice { display: flex; align-items: center; gap: 8px; min-height: 27px; color: var(--text-muted); font-size: 13px; line-height: 1.45; }
 .process-tail-status { display: flex; align-items: center; min-height: 27px; padding: 1px 0; margin: 4px 0; color: var(--text-muted); font-size: 14px; line-height: 1.5; }
 .process-thinking-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-response-host { display: flow-root; min-width: 0; }

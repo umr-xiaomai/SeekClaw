@@ -114,6 +114,8 @@ public sealed partial class Agent(
         var reachedMaxSteps = false;
         var commandLoop = new CommandLoopGuard();
         var step = 0;
+        var lastUsageStep = 0;
+        SessionTurnUsage? turnUsage = null;
         Task? maintenance = null;
         string? invokedModelRef = null;
         var bindingChecked = false;
@@ -288,7 +290,16 @@ public sealed partial class Agent(
                         ? userMessage.Images?.Select(image => new ChatImageReference(image.Id, image.Name)).ToList()
                         : null,
                 };
-                sessionStore.Append(session, assistant);
+                if (completion.RequestUsage is { } requestUsage && requestUsage.Step > lastUsageStep)
+                {
+                    turnUsage = SessionTurnUsage.Add(turnUsage, requestUsage);
+                    lastUsageStep = requestUsage.Step;
+                    sessionStore.AppendWithTurnUsage(session, assistant, turnMessageIndex, turnUsage);
+                }
+                else
+                {
+                    sessionStore.Append(session, assistant);
+                }
                 contextState.PendingCompaction = false;
                 PinFirstAnswer(pinnedModel, invokedModel, invokedSelection, completion);
                 if (completion.ErrorMessage is { } completionError)
@@ -615,7 +626,7 @@ public sealed partial class Agent(
                             activeModel, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
                             turnSelection ?? ReasoningLevel.Auto, activeRequiresVision, allowTools: false,
                             includeGoalTool: false, includeAskUser: false, goal is null ? null : goal.SupplementPrompt,
-                            ct, pinnedModel, turnInstructions).ConfigureAwait(false);
+                            ct, pinnedModel, turnInstructions, excludeFromTurnUsage: true).ConfigureAwait(false);
                         invokedModelRef = wrapUpModel.Ref;
                         var assistantSummary = new ChatMessage
                         {

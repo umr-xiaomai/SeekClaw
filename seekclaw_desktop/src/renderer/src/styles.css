@@ -8596,9 +8596,9 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 
 .composer-trigger-cmd {
   flex: 0 0 auto;
-  font-family: var(--font-mono);
+  font-family: inherit;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: var(--font-weight-bold);
   color: var(--accent);
 }
 

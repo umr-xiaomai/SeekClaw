@@ -76,7 +76,7 @@ public sealed class ChatCompactionCommandTests
 
             Assert.Equal(targetRoot, promptWorkspace);
             Assert.Equal(writer.Messages.Select(message => message.Text), session.Messages.Select(message => message.Text));
-            Assert.Contains("当前上下文已低于压缩目标", screen.Transcript);
+            Assert.Contains("当前会话没有可压缩的历史", screen.Transcript);
             var saved = Assert.IsType<AgentSession>(runtime.Sessions.Load(originalWorkspace, session.Header.Id));
             Assert.Equal(writer.MessageIds, saved.MessageIds);
             Assert.Null(runtime.Sessions.Load(runtime.Workspace, session.Header.Id));

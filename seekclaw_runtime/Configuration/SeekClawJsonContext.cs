@@ -31,6 +31,7 @@ namespace SeekClaw.Runtime.Configuration;
 [JsonSerializable(typeof(UsageEntry))]
 [JsonSerializable(typeof(ContextUsage))]
 [JsonSerializable(typeof(MainRequestUsage))]
+[JsonSerializable(typeof(SessionTurnUsage))]
 [JsonSerializable(typeof(McpConfig))]
 [JsonSerializable(typeof(McpOAuthConfig))]
 [JsonSerializable(typeof(List<SessionHeader>))]

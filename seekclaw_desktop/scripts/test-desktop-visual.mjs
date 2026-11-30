@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 const script = fileURLToPath(import.meta.url)
 const root = dirname(dirname(script))
 const out = resolve(process.argv[2] ?? join(root, 'out'))
+const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
 const sessionTitle = '检查桌面端响应式布局'
@@ -135,18 +136,27 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const checks = []
   const handle = (channel, handler) => ipcMain.handle(channel, (_event, ...args) => handler(...args))
   const date = '2026-01-05T10:05:00.000Z'
-  const saved = { id: 'visual-session', title: sessionTitle, titleSource: 'manual', workspace,
-    createdAt: date, updatedAt: date, modelRef: standardModel, reasoningLevel: 'high', hasStarted: true }
-  const contextUsage = { modelRef: standardModel, boundModelRef: standardModel, contextWindow: 128000,
-    usedTokens: 32000, estimated: false }
+  const saved = {
+    id: 'visual-session', title: sessionTitle, titleSource: 'manual', workspace,
+    createdAt: date, updatedAt: date, modelRef: standardModel, reasoningLevel: 'high', hasStarted: true
+  }
+  const contextUsage = {
+    modelRef: standardModel, boundModelRef: standardModel, contextWindow: 128000,
+    usedTokens: 32000, estimated: false
+  }
+  const savedTurnUsage = {
+    totalInputTokens: 1200, outputTokens: 80, cachedInputTokens: 300, elapsedMs: 2400
+  }
   const other = { ...saved, id: 'previous-session', title: '整理发布说明和截图', updatedAt: '2026-01-04T10:00:00.000Z' }
   const diff = 'diff --git a/src/desktop.ts b/src/desktop.ts\n--- a/src/desktop.ts\n+++ b/src/desktop.ts\n@@ -1,2 +1,3 @@\n export const title = "SeekClaw"\n-export const paneWidth = 280\n+export const paneWidth = 256\n+export const allowCollapse = true\n'
   const transcript = [
     { role: 'user', text: input },
-    { role: 'assistant', text: '', thinking: '先核对窗口宽度和输入区，再检查工作面板。', toolCalls: [
-      { id: 'fixture-read', name: 'read_file', input: '{"path":"src/desktop.ts"}' },
-      { id: 'fixture-edit', name: 'edit_file', input: '{"path":"src/desktop.ts"}' },
-    ] },
+    {
+      role: 'assistant', text: '', thinking: '先核对窗口宽度和输入区，再检查工作面板。', toolCalls: [
+        { id: 'fixture-read', name: 'read_file', input: '{"path":"src/desktop.ts"}' },
+        { id: 'fixture-edit', name: 'edit_file', input: '{"path":"src/desktop.ts"}' },
+      ]
+    },
     { role: 'tool', text: '读取 24 行。', toolCallId: 'fixture-read', toolName: 'read_file', toolFilePath: 'src/desktop.ts' },
     { role: 'tool', text: '已更新侧栏尺寸。', toolCallId: 'fixture-edit', toolName: 'edit_file', toolFilePath: 'src/desktop.ts', toolDiff: diff },
     { role: 'assistant', modelRef: models[0], text: `### ${reply}\n\n侧栏可折叠，消息和输入区继续使用独立的内容列。\n\n1. 宽屏：保持聊天内容可读。\n2. 窄窗：保留发送与模型操作。\n\n${'```'}ts\nexport const desktopLayout = { sidebar: "collapsible", composer: "always-reachable" };\n${'```'}\n\n| 场景 | 预期 |\n| --- | --- |\n| 工作面板 | 聊天仍可用 |\n| 跟随系统 | 及时切换明暗 |` },
@@ -162,6 +172,18 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     [saved.id, { header: saved, messages: transcript, global: false }],
     [other.id, { header: other, messages: transcript, global: true }],
   ])
+  const compactSession = {
+    ...saved, id: 'compaction-fixture-session', title: '上下文压缩验收任务',
+    updatedAt: '2026-01-03T10:00:00.000Z'
+  }
+  const compactTranscript = Array.from({ length: 18 }, (_, i) => [
+    { role: 'user', text: '压缩验收历史请求 ' + String(i + 1) },
+    { role: 'assistant', text: '这里是压缩前已有的对话历史。'.repeat(4) },
+  ]).flat()
+  let pendingCompaction
+  let pendingCompactionCancel
+  let pendingRecoveryChat
+  const recoveryRequestId = 701
   const result = data => ({ data: JSON.stringify(data) })
   const daemon = {
     'project.list': [{ id: 'visual-project', name: projectName, path: workspace, createdAt: date, updatedAt: date }],
@@ -177,8 +199,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     'skill.list': [],
     'schedule.list': [],
   }
-  handle('app:info', () => ({ version: fixtureVersion, platform: process.platform, supportsMica: false, runtimeMode: 'desktop',
-    defaultWorkspace: workspace, documentsPath: join(directory, 'documents'), userProfilePath: join(directory, 'profile') }))
+  handle('app:info', () => ({
+    version: fixtureVersion, platform: process.platform, supportsMica: false, runtimeMode: 'desktop',
+    defaultWorkspace: workspace, documentsPath: join(directory, 'documents'), userProfilePath: join(directory, 'profile')
+  }))
   const updateNativeColors = () => {
     const dark = nativeTheme.shouldUseDarkColors
     window.setBackgroundColor(dark ? '#181818' : '#ffffff')
@@ -187,7 +211,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     })
   }
   handle('app:set-theme', theme => { nativeTheme.themeSource = theme; updateNativeColors() })
-  handle('app:set-zoom-factor', () => {})
+  handle('app:set-zoom-factor', () => { })
   handle('daemon:connect', () => ({ connected: true, endpoint: 'offline:visual-fixture' }))
   handle('daemon:request', async (method, params) => {
     requests.push({ method, params })
@@ -196,7 +220,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       method === 'session.update' && params.modelRef === pending.model)) await pending.ready
     if (method === 'agent.mode.get') return { data: 'ask' }
     if (method === 'model.catalog') {
-      return result(models.map(ref => ({ ref, provider: 'fixture', id: modelId(ref), displayName: modelName(ref),
+      return result(models.map(ref => ({
+        ref, provider: 'fixture', id: modelId(ref), displayName: modelName(ref),
         active: ref === configuredDefault, configuredDefault: ref === configuredDefault,
         requestDefaultReasoningLevel: requestDefault(ref),
         reasoning: {
@@ -205,7 +230,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
           configuredDefault: null, catalogDefault: catalogLevels[ref]?.catalogDefault ?? null,
           source: catalogLevels[ref] ? 'catalog' : 'unknown',
         },
-        capabilities: { reasoning: Boolean(catalogLevels[ref]?.ordinaryLevels.length), vision: ref === imageModel } })))
+        capabilities: { reasoning: Boolean(catalogLevels[ref]?.ordinaryLevels.length), vision: ref === imageModel }
+      })))
     }
     if (method === 'model.switch') {
       assert.ok(models.includes(params.model), 'Unknown fixture default model')
@@ -215,8 +241,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
     if (method === 'project.contextUsage') {
       assert.equal(params.id, 'visual-project')
-      return result({ contextWindow: 128000, safeInputBudget: 96000,
-        rules: [{ id: 'workspace-rules', label: 'AGENTS.md', tokens: 512 }], skills: [], mcp: [] })
+      return result({
+        contextWindow: 128000, safeInputBudget: 96000,
+        rules: [{ id: 'workspace-rules', label: 'AGENTS.md', tokens: 512 }], skills: [], mcp: []
+      })
     }
     if (method === 'session.list') {
       return result([...sessions.values()].filter(session => session.global === Boolean(params?.global)).map(session => session.header))
@@ -224,8 +252,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (method === 'session.get' || method === 'session.update') {
       const session = sessions.get(params.id)
       assert.ok(session, 'Unknown fixture session ' + params.id)
-      if (method === 'session.get') return result({ ...session.header, messages: session.messages,
-        contextUsage: params.id === saved.id ? contextUsage : null })
+      if (method === 'session.get') return result({
+        ...session.header, messages: session.messages,
+        contextUsage: params.id === saved.id ? contextUsage : null,
+        turnUsage: params.id === saved.id ? savedTurnUsage : null
+      })
       if (params.modelRef && params.reasoningLevel === undefined) {
         session.header.reasoningLevel = requestDefault(params.modelRef)
       }
@@ -236,15 +267,37 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
     if (method === 'session.new') {
       assert.ok(!sessions.has(modelSessionId), 'The model scenario should create exactly one session')
-      sessions.set(modelSessionId, { global: Boolean(params.global), messages: [], header: {
-        id: modelSessionId, workspace: params.workspace, createdAt: date, updatedAt: date,
-        modelRef: params.modelRef ?? configuredDefault,
-        reasoningLevel: params.reasoningLevel ?? requestDefault(params.modelRef ?? configuredDefault), hasStarted: false,
-      } })
+      sessions.set(modelSessionId, {
+        global: Boolean(params.global), messages: [], header: {
+          id: modelSessionId, workspace: params.workspace, createdAt: date, updatedAt: date,
+          modelRef: params.modelRef ?? configuredDefault,
+          reasoningLevel: params.reasoningLevel ?? requestDefault(params.modelRef ?? configuredDefault), hasStarted: false,
+        }
+      })
       return { data: modelSessionId }
+    }
+    if (method === 'session.compact') {
+      assert.ok([compactSession.id, other.id].includes(params.id))
+      if (params.cancel) {
+        assert.equal(pendingCompaction?.sessionId, params.id, 'Stop should cancel the originating manual compression')
+        pendingCompactionCancel = Promise.withResolvers()
+        return pendingCompactionCancel.promise
+      }
+      assert.ok(!pendingCompaction, 'Each manual compaction starts exactly one request')
+      const request = pendingCompaction = { sessionId: params.id, ...Promise.withResolvers() }
+      try { return await request.promise } finally { pendingCompaction = undefined }
+    }
+    if (method === 'agent.cancel') {
+      assert.deepEqual(params, { requestId: recoveryRequestId })
+      return result({ cancelled: true })
     }
     if (method === 'chat') {
       const session = sessions.get(params.sessionId)
+      if (session?.header.id === compactSession.id) {
+        assert.ok(!pendingRecoveryChat)
+        const request = pendingRecoveryChat = Promise.withResolvers()
+        try { return await request.promise } finally { pendingRecoveryChat = undefined }
+      }
       assert.equal(session?.header.id, modelSessionId, 'First turn must use the new fixture session')
       session.header.hasStarted = true
       session.header.title = modelSessionTitle
@@ -275,8 +328,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   handle('browser:state', id => browserState?.sessionId === id ? browserState : null)
   handle('browser:open', ({ sessionId }) => {
     assert.equal(sessionId, saved.id)
-    return browserState ??= { scope: browserScope, sessionId, tabs: browserTabs,
-      activeTabId: browserTabs[0].id, paused: false, busy: false }
+    return browserState ??= {
+      scope: browserScope, sessionId, tabs: browserTabs,
+      activeTabId: browserTabs[0].id, paused: false, busy: false
+    }
   })
   handle('browser:command', (scope, command) => {
     browserCommands.push({ scope, command })
@@ -288,12 +343,16 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     return browserState = { ...browserState, tabs, activeTabId }
   })
   handle('browser:overlay', visible => { browserOverlay = visible })
-  handle('browser:layout', () => {})
+  handle('browser:layout', () => { })
 
-  const window = new BrowserWindow({ width: 1360, height: 880, minWidth: 760, minHeight: 620, useContentSize: true,
+  const window = new BrowserWindow({
+    width: 1360, height: 880, minWidth: 760, minHeight: 620, useContentSize: true,
     show: false, titleBarStyle: 'hidden', titleBarOverlay: process.platform === 'darwin' ? false : { height: 46, color: '#ffffff', symbolColor: '#1a1c1f' },
-    webPreferences: { preload: join(out, 'preload', 'index.cjs'), session: isolated, sandbox: true,
-      contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: true } })
+    webPreferences: {
+      preload: join(out, 'preload', 'index.cjs'), session: isolated, sandbox: true,
+      contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: true
+    }
+  })
   window.on('close', event => {
     event.preventDefault()
     windowCloseRequests.push('BrowserWindow close')
@@ -627,8 +686,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
 
   async function colorMode(theme, expected) {
-    const read = () => evaluate(() => ({ preference: matchMedia('(prefers-color-scheme: dark)').matches,
-      setting: document.documentElement.dataset.theme, scheme: getComputedStyle(document.documentElement).colorScheme }))
+    const read = () => evaluate(() => ({
+      preference: matchMedia('(prefers-color-scheme: dark)').matches,
+      setting: document.documentElement.dataset.theme, scheme: getComputedStyle(document.documentElement).colorScheme
+    }))
     await until(async () => {
       const value = await read()
       const matchesMedia = value.preference === (expected === 'dark')
@@ -640,8 +701,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   async function captionClear(selector, requireTitlebar = false) {
     const { control, band } = await evaluate(s => {
       const overlay = navigator.windowControlsOverlay
-      return { control: document.querySelector(s)?.getBoundingClientRect().toJSON(),
-        band: overlay?.visible ? overlay.getTitlebarAreaRect().toJSON() : null }
+      return {
+        control: document.querySelector(s)?.getBoundingClientRect().toJSON(),
+        band: overlay?.visible ? overlay.getTitlebarAreaRect().toJSON() : null
+      }
     }, selector)
     assert.ok(control?.width && control.height, selector + ' must have a visible hit area')
     if (process.platform === 'win32') assert.ok(band?.width, 'Fixture must expose Windows caption geometry')
@@ -743,14 +806,18 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const rings = [field, input].map(el => {
         const style = getComputedStyle(el)
         const borders = ['Top', 'Right', 'Bottom', 'Left'].map(edge => parseFloat(style['border' + edge + 'Width']))
-        return { outline: style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth),
-          border: Math.max(...borders), shadow: style.boxShadow }
+        return {
+          outline: style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth),
+          border: Math.max(...borders), shadow: style.boxShadow
+        }
       })
       const surface = getComputedStyle(popup)
-      return { bounds: rect(popup), icon: rect(field.querySelector('svg')), input: rect(input), rings,
+      return {
+        bounds: rect(popup), icon: rect(field.querySelector('svg')), input: rect(input), rings,
         width: innerWidth, height: innerHeight, border: parseFloat(surface.borderTopWidth),
         outline: surface.outlineStyle === 'none' ? 0 : parseFloat(surface.outlineWidth),
-        backdrop: getComputedStyle(popup.parentElement).backgroundColor }
+        backdrop: getComputedStyle(popup.parentElement).backgroundColor
+      }
     }, selectors)
     const { bounds, icon, input, rings, width, height } = state
     assert.ok(bounds.width <= 625 && bounds.left >= 8 && bounds.right <= width - 8 &&
@@ -785,9 +852,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
 
   async function projectScenario() {
     const dialog = selectors.projectDialog
-    const controls = { dialog, name: dialog + ' input[type="text"]', folder: dialog + ' .project-create-folder',
+    const controls = {
+      dialog, name: dialog + ' input[type="text"]', folder: dialog + ' .project-create-folder',
       sources: dialog + ' [aria-labelledby="project-create-source-title"][role="group"] button',
-      submit: dialog + ' button[type="submit"]' }
+      submit: dialog + ' button[type="submit"]'
+    }
     const { name, folder, sources, submit } = controls
     await click('button[title="添加项目"]')
     await until(() => focusIs(name), 'create project focuses the name field')
@@ -798,9 +867,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const card = query(dialog)
       const [local, remote] = document.querySelectorAll(sources)
       const confirm = query(submit)
-      return { card: rect(card), title: rect(card.querySelector('h2')), name: rect(query(name)), local: rect(local),
+      return {
+        card: rect(card), title: rect(card.querySelector('h2')), name: rect(query(name)), local: rect(local),
         remote: rect(remote), folder: rect(query(folder)), submit: rect(confirm), cancel: rect(confirm.previousElementSibling),
-        localSelected: local.getAttribute('aria-pressed'), width: innerWidth, height: innerHeight }
+        localSelected: local.getAttribute('aria-pressed'), width: innerWidth, height: innerHeight
+      }
     }, controls)
     const { card, title, local, remote, cancel, width, height } = state
     assert.ok(card.left >= 16 && card.right <= width - 16 && card.top >= 16 && card.bottom <= height - 16 &&
@@ -830,6 +901,310 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(async () => !(await visible(dialog)), 'Escape closes create project')
   }
 
+  async function slashCommandMenuScenario() {
+    const { composer, model } = selectors
+    const menu = '[role="listbox"].composer-trigger-popover'
+    const option = menu + ' [role="option"]'
+    const draft = () => evaluate(s => document.querySelector(s).value, composer)
+    const highlight = () => evaluate(s => document.querySelector(s)?.textContent, option + '[aria-selected="true"] code')
+    const open = async text => {
+      await click(composer)
+      await pressKey('a', 'KeyA', 65, 2)
+      await cdp('Input.insertText', { text })
+      await until(() => visible(menu), `Composer opens the slash menu for ${text}`)
+    }
+    const expectDismissed = async (text, label) => {
+      await until(async () => !(await visible(menu)), label)
+      assert.equal(await draft(), text, `${label} preserves the draft`)
+    }
+
+    await open('/')
+    await evaluate(async () => { await document.fonts.ready })
+    await cdp('DOM.enable')
+    await cdp('CSS.enable')
+    try {
+      const { root: { nodeId: documentId } } = await cdp('DOM.getDocument')
+      for (const part of ['.composer-trigger-cmd', '.composer-trigger-title', '.composer-trigger-desc',
+        '.composer-trigger-header span', '.composer-trigger-header small']) {
+        const { nodeId } = await cdp('DOM.querySelector', { nodeId: documentId, selector: `${menu} ${part}` })
+        const { fonts } = await cdp('CSS.getPlatformFontsForNode', { nodeId })
+        assert.ok(fonts.length > 0 && fonts.every(font => font.isCustomFont && /HarmonyOS.?Sans.?SC/i.test(font.postScriptName)),
+          `${part} must render in the bundled HarmonyOS Sans SC: ${JSON.stringify(fonts)}`)
+      }
+    } finally {
+      await cdp('CSS.disable')
+      await cdp('DOM.disable')
+    }
+
+    await click('.conversation-content h3', reply)
+    await expectDismissed('/', 'Clicking outside the slash menu closes it')
+
+    await open('/new')
+    await pressKey('Tab', 'Tab', 9)
+    await until(() => focusIs('.composer-plus-btn'), 'Tab moves from the slash input to Add Attachment')
+    await expectDismissed('/new', 'Tab to the Composer toolbar closes the slash menu')
+
+    await open('/new')
+    await click(model)
+    await until(() => visible(selectors.modelDialog), 'Clicking the model toolbar button still opens its picker')
+    await expectDismissed('/new', 'Clicking the Composer toolbar closes the slash menu')
+    await pressEscape()
+    await until(async () => !(await visible(selectors.modelDialog)), 'Escape closes the model picker')
+
+    await open('/new')
+    // The offscreen fixture dispatches window blur without moving host OS focus.
+    await evaluate(() => window.dispatchEvent(new Event('blur')))
+    await expectDismissed('/new', 'Window blur closes the slash menu with focus still in the textarea')
+    assert.ok(await focusIs(composer))
+
+    await open('/clear')
+    await evaluate(s => document.querySelector(s).focus(), option)
+    assert.ok(await focusIs(option) && await visible(menu), 'Focus can transfer to the teleported slash option')
+    await evaluate(s => document.querySelector(s).focus(), model)
+    await expectDismissed('/clear', 'Focus leaving the teleported menu closes it')
+
+    await open('/clear')
+    assert.ok(await focusIs(composer), 'Mouse selection starts with focus in the textarea')
+    await click(option)
+    await expectDismissed('', 'Mouse selection of a slash command executes it')
+    assert.ok(await focusIs(composer), 'Mouse selection returns focus to the textarea')
+
+    await open('/c')
+    const initial = await highlight()
+    await pressKey('ArrowDown', 'ArrowDown', 40)
+    assert.equal(await highlight(), '/clear')
+    await pressKey('ArrowUp', 'ArrowUp', 38)
+    assert.equal(await highlight(), initial)
+    await pressKey('ArrowDown', 'ArrowDown', 40)
+    await pressKey('Enter', 'Enter', 13)
+    await expectDismissed('', 'Enter executes the highlighted slash command')
+    console.log('PASS: Slash command menu uses bundled HarmonyOS Sans SC and dismisses without consuming the draft')
+  }
+
+  async function compactionScenario() {
+    const scroll = '.conversation-scroll'
+    const row = scroll + ' .conversation-compaction-notice'
+    const manual = row + '[data-compaction-source="manual"]'
+    const pendingManual = manual + '[data-pending="true"]'
+    const manualStop = 'button[aria-label="停止压缩"]'
+    const autoStop = 'button[aria-label="停止生成"]'
+    const projectTasks = '#project-tasks-visual-project'
+    const projectRow = '.project-row[aria-controls="project-tasks-visual-project"]'
+    const projectSpinner = projectRow + ' .thread-running-spinner[aria-label="项目中有任务正在运行"]'
+    const taskSpinner = (list, session) => list + ' .thread-row[title=' + JSON.stringify(session.title) +
+      '] .thread-running-spinner[aria-label="运行中"]'
+    const projectTaskSpinner = taskSpinner(projectTasks, compactSession)
+    const globalTaskSpinner = taskSpinner('#sidebar-global-tasks', other)
+    const expectSpinner = (selector, shown, description) => until(async () => await visible(selector) === shown, description)
+    const toggleProject = async expanded => {
+      await click(projectRow)
+      await until(async () => expanded
+        ? visible(projectTasks + ':not(.project-collapse-enter-active)')
+        : (await count(projectTasks)) === 0, expanded ? 'project expansion finishes' : 'project collapse finishes')
+    }
+    const jump = 'button[aria-label="跳到最新消息"]'
+    const fill = async text => {
+      await click(selectors.composer)
+      await pressKey('a', 'KeyA', 65, 2)
+      await cdp('Input.insertText', { text })
+    }
+    const enter = () => pressKey('Enter', 'Enter', 13)
+    const select = async session => {
+      await click('.thread-row', session.title)
+      await until(() => findText('.thread-row[aria-current="page"]', session.title), 'selected ' + session.title)
+      await until(() => visible(scroll + ' .conversation-turn'), 'selected session has a transcript')
+    }
+    const draft = () => evaluate(s => document.querySelector(s).value, selectors.composer)
+    const count = selector => evaluate(s => document.querySelectorAll(s).length, selector)
+    let historicalTurnIds
+    const checkReplyFooters = async (hidden, phase) => {
+      const state = await evaluate(ids => ids.map(id => {
+        const reply = [...document.querySelectorAll('.conversation-turn')].find(turn => turn.dataset.turnId === id)
+          ?.querySelector('.assistant-message')
+        const footer = reply?.querySelector('.assistant-footer')
+        return {
+          body: reply?.textContent.includes('这里是压缩前已有的对话历史。') ?? false,
+          actions: footer?.querySelectorAll('.assistant-actions button').length ?? 0,
+          time: Boolean(footer?.querySelector('.message-time')),
+        }
+      }), historicalTurnIds)
+      assert.deepEqual(state, [
+        { body: true, actions: 3, time: true },
+        { body: true, actions: hidden ? 0 : 3, time: !hidden },
+      ], phase)
+    }
+    const atBottom = () => evaluate(s => {
+      const el = document.querySelector(s)
+      return el.scrollHeight - el.scrollTop - el.clientHeight < 3
+    }, scroll)
+    const emitRecovery = (event, data, details) => contents.send('daemon:event', {
+      id: recoveryRequestId, sessionId: compactSession.id, requestMethod: 'chat', event, data, details,
+    })
+
+    sessions.set(compactSession.id, { header: compactSession, messages: compactTranscript, global: false })
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText('.thread-row', compactSession.title), 'fixture compaction chat row')
+    await select(compactSession)
+    await until(atBottom, 'selected transcript follows its tail')
+    const numberOfTurns = await count(scroll + ' .conversation-turn')
+    historicalTurnIds = await evaluate(() => [...document.querySelectorAll('.conversation-turn')].slice(-2)
+      .map(turn => turn.dataset.turnId))
+    await checkReplyFooters(false, 'both historical replies have a full action bar before compaction')
+    await evaluate(s => { document.querySelector(s).scrollTop = 0 }, scroll)
+    await until(() => visible(jump), 'reader has scrolled back in history')
+    await fill(' 保留的压缩验收草稿')
+    await evaluate(s => document.querySelector(s).setSelectionRange(0, 0), selectors.composer)
+    await cdp('Input.insertText', { text: '/compact' })
+    const compactOption = '.composer-trigger-popover [role="option"]'
+    await until(() => findText(compactOption + ' code', '/compact'), 'slash menu offers manual compaction')
+    await click(compactOption)
+    await until(() => visible(manualStop), 'manual compaction replaces send with stop even with a draft')
+    await expectSpinner(projectTaskSpinner, true, 'manual compaction shows the project task running spinner')
+    assert.ok(await findText(pendingManual, '正在压缩上下文'))
+    await checkReplyFooters(true, 'manual progress hides only the latest historical reply footer')
+    assert.equal(await count(manual), 1)
+    assert.equal(await count(scroll + ' .conversation-turn'), numberOfTurns, '/compact must not append a chat turn')
+    assert.equal(await count('.composer-region .conversation-compaction-notice, .composer-compaction-status'), 0)
+    assert.equal(await draft(), ' 保留的压缩验收草稿')
+    assert.equal(await evaluate(s => document.querySelector(s).scrollTop, scroll), 0, 'compaction respects a reader in history')
+    await until(async () => !(await visible('.composer-trigger-popover')), 'slash menu finishes closing')
+    await click(jump)
+    await until(atBottom, 'jump to latest reveals the inline compression')
+    const geometry = await evaluate(s => {
+      const notice = document.querySelector(s)
+      const transcript = notice.closest('.conversation-scroll')
+      return {
+        height: notice.offsetHeight, rowBottom: notice.getBoundingClientRect().bottom,
+        viewportBottom: transcript.getBoundingClientRect().bottom,
+        composerTop: document.querySelector('.composer-region').getBoundingClientRect().top,
+        font: getComputedStyle(notice).fontFamily, icon: Boolean(notice.querySelector('svg[aria-hidden="true"]')),
+        shimmer: Boolean(notice.querySelector('.thinking-shimmer'))
+      }
+    }, pendingManual)
+    assert.ok(geometry.rowBottom <= geometry.viewportBottom && geometry.viewportBottom <= geometry.composerTop + 1)
+    assert.ok(geometry.height <= 30 && geometry.icon && geometry.shimmer && /HarmonyOS.?Sans/i.test(geometry.font))
+    await screenshot('35-manual-compaction-in-conversation')
+    await click(selectors.composer)
+    await enter()
+    assert.equal(requests.filter(({ method, params }) => method === 'chat' && params.sessionId === compactSession.id).length, 0)
+    assert.equal(await draft(), ' 保留的压缩验收草稿', 'Enter during compression preserves the draft')
+    await select(other)
+    assert.equal(await count(manual), 0, 'manual status belongs only to the originating session')
+    assert.equal(await count(manualStop), 0)
+    await expectSpinner(projectTaskSpinner, true, 'a background compaction keeps its task spinner')
+    assert.equal(await count(globalTaskSpinner), 0, 'the selected idle task does not inherit the spinner')
+    await toggleProject(false)
+    await expectSpinner(projectSpinner, true, 'collapsed project summarizes its pending background compaction')
+    await toggleProject(true)
+    await select(compactSession)
+    await until(() => visible(manualStop), 'returning to the task restores manual stop')
+    assert.equal(await draft(), ' 保留的压缩验收草稿')
+    await evaluate(s => { document.querySelector(s).dataset.fixtureOriginal = 'true' }, pendingManual)
+    await click(manualStop)
+    const cancelling = 'button[aria-label="正在取消压缩"]:disabled'
+    await until(() => visible(cancelling), 'stop waits for compaction cancellation')
+    await expectSpinner(projectTaskSpinner, true, 'the task spinner stays visible while cancelling')
+    assert.ok(await findText(manual + '[data-fixture-original="true"]', '正在取消压缩…'))
+    await checkReplyFooters(true, 'cancelling keeps only the latest reply footer hidden')
+    assert.equal(requests.filter(({ method }) => method === 'agent.cancel').length, 0, 'manual stop does not cancel a turn')
+    await until(() => pendingCompactionCancel, 'manual stop sends the compaction cancellation request')
+    pendingCompactionCancel.resolve(result({ status: 'cancelling' }))
+    await toggleProject(false)
+    await expectSpinner(projectSpinner, true, 'collapsed project stays busy after the cancel acknowledgement')
+    pendingCompaction.resolve(result({ status: 'cancelled', detail: '已取消上下文压缩。' }))
+    await until(() => findText(manual + '[data-fixture-original="true"]:not([data-pending])', '已取消上下文压缩'),
+      'cancellation settles the same transcript node')
+    await expectSpinner(projectSpinner, false, 'collapsed project stops spinning at the terminal result')
+    await toggleProject(true)
+    assert.equal(await count(projectTaskSpinner), 0, 'cancelled project task stops spinning')
+    await checkReplyFooters(false, 'cancelled compaction restores the latest reply footer')
+    assert.equal(await count(manual), 1)
+    assert.equal(await draft(), ' 保留的压缩验收草稿')
+
+    const compact = async (response, message) => {
+      await fill('/compact')
+      await enter()
+      await until(() => visible(manualStop), 'next manual compaction starts')
+      await until(() => pendingCompaction, 'manual compaction reaches the daemon bridge')
+      await checkReplyFooters(true, 'the action bar stays hidden while the request is pending')
+      const length = await count(manual)
+      pendingCompaction.resolve(result(response))
+      await until(() => findText(manual + ':not([data-pending]) > span:first-of-type', message), 'manual compaction settles as ' + message)
+      assert.equal(await count(manual), length, 'completion updates the existing row')
+      await expectSpinner(projectTaskSpinner, false, 'each terminal compaction status clears the task spinner')
+      await checkReplyFooters(false, 'each terminal result restores the latest reply action bar')
+    }
+    await compact({ status: 'compacted' }, '上下文已压缩')
+    await compact({ status: 'noop' }, '当前没有需要压缩的历史')
+    await compact({ status: 'failed', detail: '离线压缩失败测试' }, '上下文压缩失败')
+    assert.ok(await findText(manual + ' .compaction-detail', '离线压缩失败测试'))
+    assert.equal(await count(manual), 4)
+    await screenshot('36-manual-compaction-results')
+
+    const recoveryPrompt = '确认新消息出现在压缩结果之后'
+    await fill(recoveryPrompt)
+    await enter()
+    await until(() => pendingRecoveryChat, 'started fixture recovery turn')
+    await expectSpinner(projectTaskSpinner, true, 'ordinary generation shows the task spinner before automatic compaction')
+    assert.equal(await count(manual), 4)
+    assert.ok(await evaluate((s, text) => {
+      const notice = [...document.querySelectorAll(s)].at(-1)
+      const turn = [...document.querySelectorAll('.conversation-turn')].at(-1)
+      return turn.textContent.includes(text) && Boolean(notice.compareDocumentPosition(turn) & Node.DOCUMENT_POSITION_FOLLOWING)
+    }, manual, recoveryPrompt), 'manual results stay before the next turn')
+    emitRecovery('delta', '模型溢出时的未完成内容')
+    emitRecovery('status', 'Compacting context')
+    await until(() => findText(row + ':not([data-compaction-source])[data-pending]', '正在压缩上下文'), 'automatic compaction shows inline progress')
+    await checkReplyFooters(true, 'automatic compaction hides only the latest completed reply footer')
+    emitRecovery('stream_reset', standardModel, { contextCompactionRetry: true, textLength: '模型溢出时的未完成内容'.length })
+    await until(() => findText(row + ':not([data-compaction-source])[data-pending]', '正在压缩并重试'), 'overflow recovery shows inline progress')
+    await checkReplyFooters(true, 'overflow recovery keeps the preceding reply footer hidden')
+    await fill('恢复期间的草稿')
+    assert.ok(await visible(autoStop), 'overflow recovery keeps the current-turn stop visible with a draft')
+    await click(autoStop)
+    await until(() => requests.some(({ method }) => method === 'agent.cancel'), 'overflow stop targets the active turn')
+    emitRecovery('status', 'Context compacted')
+    await until(() => findText(row + ':not([data-compaction-source]):not([data-pending])', '上下文已自动压缩'), 'recovery shows success while awaiting model output')
+    assert.equal(await count(row + '[data-pending]'), 0, 'recovery success and progress never overlap')
+    await checkReplyFooters(false, 'the success marker restores the footer before model output resumes')
+    const resumed = '压缩后模型继续回答'
+    emitRecovery('delta', resumed)
+    await until(() => visible('button[aria-label="排队发送消息"]'), 'normal queue control returns after recovery')
+    compactTranscript.push({ role: 'user', text: recoveryPrompt }, { role: 'assistant', text: resumed })
+    emitRecovery('done', resumed)
+    pendingRecoveryChat.resolve({ id: recoveryRequestId, event: 'result', data: resumed })
+    await until(() => visible(selectors.send), 'recovered turn unlocks the preserved draft')
+    assert.equal(await draft(), '恢复期间的草稿')
+    assert.equal(await count(manual), 4)
+    await expectSpinner(projectTaskSpinner, false, 'ordinary generation clears the spinner when it finishes')
+
+    await select(other)
+    await fill('/compact')
+    await enter()
+    await expectSpinner(globalTaskSpinner, true, 'manual compaction shows the same spinner on a global task')
+    await until(() => pendingCompaction?.sessionId === other.id, 'global compaction reaches the daemon bridge')
+    await select(compactSession)
+    await expectSpinner(globalTaskSpinner, true, 'global task keeps spinning in the background')
+    assert.equal(await count(projectTaskSpinner), 0, 'the selected idle project task stays idle')
+    pendingCompaction.resolve(result({ status: 'compacted' }))
+    await expectSpinner(globalTaskSpinner, false, 'background terminal result clears the global task spinner')
+
+    await startNewTask()
+    await until(() => visible('.empty-state h1'), 'unnamed session has its welcome layout')
+    const totalRequests = requests.filter(({ method }) => method === 'session.compact').length
+    await fill('/compact')
+    await enter()
+    await until(() => findText('.empty-compaction [data-compaction-source="manual"]', '当前没有需要压缩的历史'),
+      'empty task receives a no-history notice inside its transcript')
+    assert.equal(requests.filter(({ method }) => method === 'session.compact').length, totalRequests)
+    assert.equal(await count(scroll + ' .conversation-turn'), 0)
+    assert.ok(await visible('.empty-state h1'))
+    await select(saved)
+    assert.equal(await count(manual), 0)
+    console.log('PASS: inline manual compaction, cancellation, history and draft preservation, overflow recovery, empty task')
+    console.log('PASS: project and global sidebar task spinners, collapsed project summaries, and ordinary generation')
+  }
+
   async function contextUsageScenario() {
     const trigger = '.composer-region .context-window-trigger'
     const popover = '[role="dialog"][aria-label="上下文用量"]'
@@ -839,10 +1214,16 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => focusIs(popover), 'context ring opens and focuses its popover')
     assert.ok(await findText(popover + ' header strong', '剩余 96K tokens'))
     assert.ok(await findText(popover + ' header strong', '75%'))
+    const metric = label => evaluate((s, text) => [...document.querySelectorAll(s + ' dt')]
+      .find(node => node.textContent === text)?.nextElementSibling?.textContent, popover, label)
+    assert.equal(await metric('最近一轮 token 合计'), '1.28K', 'Last-turn total comes from the saved session payload')
+    assert.notEqual(await metric('会话累计 tokens'), '1.28K', 'Last-turn usage stays separate from session totals')
+    assert.ok(await findText(popover + ' .context-window-breakdown span', '输出 80'))
     assert.ok(await evaluate(s => [...document.querySelectorAll(s + ' dt')].some(label =>
       label.textContent === '上下文容量' && label.nextElementSibling?.textContent === '128K tokens'), popover))
     await pressEscape()
     await until(() => focusIs(trigger), 'Escape returns focus to the context ring')
+    await until(async () => !(await visible(popover)), 'context usage popover finishes closing')
 
     const projectMenu = 'button[aria-label="' + projectName + ' 项目菜单"]'
     await movePointer('.project-row', projectName)
@@ -898,7 +1279,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.ok(enabled && button.width && button.height && button.top >= header.top && button.bottom <= header.bottom &&
       heading.right <= actions.left + tolerance && button.left >= actions.left - tolerance &&
       Math.abs(button.right - actions.right) <= tolerance && Math.abs(button.right - contentRight) <= tolerance,
-    'Browser collapse control must fit at the trailing edge of the shared header: ' + JSON.stringify(headerGeometry))
+      'Browser collapse control must fit at the trailing edge of the shared header: ' + JSON.stringify(headerGeometry))
     await layout('conversation browser', [selectors.browserCollapse, tab(first), tab(second)])
     await evaluate(async () => {
       await new Promise(resolve => requestAnimationFrame(resolve))
@@ -1110,8 +1491,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const exactTurn = await evaluate(id => {
       const scroll = document.querySelector('.conversation-scroll')
       const turn = document.getElementById('message-' + id)
-      return { scrollTop: scroll.scrollTop, offset: turn?.getBoundingClientRect().top - scroll.getBoundingClientRect().top,
-        text: turn?.textContent, highlighted: turn?.classList.contains('target-highlight-flash') }
+      return {
+        scrollTop: scroll.scrollTop, offset: turn?.getBoundingClientRect().top - scroll.getBoundingClientRect().top,
+        text: turn?.textContent, highlighted: turn?.classList.contains('target-highlight-flash')
+      }
     }, turnId)
     assert.ok(exactTurn.text?.includes(targetPrompt) && exactTurn.highlighted, 'Selected row highlights the matching turn')
     assert.ok(Math.abs(exactTurn.offset) <= 5 && Math.abs(exactTurn.scrollTop - initialScroll) > 50,
@@ -1158,9 +1541,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       params.id === session.id && params.reasoningLevel === level), 'session persists ' + level)
     const waitForValue = (index, message) => until(async () => (await rangeState())?.value === index, message)
     const media = async motion => {
-      await cdp('Emulation.setEmulatedMedia', { features: [
-        { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: motion },
-      ] })
+      await cdp('Emulation.setEmulatedMedia', {
+        features: [
+          { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: motion },
+        ]
+      })
       await colorMode('light', 'light')
       await until(() => evaluate(value => matchMedia('(prefers-reduced-motion: reduce)').matches === (value === 'reduce'),
         motion), 'Chromium applies the intended motion preference')
@@ -1169,10 +1554,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const root = document.querySelector(dialog)
       const animationList = root.getAnimations({ subtree: true })
       const node = root.querySelector(layer)
-      return { starsOpacity: node ? Number(getComputedStyle(node).opacity) : 0,
+      return {
+        starsOpacity: node ? Number(getComputedStyle(node).opacity) : 0,
         visibleDots: [...root.querySelectorAll(dots)].filter(dot => Number(getComputedStyle(dot).opacity) > 0.1).length,
         loops: animationList.filter(animation => animation.effect?.getTiming().iterations === Infinity &&
-          animation.playState === 'running').length }
+          animation.playState === 'running').length
+      }
     }, selectors.modelDialog, selectors.sliderEffects, selectors.sliderDots)
 
     await media('no-preference')
@@ -1303,7 +1690,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await waitForValue(3, 'mouse opens the picker with the saved X-High value')
     await until(() => evaluate((card, header) => [document.querySelector(card), document.querySelector(header)?.parentElement]
       .every(el => el && Number(getComputedStyle(el).opacity) >= 0.99), selectors.modelDialog, selectors.modelHeader),
-    'picker opening fade finishes before the live drag capture')
+      'picker opening fade finishes before the live drag capture')
     await anchored()
 
     const detents = await evaluate(s => [...document.querySelectorAll(s)].map(el => {
@@ -1312,8 +1699,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }), selectors.sliderDots)
     const [xHigh, ultra] = detents.slice(-2)
     const preview = { x: xHigh.x + 0.72 * (ultra.x - xHigh.x), y: ultra.y }
-    const mouse = (type, point) => cdp('Input.dispatchMouseEvent', { type, ...point, button: type === 'mouseMoved' ? 'none' : 'left',
-      buttons: type === 'mouseReleased' ? 0 : 1, ...(type === 'mouseMoved' ? {} : { clickCount: 1 }) })
+    const mouse = (type, point) => cdp('Input.dispatchMouseEvent', {
+      type, ...point, button: type === 'mouseMoved' ? 'none' : 'left',
+      buttons: type === 'mouseReleased' ? 0 : 1, ...(type === 'mouseMoved' ? {} : { clickCount: 1 })
+    })
     const originalThumb = await box(selectors.sliderThumb)
     within(originalThumb.width, 25.5, 28.5, 'Idle thumb diameter')
     const dragging = requests.length
@@ -1461,7 +1850,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('Chromium debugger ready')
     // Browser-level input and emulation leave the host Windows theme untouched.
     await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] })
-    await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    await cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
       localStorage.setItem('seekclaw-theme', 'light');
       localStorage.setItem('seekclaw-sidebar-visible-v1', 'true');
       localStorage.setItem('seekclaw-sidebar-expansion-v2', ${JSON.stringify(JSON.stringify({ projects: { 'visual-project': true }, tasks: true }))});
@@ -1472,6 +1862,18 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => findText('.thread-row', sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    activeScenario = 'inline context compaction'
+    await compactionScenario()
+    if (onlyCompaction) {
+      activeScenario = 'Composer and project context usage'
+      await contextUsageScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      assert.deepEqual(windowCloseRequests, [], 'Fixture window received a close request')
+      return
+    }
+    activeScenario = 'Composer slash command menu'
+    await slashCommandMenuScenario()
+    activeScenario = 'wide and narrow layout and picker smoke checks'
     await screenshot('01-wide-light-chat')
     await layout('wide light chat', [selectors.composer, selectors.send, selectors.model, `${selectors.collapse}, ${selectors.restore}`])
 
@@ -1637,7 +2039,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     activeScenario = 'model/reasoning panel overview and list layout'
     await reasoningPickerScenario(longSession)
   } catch (error) {
-    await screenshot('failure').catch(() => {})
+    await screenshot('failure').catch(() => { })
     const screen = await evaluate(() => document.body.innerText.slice(0, 1800)).catch(() => '')
     console.error('Fixture screen:', screen, '\nFixture errors:', { errors, unexpected, networkAttempts, checks, windowCloseRequests })
     throw error

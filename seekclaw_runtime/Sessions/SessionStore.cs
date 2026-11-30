@@ -19,6 +19,7 @@ public sealed class AgentSession
     internal List<long> MessageIds { get; } = [];
     internal SessionContextCheckpoint? ContextCheckpoint { get; set; }
     internal SessionModelContext ModelContext { get; set; } = SessionModelContext.Empty;
+    internal SessionTurnUsage? LatestTurnUsage { get; set; }
 }
 
 internal sealed record SessionContextCheckpoint(int CoveredMessageCount, string Summary);
@@ -41,6 +42,9 @@ public interface ISessionStore
     IReadOnlySet<string> ObservedModelRefs();
     IReadOnlyList<SessionHeader> List(WorkspaceInfo workspace, bool includeArchived = false);
     void Append(AgentSession session, ChatMessage message, bool suggestInputTitle = true);
+    /// <summary>Appends a completed main response and its updated turn usage together.</summary>
+    void AppendWithTurnUsage(AgentSession session, ChatMessage message, int turnStartIndex, SessionTurnUsage usage) =>
+        Append(session, message);
     /// <summary>Saves model context for a prefix whose last message still matches the transcript.</summary>
     bool TrySaveContextCheckpoint(AgentSession session, int coveredMessageCount, ChatMessage coveredThrough, string summary);
     /// <summary>Reads the saved request projection metadata for this session.</summary>
@@ -183,6 +187,7 @@ public sealed partial class SessionStore : ISessionStore
             }
 
             CopyContextCheckpoint(connection, transaction, scope, sourceSessionId, newId);
+            CopyTurnUsage(connection, transaction, scope, sourceSessionId, newId);
             // Projection metadata is local to the source transcript's message IDs.
             var session = ReadTranscript(connection, transaction, newHeader, scope);
             transaction.Commit();
@@ -263,7 +268,14 @@ public sealed partial class SessionStore : ISessionStore
         return headers;
     }
 
-    public void Append(AgentSession session, ChatMessage message, bool suggestInputTitle = true)
+    public void Append(AgentSession session, ChatMessage message, bool suggestInputTitle = true) =>
+        AppendCore(session, message, suggestInputTitle, -1, null);
+
+    public void AppendWithTurnUsage(AgentSession session, ChatMessage message, int turnStartIndex, SessionTurnUsage usage) =>
+        AppendCore(session, message, true, turnStartIndex, usage);
+
+    private void AppendCore(AgentSession session, ChatMessage message, bool suggestInputTitle,
+        int turnStartIndex, SessionTurnUsage? usage)
     {
         var record = ToRecord(message);
         var payload = JsonSerializer.Serialize(record, SeekClawJsonContext.Compact.SessionMessage);
@@ -278,7 +290,14 @@ public sealed partial class SessionStore : ISessionStore
         {
             using var connection = _database.OpenConnection();
             using var transaction = connection.BeginTransaction(deferred: false);
+            // Check before inserting: an intervening truncate/replace must not attach
+            // this request's usage to the retained or rewritten transcript.
+            var saveUsage = usage is not null && session.MessageIds.Count == session.Messages.Count
+                && turnStartIndex >= 0 && turnStartIndex < session.Messages.Count && session.Messages[turnStartIndex].StartsTurn
+                && HasCurrentTurnPrefix(connection, transaction, session, turnStartIndex);
             var messageId = InsertMessage(connection, transaction, session, record, payload);
+            if (saveUsage)
+                WriteTurnUsage(connection, transaction, session, session.MessageIds[turnStartIndex], messageId, usage!);
             using (var update = connection.CreateCommand())
             {
                 update.Transaction = transaction;
@@ -635,6 +654,7 @@ public sealed partial class SessionStore : ISessionStore
         if (ReadContextCheckpoint(connection, transaction, scope, header.Id) is { } checkpoint
             && session.MessageIds.BinarySearch(checkpoint.ThroughId) is >= 0 and var index)
             session.ContextCheckpoint = new(index + 1, checkpoint.Summary);
+        session.LatestTurnUsage = ReadLatestTurnUsage(connection, transaction, session);
         return session;
     }
 

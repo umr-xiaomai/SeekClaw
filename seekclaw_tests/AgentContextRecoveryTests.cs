@@ -180,7 +180,7 @@ public sealed class AgentContextRecoveryTests : IDisposable
         var factory = new ScriptedClientFactory(_ => throw new InvalidOperationException("Unexpected completion"));
         await using var runtime = CreateRuntime(config, factory);
         var session = runtime.Sessions.Create(runtime.Workspace);
-        var original = SeedOldToolExchange(runtime, session, 140_000);
+        var original = SeedOldToolExchange(runtime, session, 140_000, includeOldText: false);
         runtime.Sessions.Append(session, ChatMessage.User("Second protected round"));
         runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = "Second protected reply" });
         var key = session.FilePath + "|" + session.Scope + "|" + session.Header.Id;
@@ -198,6 +198,84 @@ public sealed class AgentContextRecoveryTests : IDisposable
         Assert.Single(runtime.Sessions.ReadModelContext(session).Folds);
         Assert.Equal(original, Assert.Single(session.Messages, message => message.ToolCallId == "old-call").Text);
         Assert.Equal("noop", (await runtime.Agent.CompactSessionAsync(session, runtime.Workspace, CancellationToken.None)).Status);
+    }
+
+    [Fact]
+    public async Task ManualCompaction_FoldsAndSummarizesShortOldRoundsBelowTargetOnlyOnce()
+    {
+        var config = Config();
+        config.Config.Agent.EnableContextCompaction = false;
+        var factory = new ScriptedClientFactory(_ => [new LlmCompleted(new LlmCompletion { Text = "Old work completed." })]);
+        await using var runtime = CreateRuntime(config, factory);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        var first = ChatMessage.User("First old round " + new string('a', 440), null, startsTurn: true);
+        var second = ChatMessage.User("Second old round " + new string('b', 440), null, startsTurn: true);
+        var recent = ChatMessage.User("Recent round", null, startsTurn: true);
+        var latest = ChatMessage.User("Latest round", null, startsTurn: true);
+        var firstResult = ChatMessage.ToolResult("first-call", "read_file", new string('x', 9_000), true);
+        var secondResult = ChatMessage.ToolResult("second-call", "read_file", new string('y', 9_000), true);
+        ChatMessage[] transcript =
+        [
+            first,
+            new ChatMessage { Role = ChatRole.Assistant, ToolCalls = [new ToolCallRequest("first-call", "read_file", "{}")] },
+            firstResult, ChatMessage.Assistant("First complete."),
+            second,
+            new ChatMessage { Role = ChatRole.Assistant, ToolCalls = [new ToolCallRequest("second-call", "read_file", "{}")] },
+            secondResult, ChatMessage.Assistant("Second complete."),
+            recent, ChatMessage.Assistant("Recent response."), latest, ChatMessage.Assistant("Latest response."),
+        ];
+
+        // The same entry point reports occupancy without any old history yet.
+        foreach (var message in transcript.Take(8)) runtime.Sessions.Append(session, message);
+        var before = await runtime.Agent.CompactSessionAsync(session, runtime.Workspace, default);
+        Assert.Equal("noop", before.Status);
+        Assert.Empty(factory.Requests);
+        foreach (var message in transcript.Skip(8)) runtime.Sessions.Append(session, message);
+
+        var compacted = await runtime.Agent.CompactSessionAsync(session, runtime.Workspace, default);
+
+        Assert.Equal("compacted", compacted.Status);
+        Assert.True(before.InputTokens * 100 < before.SafeInputBudget * 60);
+        Assert.True(compacted.InputTokens < before.InputTokens);
+        var summary = Assert.Single(factory.Requests);
+        Assert.Equal("compaction", summary.Purpose);
+        Assert.Contains(summary.Messages, message => message.Text == first.Text);
+        Assert.Contains(summary.Messages, message => message.Text == second.Text);
+        Assert.DoesNotContain(summary.Messages, message => message.Text == recent.Text || message.Text == latest.Text);
+        foreach (var callId in new[] { "first-call", "second-call" })
+        {
+            Assert.Contains(summary.Messages, message => message.ToolCalls?.Any(call => call.Id == callId) == true);
+            var result = Assert.Single(summary.Messages, message => message.ToolCallId == callId);
+            Assert.True(ContextToolResultFolding.IsFoldedPlaceholder(result));
+        }
+        var saved = Assert.IsType<AgentSession>(runtime.Sessions.Load(runtime.Workspace, session.Header.Id));
+        Assert.Equal(transcript.Select(message => message.Text), saved.Messages.Select(message => message.Text));
+        Assert.Equal(8, Assert.IsType<SessionContextCheckpoint>(saved.ContextCheckpoint).CoveredMessageCount);
+        Assert.Equal(transcript.Skip(8).Select(message => message.Text),
+            Agent.BuildContextCompactionSource(saved, includeImages: false).Messages.Skip(1).Select(message => message.Text));
+
+        var repeated = await runtime.Agent.CompactSessionAsync(session, runtime.Workspace, default);
+        Assert.Equal("noop", repeated.Status);
+        Assert.Single(factory.Requests);
+    }
+
+    [Fact]
+    public async Task ManualCompaction_WithOnlyProtectedRoundsDoesNotCallModel()
+    {
+        var factory = new ScriptedClientFactory(_ => throw new InvalidOperationException("Unexpected completion"));
+        await using var runtime = CreateRuntime(Config(), factory);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        SeedOldToolExchange(runtime, session, 340_000);
+
+        var result = await runtime.Agent.CompactSessionAsync(session, runtime.Workspace, default);
+
+        Assert.Equal("noop", result.Status);
+        Assert.Equal("当前会话没有可压缩的历史。", result.Detail);
+        Assert.True(result.InputTokens * 100 > result.SafeInputBudget * 65);
+        Assert.True(result.InputTokens <= result.SafeInputBudget);
+        Assert.Empty(factory.Requests);
+        Assert.Null(session.ContextCheckpoint);
+        Assert.Empty(runtime.Sessions.ReadModelContext(session).Folds);
     }
 
     private static LlmException Overflow() => new("Request exceeds the model context window", 400, retryable: false)
@@ -235,17 +313,17 @@ public sealed class AgentContextRecoveryTests : IDisposable
             });
     }
 
-    private static string SeedOldToolExchange(SeekClawRuntime runtime, AgentSession session, int outputLength)
+    private static string SeedOldToolExchange(SeekClawRuntime runtime, AgentSession session, int outputLength, bool includeOldText = true)
     {
         var original = new string('a', outputLength);
-        runtime.Sessions.Append(session, ChatMessage.User("Earlier inspection"));
+        runtime.Sessions.Append(session, ChatMessage.User(includeOldText ? "Earlier inspection" : ""));
         runtime.Sessions.Append(session, new ChatMessage
         {
             Role = ChatRole.Assistant,
             ToolCalls = [new ToolCallRequest("old-call", CounterTool.ToolName, "{}")],
         });
         runtime.Sessions.Append(session, ChatMessage.ToolResult("old-call", CounterTool.ToolName, original, true));
-        runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = "Earlier report" });
+        runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = includeOldText ? "Earlier report" : "" });
         runtime.Sessions.Append(session, ChatMessage.User("Recent protected question"));
         runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = "Recent protected answer" });
         return original;

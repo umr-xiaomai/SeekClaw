@@ -87,6 +87,11 @@ public sealed class AgentContextUsageTests : IDisposable
 
         Assert.Null((await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "New question", default)).Error);
 
+        var saved = Assert.IsType<SessionTurnUsage>(runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!.LatestTurnUsage);
+        Assert.Null(saved.TotalInputTokens);
+        Assert.Null(saved.OutputTokens);
+        Assert.True(saved.ElapsedMs > 0);
+
         var sent = Assert.Single(requests, request => request.SingleSend);
         var failed = Assert.Single(requests, request => request.Model.Id == "actual" && !request.SingleSend);
         Assert.Equal(original, Assert.Single(failed.Messages, message => message.ToolCallId == "old-call").Text);
@@ -216,6 +221,8 @@ public sealed class AgentContextUsageTests : IDisposable
             var old = Payload(await ReadEvent(1, "result"));
             Assert.True(old.ContainsKey("contextUsage"));
             Assert.Null(old["contextUsage"]);
+            Assert.True(old.ContainsKey("turnUsage"));
+            Assert.Null(old["turnUsage"]);
 
             await Send(2, "chat", new JsonObject { ["sessionId"] = session.Header.Id, ["message"] = "Hello" });
             var details = (await ReadEvent(2, "usage"))["details"]!.AsObject();
@@ -237,6 +244,10 @@ public sealed class AgentContextUsageTests : IDisposable
             var reloaded = Payload(await ReadEvent(3, "result"));
             Assert.Equal("fallback/actual", reloaded["modelRef"]!.GetValue<string>());
             Assert.True(JsonNode.DeepEquals(snapshot, reloaded["contextUsage"]));
+            var recorded = reloaded["turnUsage"]!.AsObject();
+            var expected = (JsonObject)request.DeepClone();
+            expected.Remove("step");
+            Assert.True(JsonNode.DeepEquals(expected, recorded));
 
             await Send(4, "session.compact", SessionParams());
             var compact = Payload(await ReadEvent(4, "result"));
@@ -245,13 +256,118 @@ public sealed class AgentContextUsageTests : IDisposable
             Assert.Equal("fallback/actual", projection["boundModelRef"]!.GetValue<string>());
             Assert.Equal(compact["inputTokens"]!.GetValue<long>(), projection["usedTokens"]!.GetValue<long>());
             await Send(5, "session.get", SessionParams());
-            Assert.True(JsonNode.DeepEquals(projection, Payload(await ReadEvent(5, "result"))["contextUsage"]));
+            var reopened = Payload(await ReadEvent(5, "result"));
+            Assert.True(JsonNode.DeepEquals(projection, reopened["contextUsage"]));
+            Assert.True(JsonNode.DeepEquals(recorded, reopened["turnUsage"]));
         }
         finally
         {
             await timeout.CancelAsync();
             try { await serving; } catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         }
+    }
+
+    [Fact]
+    public async Task PersistsOnlyRecordedMainStepsAndDropsAnIncompleteFieldFromTheTurnTotal()
+    {
+        var calls = 0;
+        await using var runtime = CreateRuntime(request =>
+        {
+            var call = ++calls;
+            if (call == 2) throw new LlmException("Retry on fallback", 503);
+            return call == 1
+                ? new LlmCompletion
+                {
+                    FinishReason = "tool_calls",
+                    ToolCalls = [new ToolCallRequest("inspect", "list_files", "{}")],
+                    Usage = new TokenUsage(60, 8) { Reported = new(80, 8, 20, 0, 5) },
+                }
+                : new LlmCompletion
+                {
+                    Text = "Finished", FinishReason = "stop",
+                    Usage = new TokenUsage(120, 20) { Reported = new(120, 20, ReasoningTokens: 0) },
+                };
+        });
+        using var subscription = runtime.Events.Subscribe();
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        Assert.Null((await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Inspect and report", default)).Error);
+        var events = DrainUsage(subscription.Reader);
+        var main = events.Select(evt => evt.RequestUsage).OfType<MainRequestUsage>().ToArray();
+        Assert.Equal(new[] { 1, 2 }, main.Select(item => item.Step));
+        Assert.Single(runtime.Usage.ReadAll(), entry => !entry.Success);
+        Assert.Single(events, evt => evt.RequestUsage is null);
+        Assert.Equal(new SessionTurnUsage(200, 28, null, null, 5, main.Sum(item => item.ElapsedMs)),
+            runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!.LatestTurnUsage);
+    }
+
+    [Fact]
+    public async Task AuxiliaryWrapUpUpdatesTheContextWindowWithoutChangingTurnUsage()
+    {
+        var calls = 0;
+        await using var runtime = CreateRuntime(_ => ++calls == 1
+            ? new LlmCompletion
+            {
+                FinishReason = "tool_calls",
+                ToolCalls = [new ToolCallRequest("inspect", "list_files", "{}")],
+                Usage = new TokenUsage(80, 8) { Reported = new(80, 8) },
+            }
+            : new LlmCompletion
+            {
+                Text = "Progress summary", FinishReason = "stop",
+                Usage = new TokenUsage(300, 15) { Reported = new(300, 15) },
+            });
+        var config = runtime.ConfigStore.Config.Agent;
+        config.MaxSteps = 1;
+        config.MaxTotalSteps = 1;
+        config.MaxRepairAttempts = 0;
+        using var subscription = runtime.Events.Subscribe();
+        var workspace = runtime.Workspace;
+        var session = runtime.Sessions.Create(workspace);
+        Assert.Null((await runtime.Agent.RunTurnAsync(session, workspace, "Inspect and report", default)).Error);
+        var events = DrainUsage(subscription.Reader);
+        var main = Assert.Single(events, item => item.RequestUsage is not null).RequestUsage!;
+        var summary = Assert.Single(events, item => item.RequestUsage is null);
+        Assert.Equal(315, summary.ContextUsage!.UsedTokens);
+        Assert.Equal(new SessionTurnUsage(80, 8, null, null, null, main.ElapsedMs),
+            runtime.Sessions.Load(workspace, session.Header.Id)!.LatestTurnUsage);
+    }
+
+    [Fact]
+    public void TurnUsageFollowsTheRetainedTranscriptAcrossForkTruncateAndStaleAppends()
+    {
+        var workspace = new WorkspaceInfo { Root = _root.FullName, ProjectKinds = [] };
+        var db = Path.Combine(_root.FullName, "lifecycle.db");
+        var store = new SessionStore(db);
+        var source = store.Create(workspace);
+        var first = new SessionTurnUsage(1200, 80, 300, null, null, 2400);
+        var next = new SessionTurnUsage(2400, 150, null, null, 10, 3150);
+        store.Append(source, ChatMessage.User("first", null, startsTurn: true));
+        store.AppendWithTurnUsage(source, ChatMessage.Assistant("first reply"), 0, first);
+        var stale = store.Load(workspace, source.Header.Id)!;
+        store.Append(source, ChatMessage.User("second", null, startsTurn: true));
+        Assert.Equal(first, new SessionStore(db).Load(workspace, source.Header.Id)!.LatestTurnUsage);
+        store.AppendWithTurnUsage(source, ChatMessage.Assistant("second reply"), 2, next);
+        Assert.Equal(next, new SessionStore(db).Load(workspace, source.Header.Id)!.LatestTurnUsage);
+
+        var prefix = store.Fork(workspace, source.Header.Id, keepMessageCount: 3);
+        var full = store.Fork(workspace, source.Header.Id);
+        Assert.Equal(first, prefix.LatestTurnUsage);
+        Assert.Equal(next, full.LatestTurnUsage);
+        store.Truncate(workspace, source.Header.Id, keepMessageCount: 3);
+        var afterTruncate = store.Load(workspace, source.Header.Id)!;
+        store.Append(afterTruncate, ChatMessage.User("replacement"));
+        // A stale append can make the old view agree with storage on count and tail,
+        // while the removed assistant message is still missing.
+        store.Append(source, ChatMessage.ToolResult("old", "tool", "interleaved append", true));
+        store.AppendWithTurnUsage(source, ChatMessage.Assistant("superseded reply"), 2, next);
+        Assert.Equal(first, store.Load(workspace, source.Header.Id)!.LatestTurnUsage);
+        Assert.Equal(next, store.Load(workspace, full.Header.Id)!.LatestTurnUsage);
+        store.AppendWithTurnUsage(stale, ChatMessage.Assistant("stale reply"), 0, next);
+        Assert.Equal(first, store.Load(workspace, source.Header.Id)!.LatestTurnUsage);
+        store.ReplaceHistory(full, full.Messages.ToArray());
+        Assert.Null(store.Load(workspace, full.Header.Id)!.LatestTurnUsage);
+        store.Truncate(workspace, prefix.Header.Id, keepMessageCount: 0);
+        Assert.Null(store.Load(workspace, prefix.Header.Id)!.LatestTurnUsage);
     }
 
     private static List<UsageRecordedEvent> DrainUsage(System.Threading.Channels.ChannelReader<RuntimeEvent> reader)

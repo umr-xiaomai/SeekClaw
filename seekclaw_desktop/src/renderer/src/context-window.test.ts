@@ -59,6 +59,33 @@ describe('Composer context metrics', () => {
     expect(view.turn?.cacheCreationInputTokens).toBeUndefined()
   })
 
+  it('separates a restored turn from a pending live request and shows elapsed-only samples', () => {
+    const owner = thread()
+    const saved = { totalInputTokens: 1200, outputTokens: 80, cachedInputTokens: 0, elapsedMs: 2400 }
+    expect(beginThreadSessionReload(owner)(history({ contextUsage: snapshot, turnUsage: saved }))).toBe(true)
+    expect(buildContextWindowView(owner, modelRef)).toMatchObject({
+      turnScope: 'recent', turnTotalTokens: 1280, cacheHitPercent: 0, speedUsesTotalRequestTime: true
+    })
+    const superseded = beginThreadSessionReload(owner)
+    owner.running = true
+    expect(buildContextWindowView(owner, modelRef)).toMatchObject({ turnScope: 'current', turn: undefined })
+    owner.requestId = 8
+    // Generic counters can contain a synthetic zero. Only explicit request fields count here.
+    accumulateTurnUsage(owner, 8, { inputTokens: 0, outputTokens: 0, requestUsage: { step: 1, elapsedMs: 33 } })
+    accumulateTurnUsage(owner, 8, { requestUsage: { step: 1, elapsedMs: 33 } })
+    accumulateTurnUsage(owner, 8, { requestUsage: { step: 2, totalInputTokens: 90, outputTokens: 2, elapsedMs: 67 } })
+    expect(buildContextWindowView(owner, modelRef)).toMatchObject({
+      turnScope: 'current', turn: { elapsedMs: 100 }, turnTotalTokens: undefined, tokensPerSecond: undefined
+    })
+    expect(owner.turnUsage?.metrics).toEqual({ elapsedMs: 100 })
+    owner.running = false
+    expect(superseded(history({ turnUsage: saved }))).toBe(false)
+    expect(beginThreadSessionReload(owner)(history({ contextUsage: snapshot, turnUsage: null }))).toBe(true)
+    expect(buildContextWindowView(owner, modelRef)).toMatchObject({
+      turnScope: 'recent', turn: undefined, usedTokens: snapshot.usedTokens, sessionTotalTokens: 129_731
+    })
+  })
+
   it('shows the actual fallback window and clears it after selecting even that same fallback model explicitly', () => {
     const actual = 'backup/fallback'
     const contextUsage = { ...snapshot, modelRef: actual, boundModelRef: modelRef, contextWindow: 96_000 }

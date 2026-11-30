@@ -97,7 +97,7 @@ public sealed partial class Agent
         TurnContextState state, ContextCompactionTurn turn, ReasoningLevel reasoningSelection,
         bool requiresVision, bool allowTools, bool includeGoalTool, bool includeAskUser,
         Func<string, string>? supplementPrompt, CancellationToken ct, ModelInfo? pinnedModel,
-        IReadOnlySet<ChatMessage> turnInstructions)
+        IReadOnlySet<ChatMessage> turnInstructions, bool excludeFromTurnUsage = false)
     {
         var boundModelRef = session.Header.ModelRef ?? pinnedModel?.Ref ?? activeModel.Ref;
         CandidateRequest? candidate = null;
@@ -136,6 +136,7 @@ public sealed partial class Agent
             return subAgentScope is { Depth: > 0 } ? prepared.Request : prepared.Request with
             {
                 MainContext = (turn.Step ?? 0, boundModelRef, prepared.Estimate),
+                ExcludeFromTurnUsage = excludeFromTurnUsage,
             };
         }
 

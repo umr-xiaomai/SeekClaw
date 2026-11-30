@@ -286,11 +286,11 @@ public sealed class ContextRequestBudgetTests
         await WithCompactionRuntime(async (runtime, workspace, client, provider, model, session) =>
         {
             runtime.ConfigStore.Config.Agent.EnableContextCompaction = false;
-            runtime.Sessions.Append(session, ChatMessage.User("Old question"));
+            runtime.Sessions.Append(session, ChatMessage.User(""));
             runtime.Sessions.Append(session, Caller("old", "read_file", "{}"));
             var old = ChatMessage.ToolResult("old", "read_file", new string('x', 36_000), true);
             runtime.Sessions.Append(session, old);
-            runtime.Sessions.Append(session, ChatMessage.Assistant("Old round complete."));
+            runtime.Sessions.Append(session, ChatMessage.Assistant(""));
             runtime.Sessions.Append(session, ChatMessage.User("Recent question"));
             runtime.Sessions.Append(session, ChatMessage.Assistant(new string('r', 11_000)));
             runtime.Sessions.Append(session, ChatMessage.User("Latest question"));
@@ -347,11 +347,14 @@ public sealed class ContextRequestBudgetTests
                 source.TranscriptIndices, CancellationToken.None);
 
             Assert.Single(prepared.NewFolds);
-            Assert.Equal("old", prepared.Request.Messages[2].ToolCallId);
-            Assert.Equal(transcript.Skip(4), prepared.Request.Messages.Skip(4));
-            Assert.Same(recent, prepared.Request.Messages[6]);
+            var foldedProjection = manual ? Assert.Single(client.Requests).Messages : prepared.Request.Messages;
+            Assert.True(ContextToolResultFolding.IsFoldedPlaceholder(
+                Assert.Single(foldedProjection, message => message.ToolCallId == "old")));
+            Assert.Equal(manual, prepared.CheckpointSaved);
+            Assert.Equal(transcript.Skip(4), prepared.Request.Messages.Skip(manual ? 1 : 4));
+            Assert.Same(recent, Assert.Single(prepared.Request.Messages, message => message.ToolCallId == "recent"));
             Assert.Same(old, session.Messages[2]);
-            Assert.Empty(client.Requests);
+            if (!manual) Assert.Empty(client.Requests);
         });
     }
 
@@ -590,11 +593,14 @@ public sealed class ContextRequestBudgetTests
                 Assert.True(prepared.CanSend);
                 Assert.Single(prepared.NewFolds);
                 Assert.True(prepared.Estimate.EstimatedInputTokens > prepared.Estimate.TargetLine);
-                Assert.False(prepared.CheckpointSaved);
+                Assert.True(prepared.CheckpointSaved);
+                Assert.Equal(recentStart, loaded.ContextCheckpoint?.CoveredMessageCount);
                 Assert.Equal(loaded.Messages.Skip(recentStart).Select(message => message.Text),
-                    prepared.Request.Messages.Skip(recentStart).Select(message => message.Text));
+                    prepared.Request.Messages.Skip(1).Select(message => message.Text));
             }
-            Assert.Equal(requestsBeforeCompaction, client.Requests.Count);
+            Assert.Equal(2, client.Requests.Count - requestsBeforeCompaction);
+            Assert.All(client.Requests.Skip(requestsBeforeCompaction), request =>
+                Assert.DoesNotContain(request.Messages, message => message.Text.StartsWith("Real ", StringComparison.Ordinal)));
         });
     }
 

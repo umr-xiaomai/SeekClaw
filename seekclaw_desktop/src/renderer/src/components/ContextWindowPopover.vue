@@ -43,16 +43,17 @@ const occupied = computed(() => {
   const window = capacity === undefined ? '' : ` / ${tokens(capacity)}`
   return `${estimated ? '约 ' : ''}${tokens(usedTokens)}${window} tokens`
 })
+const turnLabel = computed(() => props.context.turnScope === 'current' ? '本轮' : '最近一轮')
 const breakdown = computed(() => {
   const usage = props.context.turn
-  return [
-    ['输入', tokens(usage?.inputTokens)],
-    ['输出', tokens(usage?.outputTokens)],
-    ['缓存读取', tokens(usage?.cachedInputTokens)],
-    ['缓存命中率', percent(props.context.cacheHitPercent)],
-    ['缓存写入', tokens(usage?.cacheCreationInputTokens)],
-    ['推理', tokens(usage?.reasoningTokens)]
+  const counts: [string, number | undefined][] = [
+    ['输入', usage?.totalInputTokens ?? usage?.inputTokens], ['输出', usage?.outputTokens],
+    ['缓存读取', usage?.cachedInputTokens], ['缓存写入', usage?.cacheCreationInputTokens], ['推理', usage?.reasoningTokens]
   ]
+  const available = counts.flatMap(([label, value]): [string, string][] =>
+    value === undefined ? [] : [[label, tokens(value)]])
+  if (props.context.cacheHitPercent !== undefined) available.push(['缓存命中率', percent(props.context.cacheHitPercent)])
+  return available
 })
 const toolContext = computed(() => {
   const tools = props.context.toolContext
@@ -160,21 +161,22 @@ onBeforeUnmount(detach)
           <div><dt>上下文已占用</dt><dd>{{ occupied }}</dd></div>
         </dl>
         <dl class="context-window-group">
-          <div><dt>本轮 token 合计</dt><dd>{{ tokens(context.turnTotalTokens) }}</dd></div>
-          <div><dt>会话累计 tokens</dt><dd>{{ tokens(context.sessionTotalTokens) }}</dd></div>
-          <div>
-            <dt :title="context.speedUsesTotalRequestTime ? '按完整模型请求耗时计算，包含等待时间' : undefined">平均输出速率</dt>
-            <dd>{{ context.tokensPerSecond === undefined ? unavailable : `${percentFormatter.format(context.tokensPerSecond)} tokens/s` }}</dd>
-          </div>
-          <div><dt>本轮模型请求耗时</dt><dd>{{ duration(context.turn?.elapsedMs) }}</dd></div>
-        </dl>
-        <dl class="context-window-group">
           <div class="context-window-breakdown-row">
-            <dt>本轮模型用量</dt>
-            <dd class="context-window-breakdown">
+            <dt>{{ turnLabel }}模型用量</dt>
+            <dd v-if="breakdown.length" class="context-window-breakdown">
               <span v-for="[label, value] in breakdown" :key="label">{{ label }} <strong>{{ value }}</strong></span>
             </dd>
+            <dd v-else>{{ context.turn ? '模型未提供 token 用量' : context.turnScope === 'current' ? '等待模型请求完成' : '暂无用量记录' }}</dd>
           </div>
+          <div v-if="context.turnTotalTokens !== undefined"><dt>{{ turnLabel }} token 合计</dt><dd>{{ tokens(context.turnTotalTokens) }}</dd></div>
+          <div v-if="context.tokensPerSecond !== undefined">
+            <dt :title="context.speedUsesTotalRequestTime ? '按完整模型请求耗时计算，包含等待时间' : undefined">平均输出速率</dt>
+            <dd>{{ percentFormatter.format(context.tokensPerSecond) }} tokens/s</dd>
+          </div>
+          <div v-if="context.turn?.elapsedMs !== undefined"><dt>{{ turnLabel }}模型请求耗时</dt><dd>{{ duration(context.turn.elapsedMs) }}</dd></div>
+        </dl>
+        <dl class="context-window-group">
+          <div v-if="context.sessionTotalTokens !== undefined"><dt>会话累计 tokens</dt><dd>{{ tokens(context.sessionTotalTokens) }}</dd></div>
           <div><dt>最近一次工具上下文</dt><dd>{{ toolContext }}</dd></div>
         </dl>
       </section>

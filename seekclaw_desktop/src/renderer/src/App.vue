@@ -56,6 +56,8 @@ import EditMessageDialog from './components/EditMessageDialog.vue'
 import GitWorkspacePanel from './components/GitWorkspacePanel.vue'
 import { createToolDiffPreview, type ToolDiffPreview } from './conversation-diffs'
 import ConversationTimeline from './components/ConversationTimeline.vue'
+import ConversationCompactionNotice from './components/ConversationCompactionNotice.vue'
+import { saveTaskDraft } from './composer-drafts'
 import { extractConversationTurns, type ConversationTurn } from './components/conversation-turns'
 
 import ProjectPropertiesDialog from './components/ProjectPropertiesDialog.vue'
@@ -419,6 +421,7 @@ const modelCatalog = ref<RuntimeModelCatalogItem[]>([])
 const defaultModel = ref('')
 const savingDefaultModel = ref(false)
 const pendingModelChanges = reactive(new Set<string>())
+const sessionTruncations = reactive(new Set<string>())
 const modelChangeCompletions = new Map<string, Promise<void>>()
 let defaultModelChangeCompletion: Promise<void> | undefined
 const preparingSessions = new Map<string, Promise<string>>()
@@ -564,7 +567,7 @@ const projectPropertiesModel = computed(() => {
 })
 const composerContextWindow = computed(() => activeThread.value && activeModel.value
   ? buildContextWindowView(activeThread.value, activeModel.value,
-      findContextWindowCapacity(modelCatalog.value, activeModel.value))
+    findContextWindowCapacity(modelCatalog.value, activeModel.value))
   : undefined)
 function reasoningLevelsFor(modelRef: string): ReasoningLevel[] {
   return supportedReasoningLevels(modelCatalog.value.find((model) => model.ref === modelRef)?.reasoning)
@@ -1386,7 +1389,7 @@ async function runReconnectCycle(): Promise<boolean> {
       { onAttempt: (attempt) => { reconnectAttempt.value = attempt } })
     daemonState.value = state
     if (state.connected) {
-        await loadRuntimeState()
+      await loadRuntimeState()
       return true
     }
     await window.seekclaw.exitApp()
@@ -1640,7 +1643,7 @@ const editMessageDialogOpen = ref(false)
 function onEditUserMessage(message: ChatMessage): void {
   const thread = activeThread.value
   if (!thread || thread.archived) return
-  if (thread.running || thread.queueDraining) {
+  if (thread.running || thread.queueDraining || pendingManualCompaction(thread.id)) {
     void window.seekclaw?.notify?.('无法编辑', '当前回合正在执行，请先等待或停止生成后再进行编辑。')
     return
   }
@@ -1667,6 +1670,40 @@ function onEditUserMessage(message: ChatMessage): void {
   editMessageModifiedFiles.value = Array.from(filesSet)
   editMessagePatches.value = patches
   editMessageDialogOpen.value = true
+}
+
+async function truncateConversation(thread: ThreadItem, messageId: string): Promise<boolean> {
+  if (thread.running || thread.queueDraining || thread.archived || pendingManualCompaction(thread.id)
+    || sessionTruncations.has(thread.id)) return false
+  const promptIndex = thread.messages.findIndex((message) => message.id === messageId)
+  if (promptIndex < 0) return false
+  const project = projects.value.find((item) => item.id === thread.projectId)
+  const sessionId = thread.sessionId
+  sessionTruncations.add(thread.id)
+  try {
+    if (sessionId) {
+      const keepCount = thread.messages[promptIndex]!.transcriptIndex ?? promptIndex
+      await window.seekclaw.daemon.request('session.truncate', { ...sessionScope(thread, project), id: sessionId, keepCount })
+      if (thread.sessionId !== sessionId) return false
+      thread.contextUsage = undefined
+      thread.turnUsage = undefined
+    }
+    thread.messages = thread.messages.slice(0, promptIndex)
+    thread.phase = undefined
+    thread.assistantId = undefined
+    if (sessionId) {
+      // Start after removing the old tail and snapshots. The reload guard
+      // rejects responses superseded by a new turn, model, or session.
+      void reloadThreadSession(thread, project)
+      if (thread === activeThread.value) void refreshActiveGoal(thread)
+    }
+    return true
+  } catch (error) {
+    console.error('Failed to truncate session:', error)
+    return false
+  } finally {
+    sessionTruncations.delete(thread.id)
+  }
 }
 
 async function handleEditConfirm(revertFiles: boolean): Promise<void> {
@@ -1707,28 +1744,12 @@ async function handleEditConfirm(revertFiles: boolean): Promise<void> {
     }
   }
 
-  // Step 2: Truncate backend session in SQLite
-  const keepCount = thread.messages[promptIndex]!.transcriptIndex ?? promptIndex
-
-  if (thread.sessionId) {
-    try {
-      await window.seekclaw.daemon.request('session.truncate', {
-        id: thread.sessionId,
-        ...sessionScope(thread, project),
-        keepCount
-      })
-      if (thread === activeThread.value) void refreshActiveGoal(thread)
-    } catch (err) {
-      console.error('Failed to truncate session:', err)
-    }
+  if (!await truncateConversation(thread, message.id)) return
+  if (thread !== activeThread.value) {
+    saveTaskDraft(thread.id, message.content || '', message.images ?? [], message.files ?? [])
+    return
   }
 
-  // Step 3: Truncate frontend messages
-  thread.messages = thread.messages.slice(0, promptIndex)
-  thread.phase = undefined
-  thread.assistantId = undefined
-
-  // Step 4: Populate Composer and focus
   if (typeof composer.value?.populate === 'function') {
     composer.value.populate(message.content || '', message.images, message.files)
   } else {
@@ -1915,7 +1936,7 @@ function continueAssistant(): void {
 
 async function regenerateMessage(message: ChatMessage): Promise<void> {
   const thread = activeThread.value
-  if (!thread || thread.running || thread.archived || !thread.sessionId) return
+  if (!thread || thread.running || thread.archived || !thread.sessionId || pendingManualCompaction(thread.id)) return
   const index = thread.messages.findIndex((item) => item.id === message.id)
   if (index < 0) return
   // Locate the originating user prompt so retrying replaces only its response cleanly without duplicating the prompt.
@@ -1929,27 +1950,16 @@ async function regenerateMessage(message: ChatMessage): Promise<void> {
   }
   if (promptIndex < 0) return
   const promptMessage = thread.messages[promptIndex]!
-  const keepCount = promptMessage.transcriptIndex ?? promptIndex
-  const project = projects.value.find((item) => item.id === thread.projectId)
-  try {
-    await window.seekclaw.daemon.request('session.truncate', {
-      id: thread.sessionId,
-      ...sessionScope(thread, project),
-      keepCount
-    })
-  } catch {
-    return
-  }
-  thread.messages = thread.messages.slice(0, promptIndex)
-  thread.phase = undefined
-  if (thread === activeThread.value) void refreshActiveGoal(thread)
-  await sendMessage(promptMessage.content, promptMessage.images ?? [], promptMessage.files)
+  if (!await truncateConversation(thread, promptMessage.id)) return
+  composer.value?.clearDraft(thread.id)
+  await runMessageTurn(thread, promptMessage.content, promptMessage.images ?? [], promptMessage.files)
 }
 
 async function sendMessage(content: string, images: ImageAttachment[], files?: FileAttachment[]): Promise<void> {
   const thread = activeThread.value
   const project = thread ? projects.value.find((item) => item.id === thread.projectId) : undefined
-  if (!thread || (thread.projectId && !project) || thread.archived || activeQuestion.value) return
+  if (!thread || (thread.projectId && !project) || thread.archived || activeQuestion.value
+    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   if (!content.trim() && images.length === 0 && (!files || files.length === 0)) return
   if (thread.running || thread.queueDraining) {
     thread.queuedMessages ??= []
@@ -2123,12 +2133,14 @@ async function handleApprovalRequest(event: DaemonMessage): Promise<void> {
 }
 
 function scheduleQueuedDrain(thread: ThreadItem): void {
-  if (!thread.running && !thread.queueDraining && !thread.archived && !pendingModelChanges.has(thread.id) && thread.queuedMessages?.length)
+  if (!thread.running && !thread.queueDraining && !thread.archived && !pendingModelChanges.has(thread.id)
+    && !sessionTruncations.has(thread.id) && !pendingManualCompaction(thread.id) && thread.queuedMessages?.length)
     void drainQueuedMessages(thread)
 }
 
 async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
-  if (thread.running || thread.queueDraining || thread.archived || pendingModelChanges.has(thread.id)) return
+  if (thread.running || thread.queueDraining || thread.archived || pendingModelChanges.has(thread.id)
+    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   const next = thread.queuedMessages?.shift()
   if (!next) return
   thread.queueDraining = true
@@ -2218,10 +2230,8 @@ async function runMessageTurn(
 
   const project = projects.value.find((item) => item.id === thread.projectId)
   if ((thread.projectId && !project) || thread.archived || thread.running
-    || (resumeGoal && !thread.sessionId)) return
+    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || (resumeGoal && !thread.sessionId)) return
   thread.contextBudgetNotice = undefined
-  const manualStatus = compactionStatus.get(thread.id)?.status
-  if (manualStatus !== 'running' && manualStatus !== 'cancelling') compactionStatus.delete(thread.id)
   const { modelRef, reasoningLevel } = modelSettingsFor(thread)
   thread.reasoningLevel = reasoningLevel
   if (!thread.sessionId) thread.modelRef = modelRef
@@ -2620,6 +2630,11 @@ function handleDaemonMessage(event: DaemonMessage): void {
   handleDaemonEvent(event)
 }
 
+function stopComposerWork(): void {
+  if (activeManualCompaction.value) void cancelActiveCompaction()
+  else void stopTurn()
+}
+
 async function stopTurn(): Promise<void> {
   const thread = activeThread.value
   if (!thread?.running) return
@@ -2651,9 +2666,11 @@ async function changeNetwork(enabled: boolean): Promise<void> {
 
 async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningLevel): Promise<void> {
   const thread = activeThread.value
-  if (!thread || thread.archived || thread.running || !modelRef || conversationLoading.value || composerModelChangePending.value) return
+  if (!thread || thread.archived || thread.running || !modelRef || conversationLoading.value
+    || composerModelChangePending.value || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   await preparingSessions.get(thread.id)?.catch(() => undefined)
-  if (thread !== activeThread.value || thread.archived || thread.running || conversationLoading.value || composerModelChangePending.value) return
+  if (thread !== activeThread.value || thread.archived || thread.running || conversationLoading.value
+    || composerModelChangePending.value || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
   const changesModel = modelRef !== (thread.modelRef ?? defaultModel.value)
   if (!changesModel && (reasoningLevel === undefined || reasoningLevel === reasoningForThread(thread, modelRef))) return
   const project = projects.value.find((item) => item.id === thread.projectId)
@@ -2727,33 +2744,88 @@ function changeReasoningLevel(level: ReasoningLevel): Promise<void> {
 
 type CompactionResultStatus = 'busy' | 'cancelled' | 'noop' | 'compacted' | 'failed'
 type CompactionStatus = CompactionResultStatus | 'running' | 'cancelling'
-const compactionStatus = reactive(new Map<string, { status: CompactionStatus; message: string }>())
-const activeCompactionStatus = computed(() => {
+interface ManualCompaction {
+  id: string
+  afterTurnId?: string
+  turnCount: number
+  status: CompactionStatus
+  message: string
+  detail?: string
+}
+
+// UI entries are scoped to the task and anchored beside real turns. They never
+// enter the message array or the runtime's persisted transcript.
+const manualCompactions = reactive(new Map<string, ManualCompaction[]>())
+const activeManualCompactions = computed(() => manualCompactions.get(activeThreadId.value) ?? [])
+function pendingManualCompaction(threadId: string): ManualCompaction | undefined {
+  const row = manualCompactions.get(threadId)?.at(-1)
+  return row?.status === 'running' || row?.status === 'cancelling' ? row : undefined
+}
+const activeManualCompaction = computed(() => pendingManualCompaction(activeThreadId.value))
+const automaticCompaction = computed<'running' | 'resuming' | undefined>(() => {
   const thread = activeThread.value
-  if (!thread) return undefined
-  const manualStatus = compactionStatus.get(thread.id)
-  if (manualStatus) return manualStatus
-  if (thread.contextBudgetNotice) return { status: 'notice', message: thread.contextBudgetNotice }
+  if (!thread?.running || (thread.phase !== '压缩记忆' && thread.phase !== '正在压缩并重试')) return
+  // Overflow recovery retains its phase until model output resumes. The
+  // compaction itself is complete as soon as the workflow emits its marker.
+  const assistant = thread.messages.findLast((message) => message.id === thread.assistantId)
+  return assistant?.contextCompacted ? 'resuming' : 'running'
+})
+const hiddenCompactionFooterId = computed(() => {
+  if (!activeManualCompaction.value && automaticCompaction.value !== 'running') return
+  return conversationItems.value.findLast(({ message, showFooter }) => message.role === 'assistant' && showFooter)?.message.id
+})
+const composerCompactionStop = computed(() => {
+  if (activeManualCompaction.value) return activeManualCompaction.value.status === 'cancelling' ? 'cancelling' : 'manual'
+  if (automaticCompaction.value) return 'automatic'
+})
+
+const compactionsByTurn = computed(() => {
+  const rows = new Map<string | undefined, ManualCompaction[]>()
+  const turns = conversationTurns.value
+  const turnIds = new Set(turns.map((turn) => turn.id))
+  for (const row of activeManualCompactions.value) {
+    // Reloaded transcripts may replace local message IDs. Preserve position by
+    // ordinal when the original turn no longer has the same ID.
+    const anchor = row.afterTurnId && turnIds.has(row.afterTurnId) ? row.afterTurnId
+      : turns[Math.min(row.turnCount, turns.length) - 1]?.id
+    const entries = rows.get(anchor)
+    if (entries) entries.push(row)
+    else rows.set(anchor, [row])
+  }
+  return rows
 })
 const compactionMessages: Record<CompactionResultStatus, string> = {
-  busy: '会话正在运行，请在本轮结束后压缩。',
-  cancelled: '已取消上下文压缩。',
-  noop: '当前没有需要压缩的历史。',
-  compacted: '上下文已压缩。',
-  failed: '上下文压缩失败。'
+  busy: '会话正在运行，请在本轮结束后压缩',
+  cancelled: '已取消上下文压缩',
+  noop: '当前没有需要压缩的历史',
+  compacted: '上下文已压缩',
+  failed: '上下文压缩失败'
+}
+
+function addManualCompaction(thread: ThreadItem, status: 'running' | 'busy' | 'noop'): ManualCompaction {
+  const row = reactive<ManualCompaction>({
+    id: makeId(),
+    afterTurnId: conversationTurns.value.at(-1)?.id,
+    turnCount: conversationTurns.value.length,
+    status,
+    message: status === 'running' ? '正在压缩上下文' : compactionMessages[status]
+  })
+  const entries = manualCompactions.get(thread.id)
+  if (entries) entries.push(row)
+  else manualCompactions.set(thread.id, [row])
+  return row
 }
 
 async function compactActiveSession(): Promise<void> {
   const thread = activeThread.value
-  if (!thread || thread.archived) return
-  const current = compactionStatus.get(thread.id)?.status
-  if (current === 'running' || current === 'cancelling') return
-  if (thread.running) {
-    compactionStatus.set(thread.id, { status: 'busy', message: compactionMessages.busy })
+  if (!thread || thread.archived || conversationLoading.value || composerModelChangePending.value
+    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || automaticCompaction.value) return
+  if (thread.running || thread.queueDraining) {
+    addManualCompaction(thread, 'busy')
     return
   }
   if (!thread.sessionId) {
-    compactionStatus.set(thread.id, { status: 'noop', message: compactionMessages.noop })
+    addManualCompaction(thread, 'noop')
     return
   }
   const project = projects.value.find(item => item.id === thread.projectId)
@@ -2762,10 +2834,10 @@ async function compactActiveSession(): Promise<void> {
   const contextModel = thread.modelRef ?? defaultModel.value
   const previousSnapshot = thread.contextUsage
   const previousTurn = thread.turnUsage
-  compactionStatus.set(thread.id, { status: 'running', message: '正在压缩上下文…' })
+  const row = addManualCompaction(thread, 'running')
   try {
     const response = await window.seekclaw.daemon.request('session.compact', {
-      ...sessionScope(thread, project), id: thread.sessionId
+      ...sessionScope(thread, project), id: sessionId
     }, { timeoutMs: 10 * 60_000 })
     const result = JSON.parse(response.data) as { status: CompactionResultStatus; detail?: string; contextUsage?: unknown }
     if ((result.status === 'compacted' || result.status === 'noop') && thread.hasStarted !== false && !thread.running
@@ -2776,31 +2848,41 @@ async function compactActiveSession(): Promise<void> {
     }
     const message = compactionMessages[result.status]
     if (!message) throw new Error('Runtime 返回了未知的压缩状态')
-    compactionStatus.set(thread.id, {
-      status: result.status,
-      message: result.detail && result.detail !== message ? `${message} ${result.detail}` : message
-    })
+    row.status = result.status
+    row.message = message
+    const detail = result.detail?.trim()
+    row.detail = detail && detail.replace(/。$/, '') !== message.replace(/。$/, '') ? detail : undefined
   } catch (error) {
-    compactionStatus.set(thread.id, { status: 'failed', message: `${compactionMessages.failed} ${error instanceof Error ? error.message : String(error)}` })
+    row.status = 'failed'
+    row.message = compactionMessages.failed
+    row.detail = error instanceof Error ? error.message : String(error)
+  } finally {
+    scheduleQueuedDrain(thread)
   }
 }
 
 async function cancelActiveCompaction(): Promise<void> {
   const thread = activeThread.value
-  if (!thread?.sessionId || compactionStatus.get(thread.id)?.status !== 'running') return
+  const row = activeManualCompaction.value
+  if (!thread?.sessionId || row?.status !== 'running') return
   const project = projects.value.find(item => item.id === thread.projectId)
   if (thread.projectId && !project) return
-  compactionStatus.set(thread.id, { status: 'cancelling', message: '正在取消压缩…' })
+  row.status = 'cancelling'
+  row.message = '正在取消压缩…'
   try {
     const response = await window.seekclaw.daemon.request('session.compact', {
       ...sessionScope(thread, project), id: thread.sessionId, cancel: true
     })
     const result = JSON.parse(response.data) as { status: string }
-    if (result.status !== 'cancelling' && compactionStatus.get(thread.id)?.status === 'cancelling')
-      compactionStatus.set(thread.id, { status: 'running', message: '正在等待压缩结果…' })
+    if (result.status !== 'cancelling' && row.status === 'cancelling') {
+      row.status = 'running'
+      row.message = '正在等待压缩结果…'
+    }
   } catch {
-    if (compactionStatus.get(thread.id)?.status === 'cancelling')
-      compactionStatus.set(thread.id, { status: 'running', message: '未能取消，压缩仍在进行。' })
+    if (row.status === 'cancelling') {
+      row.status = 'running'
+      row.message = '未能取消，压缩仍在进行。'
+    }
   }
 }
 
@@ -3195,6 +3277,7 @@ watch(theme, applyTheme)
               :projects-ready="projectsReady"
               :threads="threads"
               :active-thread-id="activeThreadId"
+              :is-manually-compacting="threadId => Boolean(pendingManualCompaction(threadId))"
               :width="effectiveSidebarWidth"
               @new-task="newTask"
               @open-workspace="openWorkspace"
@@ -3295,7 +3378,13 @@ watch(theme, applyTheme)
             <div v-else-if="activeThread && activeThread.messages.length > 0" ref="conversationContent" class="conversation-content">
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.topPad}px` }" />
               <div v-for="turn in virtualWindow.items" :key="turnViewKey(turn.id)" v-measure="turnViewKey(turn.id)" class="virtual-message">
+                <template v-if="turn.id === conversationTurns[0]?.id">
+                  <ConversationCompactionNotice v-for="row in compactionsByTurn.get(undefined)" :key="row.id"
+                    :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
+                    data-compaction-source="manual" />
+                </template>
                 <ConversationProcess :turn="turn" :image-sources="activeImageSources"
+                  :context-compaction="automaticCompaction" :hidden-footer-message-id="hiddenCompactionFooterId"
                   :session-id="activeThread.sessionId" :workspace="activeProject?.path"
                   :phase="activeThread.phase" :awaiting-user="Boolean(activeQuestion || activePendingApproval)"
                   :approval-call-ids="approvalCallIds" :active-approval-call-id="activePendingApproval?.callId"
@@ -3308,8 +3397,12 @@ watch(theme, applyTheme)
                   @open-browser-result="openBrowserResult"
                   @open-diff-preview="openDiffPreview"
                   @open-diff="openToolDiff" @branch="branchFromMessage" @retry="regenerateMessage" @edit="onEditUserMessage" />
+                <ConversationCompactionNotice v-for="row in compactionsByTurn.get(turn.id)" :key="row.id"
+                  :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
+                  data-compaction-source="manual" />
               </div>
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.bottomPad}px` }" />
+              <ConversationCompactionNotice v-if="activeThread.contextBudgetNotice" :message="activeThread.contextBudgetNotice" />
             </div>
             <div v-else-if="activeThread" class="empty-state home-welcome">
               <h1>今天从哪里开始？</h1>
@@ -3340,6 +3433,12 @@ watch(theme, applyTheme)
               <button class="secondary-button empty-state-action" @click="newTask(selectedProjectId || undefined)">
                 新建任务
               </button>
+            </div>
+            <div v-if="activeThread && !activeThread.messages.length && !conversationLoading && !conversationLoadError
+              && activeManualCompactions.length" ref="conversationContent" class="conversation-content empty-compaction">
+              <ConversationCompactionNotice v-for="row in activeManualCompactions" :key="row.id"
+                :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
+                data-compaction-source="manual" />
             </div>
           </section>
 
@@ -3437,18 +3536,18 @@ watch(theme, applyTheme)
               @cancel="stopTurn"
             />
             <Composer ref="composer" :busy="busy" :obscured="Boolean(activeQuestion)"
-              :disabled="!activeThread || activeThread.archived || conversationLoading"
+              :disabled="!activeThread || activeThread.archived || conversationLoading || sessionTruncations.has(activeThread.id)"
               :model-change-pending="composerModelChangePending"
-              :disabled-placeholder="!activeThread ? '请选择或新建一个任务开始对话' : conversationLoading ? '正在加载会话…' : '恢复任务后可继续对话'"
+              :disabled-placeholder="!activeThread ? '请选择或新建一个任务开始对话' : conversationLoading ? '正在加载会话…' : sessionTruncations.has(activeThread.id) ? '正在更新对话…' : '恢复任务后可继续对话'"
               :workspace-path="activeThread?.executionWorkspace || activeProject?.path"
               :has-active-session="Boolean(activeThread?.sessionId)"
-              :compact-status="activeCompactionStatus" @cancel-compact="cancelActiveCompaction"
+              :compaction-stop="composerCompactionStop"
               :model="activeModel" :context-window="composerContextWindow"
               :models="composerModels" :model-labels="composerModelLabels" :mode="mode" :task-id="activeThread?.id" :supports-images="activeModelSupportsImages"
               :reasoning-level="activeReasoningLevel" :reasoning-levels="activeModelReasoningLevels"
               :default-reasoning-level="activeDefaultReasoningLevel"
               :network-enabled="activeThread?.networkEnabled ?? true"
-              :optimize-prompt="optimizePrompt" @send="sendMessage" @stop="stopTurn" @change-model="changeModel"
+              :optimize-prompt="optimizePrompt" @send="sendMessage" @stop="stopComposerWork" @change-model="changeModel"
               @change-mode="changeMode" @change-reasoning-level="changeReasoningLevel"
               @change-network="changeNetwork" @command="handleComposerCommand">
               <template v-if="showComposerProjectSelector" #context>
@@ -3617,3 +3716,21 @@ watch(theme, applyTheme)
     <ConfirmDialog />
   </div>
 </template>
+
+<style scoped>
+.conversation-scroll:has(> .empty-compaction) {
+  display: flex;
+  flex-direction: column;
+}
+
+.conversation-scroll:has(> .empty-compaction)>.home-welcome {
+  flex: 1 0 auto;
+  min-height: 0;
+}
+
+.conversation-content.empty-compaction {
+  flex: none;
+  min-height: 0;
+  padding-top: 0;
+}
+</style>

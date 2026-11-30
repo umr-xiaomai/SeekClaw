@@ -119,6 +119,7 @@ public sealed record LlmRequest
     public string? Purpose { get; init; }
     internal bool SingleSend { get; init; }
     internal (int Step, string BoundModelRef, ContextRequestEstimate Estimate)? MainContext { get; init; }
+    internal bool ExcludeFromTurnUsage { get; init; }
 }
 
 // ---------------------------------------------------------------- stream events
@@ -148,6 +149,7 @@ public sealed record LlmCompletion
     public string FinishReason { get; init; } = "";
     public string? ErrorMessage { get; init; }
     internal ContextUsage? ContextUsage { get; init; }
+    internal MainRequestUsage? RequestUsage { get; init; }
     internal bool CanCaptureContextUsage => ErrorMessage is null && FinishReason is not ("error" or "cancelled" or "incomplete");
 }
 

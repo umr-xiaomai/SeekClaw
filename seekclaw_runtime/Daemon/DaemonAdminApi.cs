@@ -1204,6 +1204,8 @@ internal sealed partial class DaemonAdminApi(
             ["reasoningLevel"] = session.Header.ReasoningLevel.ToWireValue(),
             ["networkEnabled"] = session.Header.NetworkEnabled,
             ["contextUsage"] = DaemonServer.ContextUsageJson(runtime.Sessions.ReadModelContext(session).ContextUsage),
+            ["turnUsage"] = session.LatestTurnUsage is { } turnUsage
+                ? JsonSerializer.SerializeToNode(turnUsage, SeekClawJsonContext.Compact.SessionTurnUsage) : null,
             ["llmRounds"] = session.Header.LlmRounds,
             ["executionSteps"] = session.Header.ExecutionSteps,
             ["inputTokens"] = session.Header.InputTokens,

@@ -1784,6 +1784,8 @@ public sealed class DaemonServer : IAsyncDisposable
             details["contextUsage"] = ContextUsageJson(contextUsage);
         if (usage.RequestUsage is { } requestUsage)
             details["requestUsage"] = JsonSerializer.SerializeToNode(requestUsage, SeekClawJsonContext.Compact.MainRequestUsage);
+        else if (usage.ContextUsage is not null)
+            details["requestUsage"] = null; // Context-only telemetry, e.g. the auxiliary wrap-up summary.
         return details;
     }
 

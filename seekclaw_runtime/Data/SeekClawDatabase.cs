@@ -91,6 +91,7 @@ public sealed class SeekClawDatabase
             PRAGMA busy_timeout=10000;
 
             DROP TABLE IF EXISTS session_context_checkpoints;
+            DROP TABLE IF EXISTS session_turn_usage;
             DROP TABLE IF EXISTS session_model_context;
             DROP TABLE IF EXISTS messages;
             DROP TABLE IF EXISTS session_goals;
@@ -189,6 +190,18 @@ public sealed class SeekClawDatabase
                 PRIMARY KEY (scope, session_id),
                 FOREIGN KEY (scope, session_id) REFERENCES sessions(scope, id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS session_turn_usage (
+                scope TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                start_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                through_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                usage_json TEXT NOT NULL,
+                PRIMARY KEY (scope, session_id, start_id),
+                FOREIGN KEY (scope, session_id) REFERENCES sessions(scope, id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS ix_session_turn_usage_start ON session_turn_usage(start_id);
+            CREATE INDEX IF NOT EXISTS ix_session_turn_usage_through ON session_turn_usage(through_id);
 
             CREATE TABLE IF NOT EXISTS session_goals (
                 scope TEXT NOT NULL,

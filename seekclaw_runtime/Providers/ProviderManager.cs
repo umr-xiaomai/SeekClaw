@@ -222,10 +222,14 @@ public sealed class ProviderManager(
                                 completion = done.Completion;
                                 if (request.MainContext is { } main && completion.CanCaptureContextUsage)
                                 {
+                                    var reported = completion.Usage.GetReported();
                                     completion = completion with
                                     {
                                         ContextUsage = Agents.ContextRequestBudget.CaptureUsage(model.Ref, request,
-                                            main.Estimate, completion.Usage.GetReported(), main.BoundModelRef),
+                                            main.Estimate, reported, main.BoundModelRef),
+                                        RequestUsage = request.ExcludeFromTurnUsage ? null : new MainRequestUsage(main.Step,
+                                            reported.TotalInputTokens, reported.OutputTokens, reported.CachedInputTokens,
+                                            reported.CacheCreationInputTokens, reported.ReasoningTokens, stopwatch.Elapsed.TotalMilliseconds),
                                     };
                                     evt = new LlmCompleted(completion);
                                 }
@@ -246,7 +250,7 @@ public sealed class ProviderManager(
                     if (failure is null && completion is not null)
                     {
                         Breaker.RecordSuccess(model.Ref);
-                        RecordUsage(model, completion, stopwatch, success: true, step: request.MainContext?.Step);
+                        RecordUsage(model, completion, stopwatch, success: true);
                         yield break;
                     }
 
@@ -608,11 +612,10 @@ public sealed class ProviderManager(
         return null;
     }
 
-    private void RecordUsage(ModelInfo model, LlmCompletion? completion, Stopwatch stopwatch, bool success, int? step = null)
+    private void RecordUsage(ModelInfo model, LlmCompletion? completion, Stopwatch stopwatch, bool success)
     {
         stopwatch.Stop();
         var usage = completion?.Usage ?? new TokenUsage(0, 0);
-        var reported = usage.GetReported();
         var elapsedMs = stopwatch.Elapsed.TotalMilliseconds;
         usageTracker.Record(new UsageEntry
         {
@@ -627,10 +630,7 @@ public sealed class ProviderManager(
             ElapsedMs = elapsedMs,
             Success = success,
             ContextUsage = completion?.ContextUsage,
-            RequestUsage = completion?.ContextUsage is not null && step is { } mainStep
-                ? new MainRequestUsage(mainStep, reported.TotalInputTokens, reported.OutputTokens,
-                    reported.CachedInputTokens, reported.CacheCreationInputTokens, reported.ReasoningTokens, elapsedMs)
-                : null,
+            RequestUsage = completion?.RequestUsage,
         });
     }
 

@@ -10,6 +10,7 @@ export interface ContextWindowView {
   estimated?: boolean
   toolContext?: ContextUsageSnapshot['toolContext']
   turn?: TurnUsageMetrics
+  turnScope: 'current' | 'recent'
   turnTotalTokens?: number
   sessionTotalTokens?: number
   cacheHitPercent?: number
@@ -92,9 +93,7 @@ export function accumulateTurnUsage(thread: ThreadItem, requestId: number, detai
     ? thread.turnUsage : undefined
   if (previousTurn?.steps && (step === undefined || previousTurn.steps.includes(step))) return
 
-  const incoming = readTurnUsage(request ? {
-    ...request, inputTokens: request.totalInputTokens == null ? undefined : details.inputTokens
-  } : details)
+  const incoming = readTurnUsage(request ?? details)
   if (!incoming) return
   const previous = step === undefined || previousTurn?.steps ? previousTurn?.metrics : undefined
   const metrics: TurnUsageMetrics = {}
@@ -127,8 +126,8 @@ export function buildContextWindowView(
   const usedTokens = context?.usedTokens
   const remainingTokens = window !== undefined && usedTokens !== undefined ? Math.max(0, window - usedTokens) : undefined
   const turnUsage = thread?.turnUsage
-  const turn = thread?.running && (turnUsage?.turnToken !== thread.activeTurnToken
-    || (thread.requestId !== undefined && turnUsage?.requestId !== thread.requestId)) ? undefined : turnUsage?.metrics
+  const turn = thread?.running && (thread.requestId === undefined || turnUsage?.requestId !== thread.requestId
+    || turnUsage?.turnToken !== thread.activeTurnToken) ? undefined : turnUsage?.metrics
   const elapsedMs = turn?.outputElapsedMs ?? turn?.elapsedMs
   const stats = thread?.stats
   const sessionTotal = total(stats?.totalInputTokens, stats?.outputTokens)
@@ -146,6 +145,7 @@ export function buildContextWindowView(
     estimated: context?.estimated,
     toolContext: context?.toolContext,
     turn,
+    turnScope: thread?.running ? 'current' : 'recent',
     turnTotalTokens: total(turn?.totalInputTokens, turn?.outputTokens),
     sessionTotalTokens: sessionTotal || undefined,
     cacheHitPercent,
