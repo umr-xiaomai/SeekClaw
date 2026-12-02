@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils, webFrame } from 'electron'
 import { toIpcPayload } from '../shared/ipc.js'
 import type { DaemonMessage, DaemonState, DesktopApi } from '../shared/ipc.js'
+import type { DesktopUpdateState } from '../shared/desktop-update.js'
 
 const createAcpApi = __SEEKCLAW_ENABLE_ACP__
   ? import.meta.glob<() => NonNullable<DesktopApi['acp']>>(
@@ -9,6 +10,16 @@ const createAcpApi = __SEEKCLAW_ENABLE_ACP__
   : undefined
 
 const api: DesktopApi = {
+  desktopUpdate: {
+    status: () => ipcRenderer.invoke('desktop-update:status'),
+    check: () => ipcRenderer.invoke('desktop-update:check'),
+    install: () => ipcRenderer.invoke('desktop-update:install'),
+    onState: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: DesktopUpdateState): void => listener(state)
+      ipcRenderer.on('desktop-update:state', handler)
+      return () => ipcRenderer.removeListener('desktop-update:state', handler)
+    }
+  },
   getAppInfo: () => ipcRenderer.invoke('app:info'),
   selectWorkspace: () => ipcRenderer.invoke('app:select-workspace'),
   selectImages: () => ipcRenderer.invoke('app:select-images'),

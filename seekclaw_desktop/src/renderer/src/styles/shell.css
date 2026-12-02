@@ -4,7 +4,9 @@
   position: relative;
   --app-menu-size: 28px;
   --app-chrome-gutter: 12px;
-  --app-chrome-end: calc(var(--window-caption-end) + var(--app-menu-size) + var(--app-chrome-gutter) + 4px);
+  --app-update-gap: 4px;
+  --app-update-space: 0px;
+  --app-chrome-end: calc(var(--window-caption-end) + var(--app-menu-size) + var(--app-update-space) + var(--app-chrome-gutter) + 4px);
   --sidebar-paint: linear-gradient(180deg, light-dark(#fafafa, #282828), transparent 220px),
     linear-gradient(0deg, light-dark(#f9f9f9, #181818), transparent 160px);
   background: var(--surface);
@@ -18,19 +20,27 @@
   background: var(--surface);
 }
 
+.app-shell:has(> .app-chrome-menu > .app-update-control) {
+  --app-update-space: calc(var(--app-menu-size) + var(--app-update-gap));
+}
+
 .app-chrome-menu,
 :root[data-platform="win32"][data-runtime-mode="desktop"] .app-shell::after {
   position: absolute;
   inset: calc((var(--app-titlebar-height) - var(--app-menu-size)) / 2)
     calc(var(--window-caption-end) + var(--app-chrome-gutter)) auto auto;
-  width: var(--app-menu-size);
+  width: calc(var(--app-menu-size) + var(--app-update-space));
   height: var(--app-menu-size);
 }
 
-.app-chrome-menu { z-index: 30; }
+.app-chrome-menu {
+  z-index: 30;
+  display: flex;
+  gap: var(--app-update-gap);
+}
 
-/* Electron combines drag regions in layout-tree order. Clear the menu's
-   bounds after all shell drag regions, without covering the actual button. */
+/* Electron combines drag regions in layout-tree order. Clear the controls'
+   bounds after all shell drag regions, without covering the actual buttons. */
 :root[data-platform="win32"][data-runtime-mode="desktop"] .app-shell::after {
   content: "";
   pointer-events: none;
@@ -44,9 +54,35 @@
   height: 28px;
 }
 
-.app-chrome-menu > .shell-icon-button {
-  width: 100%;
+.app-chrome-menu > .shell-icon-button,
+.app-update-control > .shell-icon-button {
+  width: var(--app-menu-size);
   height: 100%;
+}
+
+.app-update-control { position: relative; }
+
+.app-update-control > button[aria-disabled="true"] { cursor: default; }
+
+.app-update-tooltip {
+  position: absolute;
+  inset-block-start: calc(100% + 8px);
+  inset-inline-end: 0;
+  width: max-content;
+  padding: 5px 8px;
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  pointer-events: none;
+  visibility: hidden;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  box-shadow: var(--popover-shadow);
+}
+
+.app-update-control > button:is(:hover, :focus-visible) + .app-update-tooltip {
+  visibility: visible;
 }
 
 .sidebar {
@@ -87,7 +123,6 @@
   -webkit-app-region: no-drag;
 }
 
-.sidebar-search { margin-inline: 10px; }
 .sidebar-scroll { padding: 5px 8px 12px; }
 
 .sidebar .tasks-section { padding-bottom: 5px; }
@@ -163,7 +198,8 @@
 .conversation-header,
 .app-body.sidebar-collapsed .conversation-header {
   gap: 6px;
-  padding-inline: 12px var(--app-chrome-end);
+  /* The split width and caption inset update together when a dock closes. */
+  padding-inline: 12px max(8px, calc(var(--app-chrome-end) - var(--active-dock-width, 0px)));
   border: 0;
   border-radius: 0;
   -webkit-app-region: drag;
@@ -171,16 +207,11 @@
 
 .app-body.sidebar-collapsed .conversation-header {
   padding-inline-start: calc(var(--app-chrome-gutter) + var(--window-caption-start));
+  padding-inline-end: var(--app-chrome-end);
 }
 
 .conversation-title strong { font-size: var(--text-base); font-weight: var(--font-weight-medium); }
 .shell-sidebar-show { -webkit-app-region: no-drag; }
-
-/* Align panel headers with the conversation toolbar. Split into two rows
-   only when the space beside the native buttons is too small for the panel. */
-.app-shell--dock-open .conversation-header {
-  padding-inline-end: max(8px, calc(var(--app-chrome-end) - var(--active-dock-width, 0px)));
-}
 
 .workspace-content > .workspace-dock {
   --dock-inline-caption: max(0, sign(var(--workspace-panel-width, 520px) - var(--app-chrome-end) - 220px));
@@ -290,6 +321,8 @@ body.is-resizing-git-panel .app-body { transition: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .app-update-spinner.spin { animation: none; }
+
   .app-body,
   .sidebar-slide-enter-active,
   .sidebar-slide-leave-active,

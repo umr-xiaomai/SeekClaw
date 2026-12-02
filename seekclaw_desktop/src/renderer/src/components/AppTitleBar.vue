@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { Archive, CalendarClock, Menu, MessageSquare, Settings, SlidersHorizontal } from '@lucide/vue'
+import { Archive, CalendarClock, Check, Download, Info, LoaderCircle, Menu, MessageSquare, RotateCw, Settings, SlidersHorizontal, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { DesktopUpdateCheckResult, DesktopUpdateState } from '../../../shared/desktop-update'
 import ContextMenu from './ContextMenu.vue'
 import type { ContextMenuAnchor, ContextMenuEntry } from './context-menu'
 
@@ -20,6 +21,7 @@ type MenuAction =
   | 'resetZoom'
   | 'openDiagnostics'
   | 'openDevTools'
+  | 'checkUpdate'
   | 'openAbout'
 
 interface MenuItem {
@@ -59,6 +61,90 @@ const emit = defineEmits<{
 
 const trigger = ref<HTMLButtonElement | null>(null)
 const menuAnchor = ref<ContextMenuAnchor | null>(null)
+const updateState = ref<DesktopUpdateState>('hidden')
+const installPending = ref(false)
+type UpdateFeedback = DesktopUpdateCheckResult | 'checking'
+const updateFeedback = ref<UpdateFeedback>()
+const updateFeedbackLabels: Record<UpdateFeedback, string> = {
+  checking: '正在检查更新…',
+  available: '发现新版本，点击标题栏更新图标安装',
+  current: '未发现可用更新',
+  failed: '检查更新失败，请稍后重试',
+  unsupported: '当前版本不支持应用内更新，仅支持 Windows x64 安装版',
+  busy: '正在下载或安装更新'
+}
+let updateFeedbackTimer: number | undefined
+const updateLabels: Record<DesktopUpdateState, string> = {
+  hidden: '',
+  available: '更新并重启',
+  downloading: '正在下载更新',
+  installing: '正在安装更新',
+  failed: '更新失败，点击重试'
+}
+const updateLabel = computed(() => updateLabels[updateState.value])
+const updateBusy = computed(() => updateState.value === 'downloading' || updateState.value === 'installing')
+let updateApi: Window['seekclaw']['desktopUpdate']
+let unsubscribeUpdate: (() => void) | undefined
+
+async function observeDesktopUpdates(): Promise<void> {
+  const api = window.seekclaw?.desktopUpdate
+  if (!api) return
+
+  updateApi = api
+  let receivedState = false
+  try {
+    unsubscribeUpdate = api.onState((state) => {
+      if (updateApi !== api) return
+      receivedState = true
+      updateState.value = state
+    })
+    const snapshot = await api.status()
+    if (updateApi === api && !receivedState) updateState.value = snapshot
+  } catch {
+    // A failed snapshot leaves the event subscription active.
+  }
+}
+
+function showUpdateFeedback(feedback: UpdateFeedback): void {
+  window.clearTimeout(updateFeedbackTimer)
+  updateFeedback.value = feedback
+  if (feedback !== 'checking') {
+    updateFeedbackTimer = window.setTimeout(() => { updateFeedback.value = undefined }, 4_000)
+  }
+}
+
+async function checkUpdate(): Promise<void> {
+  if (updateFeedback.value === 'checking') return
+  const api = updateApi
+  if (!api) {
+    showUpdateFeedback('unsupported')
+    return
+  }
+
+  showUpdateFeedback('checking')
+  try {
+    const result = await api.check()
+    if (updateApi === api) showUpdateFeedback(result)
+  } catch {
+    if (updateApi === api) showUpdateFeedback('failed')
+  }
+}
+
+async function installUpdate(): Promise<void> {
+  const api = updateApi
+  if (!api || installPending.value || (updateState.value !== 'available' && updateState.value !== 'failed')) return
+
+  installPending.value = true
+  updateState.value = 'downloading'
+  try {
+    await api.install()
+  } catch {
+    if (updateApi === api && updateState.value === 'downloading') updateState.value = 'failed'
+  } finally {
+    installPending.value = false
+  }
+}
+
 const menus: Array<{ id: MenuName; label: string; items: MenuItem[] }> = [
   {
     id: 'file',
@@ -101,6 +187,7 @@ const menus: Array<{ id: MenuName; label: string; items: MenuItem[] }> = [
       { label: '文档', href: 'https://seekclaw.hoilai.com/doc/' },
       { label: '故障排查', action: 'openDiagnostics' },
       { label: '开发者工具', shortcut: 'F12', action: 'openDevTools' },
+      { label: '检查更新', action: 'checkUpdate' },
       { separator: true },
       { label: '关于 SeekClaw', action: 'openAbout' }
     ]
@@ -158,6 +245,7 @@ const minZoom = 0.75
 const maxZoom = 1.5
 
 function isActionDisabled(action?: MenuAction): boolean {
+  if (action === 'checkUpdate') return updateFeedback.value === 'checking'
   if (action === 'zoomIn') return props.zoomFactor >= maxZoom
   if (action === 'zoomOut') return props.zoomFactor <= minZoom
   return action === 'resetZoom' && props.zoomFactor === 1
@@ -181,6 +269,7 @@ function runAction(action?: MenuAction): void {
     case 'resetZoom': emit('changeZoomFactor', 1); break
     case 'openDiagnostics': emit('openDiagnostics'); break
     case 'openDevTools': emit('openDevTools'); break
+    case 'checkUpdate': void checkUpdate(); break
     case 'openAbout': emit('openAbout'); break
   }
 }
@@ -224,16 +313,29 @@ function handleKeydown(event: KeyboardEvent): void {
 
 onMounted(() => {
   document.addEventListener('keydown', handleKeydown)
+  void observeDesktopUpdates()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', handleKeydown)
+  updateApi = undefined
+  unsubscribeUpdate?.()
+  window.clearTimeout(updateFeedbackTimer)
 })
 watch(() => props.currentPage, () => { menuAnchor.value = null })
 </script>
 
 <template>
   <div class="app-chrome-menu">
+    <div v-if="updateLabel" class="app-update-control">
+      <button class="icon-button shell-icon-button no-drag" type="button" :aria-label="updateLabel"
+        :aria-disabled="updateBusy || installPending || undefined" @click="installUpdate">
+        <LoaderCircle v-if="updateBusy" class="app-update-spinner spin" :size="16" :stroke-width="1.7" aria-hidden="true" />
+        <RotateCw v-else-if="updateState === 'failed'" :size="16" :stroke-width="1.7" aria-hidden="true" />
+        <Download v-else :size="16" :stroke-width="1.7" aria-hidden="true" />
+      </button>
+      <span class="app-update-tooltip" role="tooltip">{{ updateLabel }}</span>
+    </div>
     <button ref="trigger" class="icon-button shell-icon-button no-drag" type="button" aria-label="应用菜单" title="应用菜单"
       aria-haspopup="menu" :aria-expanded="Boolean(menuAnchor)" @click="toggleMenu" @keydown.down.prevent="openMenu"
       @keydown.esc="closeMenuFromTrigger">
@@ -242,4 +344,20 @@ watch(() => props.currentPage, () => { menuAnchor.value = null })
     <ContextMenu v-if="menuAnchor" :anchor="menuAnchor" :return-focus="trigger" :items="menuItems" label="应用菜单"
       @select="selectMenuItem" @close="menuAnchor = null" />
   </div>
+  <Teleport to="body">
+    <Transition name="global-toast">
+      <div v-if="updateFeedback" class="global-toast-layer" role="status" aria-live="polite">
+        <div class="global-toast" :class="{
+          error: updateFeedback === 'failed',
+          success: updateFeedback === 'available' || updateFeedback === 'current'
+        }">
+          <LoaderCircle v-if="updateFeedback === 'checking'" :size="15" class="spin" aria-hidden="true" />
+          <X v-else-if="updateFeedback === 'failed'" :size="15" aria-hidden="true" />
+          <Check v-else-if="updateFeedback === 'available' || updateFeedback === 'current'" :size="15" aria-hidden="true" />
+          <Info v-else :size="15" aria-hidden="true" />
+          <span>{{ updateFeedbackLabels[updateFeedback] }}</span>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
 </template>

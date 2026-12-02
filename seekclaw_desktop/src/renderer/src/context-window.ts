@@ -1,4 +1,6 @@
-import type { ContextUsageSnapshot, ThreadItem, TurnUsageMetrics } from './types'
+import type {
+  ContextImageOmissionReason, ContextRequestHistory, ContextUsageSnapshot, ThreadItem, TurnUsageMetrics
+} from './types'
 
 export interface ContextWindowView {
   modelRef: string
@@ -9,6 +11,7 @@ export interface ContextWindowView {
   remainingPercent?: number
   estimated?: boolean
   toolContext?: ContextUsageSnapshot['toolContext']
+  history?: ContextRequestHistory
   turn?: TurnUsageMetrics
   turnScope: 'current' | 'recent'
   turnTotalTokens?: number
@@ -47,12 +50,43 @@ export function findContextWindowCapacity(catalog: ReadonlyArray<{ ref: string }
   return model && 'effectiveContextWindow' in model ? capacity(model.effectiveContextWindow) : undefined
 }
 
+function count(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function readContextRequestHistory(value: unknown): ContextRequestHistory | undefined {
+  const source = record(value)
+  if (!source) return undefined
+  const history: ContextRequestHistory = {}
+  const fields = ['originalMessages', 'summaries', 'toolResults', 'images', 'omittedImages'] as const
+  for (const field of fields) {
+    const parsed = count(source[field])
+    if (parsed !== undefined) history[field] = parsed
+  }
+  const omissions = new Map<ContextImageOmissionReason, number>()
+  if (Array.isArray(source.imageOmissions)) {
+    for (const item of source.imageOmissions) {
+      const omission = record(item)
+      const parsed = count(omission?.count)
+      if (!parsed) continue
+      const rawReason = omission?.reason
+      const reason = rawReason === 'model' || rawReason === 'recency' || rawReason === 'budget' || rawReason === 'checkpoint'
+        ? rawReason : 'other'
+      const total = (omissions.get(reason) ?? 0) + parsed
+      if (Number.isSafeInteger(total)) omissions.set(reason, total)
+    }
+  }
+  if (omissions.size) history.imageOmissions = [...omissions].map(([reason, count]) => ({ reason, count }))
+  return Object.keys(history).length ? history : undefined
+}
+
 export function readContextUsage(value: unknown, liveBoundModelRef?: string): ContextUsageSnapshot | undefined {
   const source = record(value)
   if (!source || typeof source.modelRef !== 'string' || !source.modelRef.trim()) return undefined
   const usedTokens = nonnegative(source.usedTokens)
   if (usedTokens === undefined || typeof source.estimated !== 'boolean') return undefined
   const tools = record(source.toolContext)
+  const history = readContextRequestHistory(source.history)
   return {
     modelRef: source.modelRef.trim(),
     boundModelRef: typeof source.boundModelRef === 'string' && source.boundModelRef.trim()
@@ -60,6 +94,7 @@ export function readContextUsage(value: unknown, liveBoundModelRef?: string): Co
       : liveBoundModelRef?.trim() || undefined,
     contextWindow: capacity(source.contextWindow),
     usedTokens, estimated: source.estimated,
+    ...(history && { history }),
     toolContext: tools && {
       toolCount: nonnegative(tools.toolCount), callCount: nonnegative(tools.callCount), tokens: nonnegative(tools.tokens)
     }
@@ -144,6 +179,7 @@ export function buildContextWindowView(
     remainingPercent: remainingTokens !== undefined && window !== undefined ? 100 * remainingTokens / window : undefined,
     estimated: context?.estimated,
     toolContext: context?.toolContext,
+    history: context?.history,
     turn,
     turnScope: thread?.running ? 'current' : 'recent',
     turnTotalTokens: total(turn?.totalInputTokens, turn?.outputTokens),

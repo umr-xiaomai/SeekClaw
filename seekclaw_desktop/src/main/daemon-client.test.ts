@@ -110,6 +110,41 @@ describe('DaemonClient', () => {
     expect(isLocalAcpEvent(event)).toBe(true)
   })
 
+  it('preserves only the Desktop ACP chat rejection that can recover the draft', async () => {
+    const suffix = `${process.pid}-${Date.now()}-acp-history`
+    const endpoint = process.platform === 'win32'
+      ? String.raw`\\.\pipe\seekclaw-test-${suffix}`
+      : join(tmpdir(), `seekclaw-test-${suffix}.sock`)
+    const code = 'acp_history_confirmation_required'
+    const server = createServer((socket) => {
+      const input = createInterface({ input: socket })
+      input.on('line', (line) => {
+        const { id, params } = JSON.parse(line)
+        const reply = params.message === 'crash'
+          ? { id, event: 'error', data: 'worker stopped unexpectedly', details: { backend: 'acp' } }
+          : { id, event: 'error', data: 'review the latest history', details: { backend: 'acp', code } }
+        socket.write(JSON.stringify(reply) + '\n')
+      })
+    })
+    servers.push(server)
+    server.listen(endpoint)
+    await once(server, 'listening')
+    const client = new DaemonClient(endpoint)
+    clients.push(client)
+    const events: DaemonMessage[] = []
+    client.on('event', (event: DaemonMessage) => events.push(event))
+    const target = { expectedBackend: 'acp', clientSurface: 'desktop' }
+
+    const response = await client.request('chat', { ...target, message: 'retry' })
+    expect(response).toMatchObject({ event: 'error', requestMethod: 'chat', details: { code } })
+    expect(events).toEqual([response])
+    await expect(client.request('chat', { ...target, message: 'crash' })).rejects.toThrow('worker stopped unexpectedly')
+    await expect(client.request('chat', { ...target, clientSurface: 'lan', message: 'retry' }))
+      .rejects.toThrow('review the latest history')
+    await expect(client.request('chat', { ...target, expectedBackend: 'native', message: 'retry' }))
+      .rejects.toThrow('review the latest history')
+  })
+
   it.each(['desktop', 'lan'] as const)('cancels timed-out %s chat with the original surface', async (clientSurface) => {
     const suffix = `${process.pid}-${Date.now()}-timeout-cancel-${clientSurface}`
     const endpoint = process.platform === 'win32'

@@ -57,6 +57,8 @@ public sealed class ProviderConfig
     /// Disable this for an Anthropic-compatible endpoint that does not accept cache_control.
     /// </summary>
     public bool PromptCaching { get; set; } = true;
+    /// <summary>Optional hard limit for an image request body, in UTF-8 bytes.</summary>
+    public int? MaxVisionRequestBytes { get; set; }
     public bool Enabled { get; set; } = true;
     public int Priority { get; set; }
     public List<ModelConfig> Models { get; set; } = [];
@@ -126,6 +128,8 @@ public sealed class ModelCatalogCapabilities
 {
     public string? Protocol { get; set; }
     public bool? SupportsReasoning { get; set; }
+    public bool? ImageInputSupported { get; set; }
+    public bool? VisionStreaming { get; set; }
     public List<ReasoningLevel>? SupportedReasoningLevels { get; set; }
     public ReasoningLevel? DefaultReasoningLevel { get; set; }
 }
@@ -138,8 +142,12 @@ public sealed class ModelCapabilities
 {
     public bool Streaming { get; set; } = true;
     public bool Thinking { get; set; }
-    /// <summary>Image input is always available; accepts legacy serialized flags for compatibility.</summary>
+    /// <summary>Legacy wire field. Older clients wrote this flag without reliable capability data.</summary>
     public bool Vision { get => true; set { } }
+    /// <summary>Explicit image-input declaration. Null falls back to catalog data and legacy compatibility.</summary>
+    public bool? ImageInputSupported { get; set; }
+    /// <summary>Opt in only when this model and endpoint are known to support image input with SSE.</summary>
+    public bool? VisionStreaming { get; set; }
     public bool Image { get; set; }
     public bool ToolCalling { get; set; } = true;
     public bool JsonMode { get; set; }

@@ -20,7 +20,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
     {
         var http = request.SingleSend ? httpFactory.GetSingleSendClient(request.Provider) : httpFactory.GetClient(request.Provider);
         var url = LlmUrl.Join(request.Provider.BaseUrl, "chat/completions");
-        var hasImages = request.Messages.Any(message => message.Images is { Count: > 0 });
+        var hasImages = request.HasImages;
 
         using var message = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -112,6 +112,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                     retryable: true);
             }
 
+            var markVisionProgress = hasImages;
             await using (stream)
             await using (var events = SseReader.ReadAsync(stream, idleTimeout, ct).GetAsyncEnumerator())
             {
@@ -146,6 +147,11 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                     }
                     if (!hasNext) break;
 
+                    if (markVisionProgress)
+                    {
+                        markVisionProgress = false;
+                        yield return new LlmVisionStreamStarted();
+                    }
                     var sse = events.Current;
                     if (sse.Data == "[DONE]")
                     {
@@ -375,7 +381,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             ["messages"] = messages,
             // Vision gateways are not consistent about emitting a complete SSE response.
             // Use a normal JSON response for image turns; text-only turns retain streaming.
-            ["stream"] = !request.Messages.Any(message => message.Images is { Count: > 0 }),
+            ["stream"] = request.StreamResponse,
         };
 
         if (body["stream"]?.GetValue<bool>() == true)

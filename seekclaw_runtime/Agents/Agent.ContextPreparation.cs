@@ -42,16 +42,22 @@ public sealed partial class Agent
             messages.Add(ContextPlanner.CheckpointMessage(checkpoint.Summary));
             indices.Add(null);
         }
+        var ultraHistory = BuildUltraHistoryMessages(session, liveStart ?? session.Messages.Count);
         for (var index = 0; index < session.Messages.Count; index++)
         {
             var message = session.Messages[index];
-            // The synthetic assistant and its orphaned results are transcript-only.
-            if (message.ToolBatchId?.StartsWith(UltraToolBatchPrefix, StringComparison.Ordinal) == true) continue;
-            if (message.Role == ChatRole.User && !message.StartsTurn
-                && message.Text.StartsWith(UltraFindingsPrefix, StringComparison.Ordinal)
-                && turnInstructions?.Contains(message) != true) continue;
+            if (message.ToolBatchId?.StartsWith(UltraToolBatchPrefix, StringComparison.Ordinal) == true)
+            {
+                if (index >= covered && ultraHistory.TryGetValue(index, out var finding))
+                {
+                    messages.Add(new ChatMessage { Role = finding.Role, Text = finding.Text, IsDerivedHistory = true });
+                    indices.Add(index);
+                }
+                continue;
+            }
+            if (IsUltraTurnInstruction(message) && turnInstructions?.Contains(message) != true) continue;
             if (index < covered && index < protectedStart && turnInstructions?.Contains(message) != true) continue;
-            messages.Add(includeImages && index >= (liveStart ?? 0) ? message : StripMessageImages(message));
+            messages.Add(includeImages ? message : StripMessageImages(message));
             indices.Add(index);
         }
         return RepairProjectedToolExchanges(messages, indices);
@@ -471,17 +477,11 @@ public sealed partial class Agent
             while (groupEnd < end && !IsHistoricalUserBoundary(source, groupEnd, firstMarkedStart)) groupEnd++;
             var round = source.Skip(next).Take(groupEnd - next).ToArray();
             var malformedCalls = round.Any(HasInvalidToolCallIds);
-            var group = malformedCalls ? round : ContextPlanner.EnsureCompleteToolTurns(round);
+            var group = malformedCalls ? [FlattenSummaryRound(round)] : ContextPlanner.EnsureCompleteToolTurns(round);
             var tokens = ContextRequestBudget.EstimateMessageSequence(request, group);
-            if (malformedCalls || tokens > remaining)
-            {
-                if (next != start) break;
-                var excerpt = HardBudgetedExcerpt(group, remaining);
-                if (excerpt is null) break;
-                input.Insert(input.Count - 1, excerpt);
-                next = groupEnd;
-                break;
-            }
+            // Keep the entire oversized round and everything after it in the request tail.
+            // A checkpoint may advance only over complete rounds actually given to the summarizer.
+            if (tokens > remaining) break;
             input.InsertRange(input.Count - 1, group);
             remaining -= tokens;
             if (coverageRequest is not null)
@@ -491,8 +491,9 @@ public sealed partial class Agent
                 coverage += tokens;
             next = groupEnd;
         }
-        // Check the exact assembled summary request even after clipping the oversized round.
-        return ContextRequestBudget.Estimate(request with { Messages = input }).ExceedsSafeBudget ? ([], start) : (input, next);
+        // Merged messages and cache cut points can affect the assembled request estimate.
+        return next == start || ContextRequestBudget.Estimate(request with { Messages = input }).ExceedsSafeBudget
+            ? ([], start) : (input, next);
     }
 
     private static bool HasInvalidToolCallIds(ChatMessage message)
@@ -502,36 +503,18 @@ public sealed partial class Agent
         return calls.Any(call => string.IsNullOrWhiteSpace(call.Id) || !ids.Add(call.Id));
     }
 
-    private static ChatMessage? HardBudgetedExcerpt(IReadOnlyList<ChatMessage> group, long budget)
+    private static ChatMessage FlattenSummaryRound(IReadOnlyList<ChatMessage> round)
     {
-        const string prefix = "[Excerpt from an oversized earlier round. The full transcript is retained.]\n";
-        var left = budget - 8 - ContextRequestBudget.TextTokens(prefix);
-        if (left < 16) return null;
-        var text = new StringBuilder(prefix);
-        var charsPerEntry = (int)Math.Clamp(left / Math.Max(1, group.Count), 16, 32_768);
-        foreach (var message in group)
+        var text = new StringBuilder();
+        foreach (var message in round)
         {
-            if (left < 16) break;
-            var tool = message.ToolName ?? message.ToolCalls?.FirstOrDefault()?.Name;
-            var name = tool is not null ? $" {tool[..Math.Min(tool.Length, 64)]}" : "";
-            var label = $"[{message.Role}{name}] ";
-            var excerpt = TakeExcerpt(message.Text, Math.Min(charsPerEntry, (int)Math.Min(left / 2, int.MaxValue)));
-            var part = label + excerpt + "\n";
-            var tokens = ContextRequestBudget.TextTokens(part);
-            if (tokens > left) break;
-            text.Append(part);
-            left -= tokens;
+            text.Append('[').Append(message.Role);
+            if (message.ToolName is { } name) text.Append(' ').Append(name);
+            if (message.ToolCallId is { } id) text.Append(" id=").Append(id);
+            text.AppendLine("]").AppendLine(message.Text);
+            foreach (var call in message.ToolCalls ?? [])
+                text.Append(call.Name).Append(" id=").Append(call.Id).Append(' ').AppendLine(call.ArgumentsJson);
         }
-        return text.Length == prefix.Length ? null : ChatMessage.User(text.ToString());
-    }
-
-    private static string TakeExcerpt(string text, int chars)
-    {
-        if (text.Length <= chars) return text;
-        var head = chars / 2;
-        var tail = text.Length - (chars - head);
-        if (head > 0 && char.IsHighSurrogate(text[head - 1])) head--;
-        if (tail < text.Length && char.IsLowSurrogate(text[tail])) tail++;
-        return string.Concat(text.AsSpan(0, head), " … ", text.AsSpan(tail));
+        return ChatMessage.User(text.ToString());
     }
 }

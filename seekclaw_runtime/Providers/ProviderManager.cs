@@ -34,12 +34,14 @@ public interface IProviderManager
         WorkspaceConfig? workspace,
         [EnumeratorCancellation] CancellationToken ct,
         Func<ModelInfo, bool>? candidateFilter = null,
-        ModelInfo? pinnedModel = null)
+        ModelInfo? pinnedModel = null, bool preferImageInput = false)
     {
         // Existing implementations can use the pinned one-candidate compatibility route.
-        var candidate = pinnedModel ?? (candidateFilter is null
+        var candidate = pinnedModel ?? (candidateFilter is null && !preferImageInput
             ? ResolveActive(workspace)
-            : BuildCandidates(workspace).FirstOrDefault(candidateFilter));
+            : BuildCandidates(workspace).Where(candidate => candidateFilter?.Invoke(candidate) != false)
+                .OrderByDescending(candidate => preferImageInput && ModelCapabilityResolver.SupportsImageInput(candidate.Provider, candidate.Model))
+                .FirstOrDefault());
         if (candidate is null || (pinnedModel is not null && candidateFilter?.Invoke(candidate) == false))
             throw new LlmException("No compatible models configured.", retryable: false);
         var request = await prepareRequest(candidate, ct).ConfigureAwait(false);
@@ -126,8 +128,8 @@ public sealed class ProviderManager(
     public IAsyncEnumerable<LlmStreamEvent> StreamPreparedAsync(
         Func<ModelInfo, CancellationToken, Task<LlmRequest>> prepareRequest,
         WorkspaceConfig? workspace, CancellationToken ct,
-        Func<ModelInfo, bool>? candidateFilter = null, ModelInfo? pinnedModel = null) =>
-        StreamCoreAsync(prepareRequest, workspace, candidateFilter, pinnedModel, singleSend: false, ct);
+        Func<ModelInfo, bool>? candidateFilter = null, ModelInfo? pinnedModel = null, bool preferImageInput = false) =>
+        StreamCoreAsync(prepareRequest, workspace, candidateFilter, pinnedModel, singleSend: false, ct, preferImageInput);
 
     public IAsyncEnumerable<LlmStreamEvent> StreamSingleAsync(ModelInfo model, LlmRequest request, CancellationToken ct) =>
         StreamCoreAsync((_, _) => Task.FromResult(request with
@@ -140,11 +142,14 @@ public sealed class ProviderManager(
     private async IAsyncEnumerable<LlmStreamEvent> StreamCoreAsync(
         Func<ModelInfo, CancellationToken, Task<LlmRequest>> prepareRequest,
         WorkspaceConfig? workspace, Func<ModelInfo, bool>? candidateFilter, ModelInfo? pinnedModel,
-        bool singleSend, [EnumeratorCancellation] CancellationToken ct)
+        bool singleSend, [EnumeratorCancellation] CancellationToken ct, bool preferImageInput = false)
     {
         IReadOnlyList<ModelInfo> candidates = pinnedModel is null ? BuildCandidates(workspace) : [pinnedModel];
         if (candidateFilter is not null)
             candidates = candidates.Where(candidateFilter).ToList();
+        if (preferImageInput && pinnedModel is null)
+            candidates = candidates.OrderByDescending(candidate =>
+                ModelCapabilityResolver.SupportsImageInput(candidate.Provider, candidate.Model)).ToArray();
         if (candidates.Count == 0)
             throw new LlmException(
                 candidateFilter is null ? "No models configured." : "No compatible models configured.",
@@ -216,6 +221,7 @@ public sealed class ProviderManager(
                             }
 
                             hasOutput = true;
+                            if (evt is LlmVisionStreamStarted) continue;
                             if (evt is LlmCompleted done)
                             {
                                 stopwatch.Stop();
@@ -280,7 +286,7 @@ public sealed class ProviderManager(
                         continue;
                     }
 
-                    if (failure.Retryable && attempt < Retry.MaxAttempts)
+                    if (failure.Retryable && attempt < Retry.MaxAttempts && (!hasOutput || !request.HasImages))
                     {
                         TimeSpan delay;
                         if (failure.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
@@ -476,11 +482,11 @@ public sealed class ProviderManager(
             DetectedContextWindow = Positive(obj?["context_window"], obj?["context_length"], obj?["max_context_length"], (obj?["limit"] as JsonObject)?["context"]),
             DetectedMaxOutput = Positive(obj?["max_output_tokens"], obj?["max_completion_tokens"], obj?["max_output"], (obj?["limit"] as JsonObject)?["output"], (obj?["top_provider"] as JsonObject)?["max_completion_tokens"]),
         };
-        model.CatalogCapabilities = ParseReasoningMetadata(provider, model, obj);
+        model.CatalogCapabilities = ParseCapabilityMetadata(provider, model, obj);
         return model;
     }
 
-    private static ModelCatalogCapabilities? ParseReasoningMetadata(ProviderConfig provider, ModelConfig model, JsonObject? item)
+    private static ModelCatalogCapabilities? ParseCapabilityMetadata(ProviderConfig provider, ModelConfig model, JsonObject? item)
     {
         if (item is null) return null;
         var capabilityMap = item["capabilities"] as JsonObject;
@@ -528,12 +534,23 @@ public sealed class ProviderManager(
             ?? ReadReasoningLevel(item["default_reasoning_effort"]);
         var hint = ReadBoolean(specific?["supports_reasoning"]) ?? ReadBoolean(reasoning?["supported"])
             ?? ReasoningSupportHint(item);
-        return levels is null && defaultLevel is null && hint is null ? null : new ModelCatalogCapabilities
+        var vision = ReadBoolean(specific?["supports_vision"]) ?? ReadBoolean(capabilityMap?["supports_vision"])
+            ?? ReadBoolean(item["supports_vision"]);
+        var modalities = item["input_modalities"] as JsonArray ?? (item["architecture"] as JsonObject)?["input_modalities"] as JsonArray;
+        if (vision is null && modalities is { Count: > 0 })
+            vision = modalities.OfType<JsonValue>().Any(value => value.TryGetValue<string>(out var modality)
+                && string.Equals(modality, "image", StringComparison.OrdinalIgnoreCase));
+        var visionStreaming = ReadBoolean(specific?["vision_streaming"]) ?? ReadBoolean(capabilityMap?["vision_streaming"])
+            ?? ReadBoolean(item["vision_streaming"]);
+        return levels is null && defaultLevel is null && hint is null && vision is null && visionStreaming is null
+            ? null : new ModelCatalogCapabilities
         {
             Protocol = protocol,
             SupportedReasoningLevels = levels,
             DefaultReasoningLevel = defaultLevel is { } ordinary && ordinary.IsOrdinary() ? ordinary : null,
             SupportsReasoning = hint,
+            ImageInputSupported = vision,
+            VisionStreaming = visionStreaming,
         };
     }
 

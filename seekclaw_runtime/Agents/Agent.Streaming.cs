@@ -19,6 +19,7 @@ public sealed partial class Agent
         public SessionModelContext ModelContext { get; set; } = modelContext;
         public bool RecoveryAttempted { get; set; }
         public bool PendingCompaction { get; set; }
+        public bool ReportedTextOnlyImages { get; set; }
     }
 
     private sealed class ContextRequestRejected(string message) : LlmException(message, retryable: false);
@@ -41,7 +42,7 @@ public sealed partial class Agent
 
     private async Task<CandidateRequest> PrepareCandidateAsync(
         ModelInfo model, AgentSession session, WorkspaceInfo workspace, ContextCompactionTurn turn,
-        TurnContextState state, ContextCompactionTrigger trigger, ReasoningLevel selection, bool requiresVision,
+        TurnContextState state, ContextCompactionTrigger trigger, ReasoningLevel selection,
         bool allowTools, bool includeGoalTool, bool includeAskUser, Func<string, string>? supplementPrompt,
         IReadOnlySet<ChatMessage>? turnInstructions, CancellationToken ct)
     {
@@ -58,9 +59,8 @@ public sealed partial class Agent
         if (isChild) selection = ModelCapabilityResolver.ResolveChildDefault(model.Provider, model.Model);
         else if (selection == ReasoningLevel.Ultra) systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools);
 
-        var includeImages = requiresVision && model.Capabilities.Vision;
-        var projectionKey = includeImages ? "with-images" : "without-images";
-        var source = BuildContextCompactionSource(session, includeImages, turnInstructions, turn);
+        const string projectionKey = "history-images-v1";
+        var source = BuildContextCompactionSource(session, includeImages: true, turnInstructions, turn);
         var request = new LlmRequest
         {
             Provider = model.Provider,
@@ -76,8 +76,29 @@ public sealed partial class Agent
             ReasoningLevel = selection,
             OptimizeDeepSeek = config.Routing.DeepSeekOptimizationEnabled,
         };
-        var preparation = await PrepareContextRequestAsync(request, session, workspace, turn, trigger,
+        if (model.Provider.MaxVisionRequestBytes is > 0 and var hardLimit && turn.LiveStartIndex is { } live
+            && ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model))
+        {
+            var current = request with
+            {
+                Messages = source.Messages.Where((_, index) => source.TranscriptIndices[index] is { } original && original >= live).ToArray(),
+            };
+            if (!FitsVisionRequestBody(current, hardLimit))
+                return new CandidateRequest(model, tools, selection, projectionKey,
+                    new ContextRequestPreparation(current, ContextRequestBudget.Estimate(current), false, false, [], [], VisionRequestTooLarge));
+        }
+        var projection = ProjectHistoryImages(request, session, source, turn, state.ModelContext.Anchor, projectionKey);
+        var preparation = await PrepareContextRequestAsync(projection.Request, session, workspace, turn, trigger,
             source.TranscriptIndices, ct, state.ModelContext.Anchor, state.ModelContext.Folds, projectionKey).ConfigureAwait(false);
+        if (preparation.CanSend && model.Provider.MaxVisionRequestBytes is > 0 and var bodyLimit
+            && !FitsVisionRequestBody(preparation.Request, bodyLimit))
+            preparation = preparation with { CanSend = false, Detail = VisionRequestTooLarge };
+        if (turn.LiveStartIndex.HasValue && !isChild)
+        {
+            var prepared = preparation.Request;
+            var history = CaptureHistoryUsage(prepared, projection, session.ContextCheckpoint?.CoveredMessageCount ?? 0);
+            preparation = preparation with { Request = prepared with { HistoryUsage = history } };
+        }
         if (preparation.NewFolds.Count > 0)
         {
             state.ModelContext = state.ModelContext with
@@ -95,7 +116,7 @@ public sealed partial class Agent
         IReadOnlyList<ITool> Tools, ReasoningLevel Selection)> StreamOnceAsync(
         ModelInfo activeModel, AgentSession session, WorkspaceInfo workspace,
         TurnContextState state, ContextCompactionTurn turn, ReasoningLevel reasoningSelection,
-        bool requiresVision, bool allowTools, bool includeGoalTool, bool includeAskUser,
+        bool turnHasImages, bool allowTools, bool includeGoalTool, bool includeAskUser,
         Func<string, string>? supplementPrompt, CancellationToken ct, ModelInfo? pinnedModel,
         IReadOnlySet<ChatMessage> turnInstructions, bool excludeFromTurnUsage = false)
     {
@@ -122,7 +143,7 @@ public sealed partial class Agent
         async Task<LlmRequest> PrepareAsync(ModelInfo model, ContextCompactionTrigger trigger, CancellationToken token)
         {
             candidate = await PrepareCandidateAsync(model, session, workspace, turn, state, trigger, reasoningSelection,
-                requiresVision, allowTools, includeGoalTool, includeAskUser, supplementPrompt, turnInstructions, token).ConfigureAwait(false);
+                allowTools, includeGoalTool, includeAskUser, supplementPrompt, turnInstructions, token).ConfigureAwait(false);
             if (!candidate.Preparation.CanSend)
                 throw new ContextRequestRejected(candidate.Preparation.Detail ?? ContextTooLarge);
             if (candidate.Preparation.Detail is { } detail && reportedDetails.Add(detail))
@@ -184,16 +205,15 @@ public sealed partial class Agent
         try
         {
             var isChild = subAgentScope is { Depth: > 0 };
-            Func<ModelInfo, bool>? candidateFilter = requiresVision || isChild
-                ? model => (!requiresVision || model.Capabilities.Vision)
-                    && (!isChild || model.Model.SubAgentEnabled != false || model == pinnedModel
-                        || string.Equals(model.Ref, subAgentScope?.PrimaryModelRef, StringComparison.OrdinalIgnoreCase))
+            Func<ModelInfo, bool>? candidateFilter = isChild
+                ? model => model.Model.SubAgentEnabled != false || model == pinnedModel
+                    || string.Equals(model.Ref, subAgentScope?.PrimaryModelRef, StringComparison.OrdinalIgnoreCase)
                 : null;
             try
             {
                 await ConsumeAsync(providerManager.StreamPreparedAsync(
                     (model, token) => PrepareAsync(model, ContextCompactionTrigger.Automatic, token),
-                    workspace.Config, ct, candidateFilter, pinnedModel)).ConfigureAwait(false);
+                    workspace.Config, ct, candidateFilter, pinnedModel, preferImageInput: turnHasImages)).ConfigureAwait(false);
             }
             catch (LlmContextOverflowException overflow) when (!state.RecoveryAttempted)
             {
@@ -206,6 +226,12 @@ public sealed partial class Agent
 
             if (completion is { CanCaptureContextUsage: true } done && candidate is not null)
             {
+                if (turnHasImages && !state.ReportedTextOnlyImages
+                    && !ModelCapabilityResolver.SupportsImageInput(candidate.Model.Provider, candidate.Model.Model))
+                {
+                    state.ReportedTextOnlyImages = true;
+                    events.Publish(new WarningEvent($"模型 {candidate.Model.Ref} 不支持图片输入。本轮图片仅以附件名称传入。"));
+                }
                 var prepared = candidate.Preparation;
                 var anchor = ContextRequestBudget.CaptureAnchor(prepared.Request, done.Usage, candidate.ProjectionKey);
                 var contextUsage = isChild ? null : done.ContextUsage ?? ContextRequestBudget.CaptureUsage(candidate.Model.Ref,
@@ -283,7 +309,7 @@ public sealed partial class Agent
                 : session.Header.ReasoningLevel;
             var state = new TurnContextState(sessionStore.ReadModelContext(session));
             var candidate = await PrepareCandidateAsync(model, session, workspace, new ContextCompactionTurn(), state,
-                ContextCompactionTrigger.Manual, selection, requiresVision: false, allowTools: true,
+                ContextCompactionTrigger.Manual, selection, allowTools: true,
                 includeGoalTool: goals is not null && !session.Header.Archived, includeAskUser: false,
                 supplementPrompt: null, turnInstructions: null, ct).ConfigureAwait(false);
             var prepared = candidate.Preparation;
@@ -291,6 +317,9 @@ public sealed partial class Agent
                 ? ContextRequestBudget.CaptureUsage(model.Ref, prepared.Request, prepared.Estimate,
                     boundModelRef: session.Header.ModelRef ?? model.Ref)
                 : null;
+            // Keep the existing occupancy contract. History is only captured from actual main requests.
+            if (contextUsage is not null)
+                contextUsage = contextUsage with { History = state.ModelContext.ContextUsage?.History };
             state.ModelContext = state.ModelContext with { ContextUsage = contextUsage };
             sessionStore.SaveModelContext(session, state.ModelContext);
             return new ContextCompactionResult(!prepared.CanSend ? "failed" : state.PendingCompaction ? "compacted" : "noop",

@@ -848,6 +848,10 @@ function getValue(): string {
   return value.value
 }
 
+function getDraft(): ComposerDraft {
+  return { value: value.value, images: [...images.value], files: [...attachedFiles.value] }
+}
+
 function populate(nextValue: string, nextImages?: ImageAttachment[], nextFiles?: FileAttachment[]): void {
   value.value = nextValue
   images.value = nextImages ? [...nextImages] : []
@@ -880,7 +884,7 @@ function restoreSubmittedDraft(text: string, nextImages: ImageAttachment[], next
   if (!hasDraft.value) populate(text, nextImages, nextFiles)
 }
 
-defineExpose({ focus, setValue, getValue, populate, clearDraft, clearSubmittedDraft, restoreSubmittedDraft })
+defineExpose({ focus, setValue, getValue, getDraft, populate, clearDraft, clearSubmittedDraft, restoreSubmittedDraft })
 watch([value, () => props.obscured], resizeTextareaFallback, { flush: 'post' })
 
 let textareaResizeObserver: ResizeObserver | undefined

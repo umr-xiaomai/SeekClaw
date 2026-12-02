@@ -19,6 +19,7 @@ public sealed class ToolContext
     public string CallId { get; init; } = "";
     public string? ToolBatchId { get; init; }
     public string SessionId { get; init; } = "";
+    internal Func<string, bool>? CanReadSession { get; init; }
     internal GoalExecution? GoalExecution { get; init; }
     public string? TurnRequestId { get; init; }
     public Func<string, IReadOnlyList<string>, CancellationToken, Task<string>>? AskUser { get; init; }

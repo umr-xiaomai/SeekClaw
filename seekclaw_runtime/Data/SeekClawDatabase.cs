@@ -159,6 +159,8 @@ public sealed class SeekClawDatabase
             CREATE INDEX IF NOT EXISTS ix_sessions_scope_updated
                 ON sessions(scope, archived, updated_at DESC);
 
+            CREATE INDEX IF NOT EXISTS ix_sessions_id ON sessions(id);
+
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 scope TEXT NOT NULL,

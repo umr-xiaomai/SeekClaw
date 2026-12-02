@@ -102,7 +102,7 @@ public sealed partial class Agent
         if (!networkEnabled)
             available = available.Where(tool => !tool.RequiresNetwork).ToList();
 
-        if (!model.Model.Capabilities.Vision)
+        if (!ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model))
             available = available.Where(tool => !tool.RequiresVision).ToList();
 
         if (mode.IsReadOnly())

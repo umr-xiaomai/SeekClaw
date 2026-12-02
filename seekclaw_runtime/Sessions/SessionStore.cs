@@ -74,7 +74,7 @@ public interface ISessionStore
     void DeleteAll(WorkspaceInfo workspace);
 }
 
-public sealed partial class SessionStore : ISessionStore
+public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
 {
     private static readonly GateTable SessionGates = new();
     private static readonly GateTable MigrationGates = new();

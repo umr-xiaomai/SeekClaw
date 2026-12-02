@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Workspaces;
 
@@ -8,10 +9,40 @@ namespace SeekClaw.Runtime.Sessions;
 /// Fast in-memory session store used by sub-agents. Avoids SQLite disk I/O
 /// and prevents transient sub-agent runs from cluttering user session lists.
 /// </summary>
-public sealed class InMemorySessionStore : ISessionStore
+public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
 {
     private readonly ConcurrentDictionary<string, AgentSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private long _nextMessageId;
+
+    SessionHistoryPage ISessionHistoryReader.ReadHistory(string sessionId, SessionHistoryCursor? cursor, int byteBudget,
+        CancellationToken ct)
+    {
+        if (!_sessions.TryGetValue(sessionId, out var session) || session.Header.Id != sessionId)
+            return new(SessionHistoryStatus.NotFound, []);
+        lock (session)
+        {
+            if (!Owns(session)) return new(SessionHistoryStatus.NotFound, []);
+            return SessionHistory.BuildPage(ReadRows(), cursor, byteBudget);
+        }
+
+        IEnumerable<SessionHistory.Row> ReadRows()
+        {
+            for (var i = 0; i < session.MessageIds.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var id = session.MessageIds[i];
+                if (id < cursor?.MessageId) continue;
+                var message = session.Messages[i];
+                if (message.Text.Length == 0 || message.Role is not (ChatRole.User or ChatRole.Assistant)
+                    || (message.Role == ChatRole.User && SessionHistory.IsDirective(message.Text))) continue;
+                var role = message.Role == ChatRole.User ? "user" : "assistant";
+                var bytes = Encoding.UTF8.GetBytes(message.Text);
+                var offset = cursor is { } start && id == start.MessageId ? start.ByteOffset : 0;
+                var length = Math.Min(byteBudget + 1, bytes.Length - offset);
+                yield return new(id, role, length > 0 ? bytes.AsSpan(offset, length).ToArray() : [], bytes.Length);
+            }
+        }
+    }
 
     public AgentSession Create(
         WorkspaceInfo workspace,

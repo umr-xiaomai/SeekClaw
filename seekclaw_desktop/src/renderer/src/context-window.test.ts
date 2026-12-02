@@ -9,6 +9,10 @@ import type { ThreadItem } from './types'
 const modelRef = 'supplier/model'
 const snapshot = { modelRef, contextWindow: 128_000, usedTokens: 43_000, estimated: false,
   toolContext: { toolCount: 2, callCount: 3, tokens: 11_500 } }
+const requestHistory = {
+  originalMessages: 13, summaries: 1, toolResults: 2, images: 0, omittedImages: 3,
+  imageOmissions: [{ reason: 'model', count: 1 }, { reason: 'budget', count: 2 }]
+}
 const firstRequest = { inputTokens: 1_000, totalInputTokens: 40_000, outputTokens: 100,
   cachedInputTokens: 39_000, elapsedMs: 2_000, reasoningTokens: 50 }
 const secondRequest = { inputTokens: 2_000, totalInputTokens: 43_000, outputTokens: 200,
@@ -122,6 +126,46 @@ describe('Composer context metrics', () => {
   })
 })
 
+describe('Native request history details', () => {
+  it('restores counts for the actual request, including zero, and respects the bound model', () => {
+    const owner = thread()
+    const fallback = { ...snapshot, modelRef: 'backup/fallback', boundModelRef: modelRef, history: requestHistory }
+    expect(beginThreadSessionReload(owner)(history({ contextUsage: fallback }))).toBe(true)
+    expect(buildContextWindowView(owner, modelRef)).toMatchObject({
+      contextModelRef: 'backup/fallback', history: requestHistory
+    })
+    expect(buildContextWindowView(owner, 'backup/fallback').history).toBeUndefined()
+    expect(buildContextWindowView({ ...owner, hasStarted: false }, modelRef).history).toBeUndefined()
+  })
+
+  it.each([undefined, null, [], {}, { images: '3', summaries: -1, toolResults: 0.5, originalMessages: Infinity }])(
+    'preserves token metrics with legacy or unusable history (%j)', (history) => {
+      const parsed = readContextUsage({ ...snapshot, history })
+      expect(parsed).toEqual(readContextUsage(snapshot))
+      expect(parsed?.history).toBeUndefined()
+    }
+  )
+
+  it('decodes partial counts and groups future image omission reasons', () => {
+    const parsed = readContextUsage({ ...snapshot, history: {
+      originalMessages: 7, toolResults: Number.MAX_SAFE_INTEGER + 1, images: 0, omittedImages: 8,
+      imageOmissions: [
+        null, { reason: 'model', count: -1 }, { reason: 'budget', count: '1' },
+        { reason: 'recency', count: 1 }, { reason: 'budget', count: 1 },
+        { reason: 'checkpoint', count: 2 }, { reason: 'recency', count: 1 },
+        { reason: 'future-reason', count: 2 }, { count: 1 }
+      ]
+    } })
+    expect(parsed?.history).toEqual({
+      originalMessages: 7, images: 0, omittedImages: 8,
+      imageOmissions: [
+        { reason: 'recency', count: 2 }, { reason: 'budget', count: 1 },
+        { reason: 'checkpoint', count: 2 }, { reason: 'other', count: 3 }
+      ]
+    })
+  })
+})
+
 describe('Composer context usage routing', () => {
   it('tracks the owning live request without an assistant bubble, and ignores stale or mismatched events', () => {
     const active = thread({ id: 'other', sessionId: 'other-session', running: true, requestId: 1 })
@@ -133,7 +177,7 @@ describe('Composer context usage routing', () => {
       scheduleQueuedDrain: vi.fn(), reloadBackgroundThreadIfIdle: vi.fn()
     })
     const usage = { event: 'usage', data: modelRef, requestMethod: 'chat', id: 3, sessionId: 'session' } as const
-    const fallback = { ...snapshot, modelRef: 'backup/fallback', boundModelRef: modelRef }
+    const fallback = { ...snapshot, modelRef: 'backup/fallback', boundModelRef: modelRef, history: requestHistory }
     handler({ ...usage, details: firstRequest }) // auxiliary usage before the first main step
     expect(owner.turnUsage).toBeUndefined()
     handler({ ...usage, details: { ...mainRequest(1, firstRequest), contextUsage: { ...fallback, usedTokens: 40_000 } } })
@@ -145,7 +189,9 @@ describe('Composer context usage routing', () => {
     handler({ ...usage, id: 4, details: { ...secondRequest, contextUsage: { ...snapshot, usedTokens: 6 } } })
     expect(owner.hasStarted).toBe(true)
     expect(owner.contextUsage).toEqual(fallback)
-    expect(buildContextWindowView(owner, modelRef).contextModelRef).toBe('backup/fallback')
+    expect(buildContextWindowView(owner, modelRef)).toMatchObject({
+      contextModelRef: 'backup/fallback', history: requestHistory
+    })
     expect(owner.turnUsage).toMatchObject({ requestId: 3, steps: [1, 2], metrics: { totalInputTokens: 83_000, outputTokens: 300 } })
     expect(owner.stats).toMatchObject({ totalInputTokens: 163_000, outputTokens: 500 })
     expect(active.turnUsage).toBeUndefined()

@@ -3,6 +3,8 @@ import {
   ArrowDown,
   ArrowUp,
   Bug,
+  ChevronDown,
+  ChevronUp,
   CornerDownLeft,
   Folder,
   Hammer,
@@ -11,14 +13,22 @@ import {
   PanelLeft,
   RefreshCw,
   Telescope,
-  Trash2
+  Trash2,
+  X
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { AppearanceTheme, AppInfo, DaemonMessage, DaemonState } from '../../shared/ipc'
 import { setInputSessionTitle, showsSessionTitleSkeleton } from './session-title'
-import { acpModeChoices, decodeAcpSession, decodeAcpStatus, decodeAcpUsage, isAcpMode, resolveAcpMode, type AcpContextUsage, type AcpHistoryPreview, type AcpMode, type AcpSessionOptions, type AcpStatus } from '../../shared/acp'
+import {
+  acpModeChoices, decodeAcpHistoryPreview, decodeAcpSession, decodeAcpStatus, decodeAcpUsage,
+  isAcpHistoryConfirmationRequired, isAcpMode, resolveAcpMode,
+  type AcpContextUsage, type AcpMode, type AcpSessionOptions, type AcpStatus
+} from '../../shared/acp'
 import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type UserQuestion } from '../../shared/user-questions'
 import AppTitleBar from './components/AppTitleBar.vue'
+import WorkspaceSearchDialog from './components/WorkspaceSearchDialog.vue'
+import WorkspaceSearchTrigger from './components/WorkspaceSearchTrigger.vue'
+import { adjacentSearchIndex, searchMessages, searchTasks, type SearchScope } from './workspace-search'
 import ActivityBar from './components/ActivityBar.vue'
 import AboutDialog from './components/AboutDialog.vue'
 import Composer from './components/Composer.vue'
@@ -30,6 +40,8 @@ import InlineApprovalCard from './components/InlineApprovalCard.vue'
 import InlineQuestionCard from './components/InlineQuestionCard.vue'
 
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import AcpHistoryPreview from './components/AcpHistoryPreview.vue'
+import { restoreAcpHistoryDraft, useAcpHistoryConsent, type AcpHistoryConsent } from './acp-history-consent'
 import ConversationProcess from './components/ConversationProcess.vue'
 import SubAgentConversationPanel from './components/SubAgentConversationPanel.vue'
 import ConversationBrowserPanel from './components/ConversationBrowserPanel.vue'
@@ -61,7 +73,7 @@ import GitWorkspacePanel from './components/GitWorkspacePanel.vue'
 import { createToolDiffPreview, type ToolDiffPreview } from './conversation-diffs'
 import ConversationTimeline from './components/ConversationTimeline.vue'
 import ConversationCompactionNotice from './components/ConversationCompactionNotice.vue'
-import { saveTaskDraft } from './composer-drafts'
+import { getTaskDraft, saveTaskDraft, type ComposerDraft } from './composer-drafts'
 import { extractConversationTurns, type ConversationTurn } from './components/conversation-turns'
 
 import ProjectPropertiesDialog from './components/ProjectPropertiesDialog.vue'
@@ -378,6 +390,10 @@ const acpStatus = ref<AcpStatus>()
 const acpEnabled = computed(() => localAcp && acpStatus.value?.enabled === true)
 const acpSwitching = computed(() => localAcp && acpStatus.value?.switching === true)
 const acpPreflight = ref(false)
+const acpHistoryRetry = reactive(new Set<string>())
+const { historyReview, reviewHistory, settleHistoryReview, toggleHistoryOption, refreshHistoryReview } = useAcpHistoryConsent()
+const acpHistoryDialog = { title: '将以下历史发送给 Antigravity？', message: '', confirmLabel: '发送历史并继续' }
+const acpHistoryRetryNotice = 'Antigravity 会话绑定已中断或历史已变化，本轮消息已退回草稿。请再次点击发送，核对最新历史预览。'
 const acpQuotaScope = computed(() => {
   const status = acpStatus.value
   if (!acpEnabled.value || !daemonState.value.connected || !status?.available || acpSwitching.value) return
@@ -500,6 +516,15 @@ const autoFollowConversation = ref(true)
 const conversationLoading = ref(false)
 const conversationLoadError = ref('')
 const conversationQuery = ref('')
+const searchHitId = ref('')
+const searchDialog = ref<InstanceType<typeof WorkspaceSearchDialog> | null>(null)
+const searchOpen = ref(false)
+// Keep the native browser view below the overlay until its exit transition finishes.
+const searchOverlayOpen = ref(false)
+const searchScope = ref<SearchScope>('global')
+const searchQuery = ref('')
+let searchReturnFocus: HTMLElement | null = null
+let searchSelection: { scope: SearchScope; id: string; query: string; threadId: string } | null = null
 const turnHeights = shallowReactive(new Map<string, number>())
 const expandedProcesses = shallowReactive(new Map<string, boolean>())
 const emptyActivityDisclosures: ReadonlySet<string> = new Set()
@@ -1879,6 +1904,125 @@ const conversationTurns = computed(() => projectConversationTurns(conversationIt
   assistantId: activeThread.value?.assistantId
 }))
 
+const canSearchConversation = computed(() => Boolean(activeThread.value && (
+  activeThread.value.sessionId || activeThread.value.messages.length || conversationLoading.value
+)))
+const searchResults = computed(() => {
+  if (!searchOverlayOpen.value) return []
+  if (searchScope.value === 'global') return searchTasks(threads.value, projects.value, searchQuery.value)
+  if (conversationLoading.value || conversationLoadError.value) return []
+  return searchMessages(conversationTurns.value, searchQuery.value)
+})
+const conversationHits = computed(() => searchMessages(conversationTurns.value, conversationQuery.value))
+const searchHitIndex = computed(() => conversationHits.value.findIndex(result => result.id === searchHitId.value))
+const selectedSearchHitId = computed(() => searchQuery.value.trim() === conversationQuery.value ? searchHitId.value : '')
+
+function openSearch(scope: SearchScope, trigger?: HTMLElement): void {
+  if (searchOpen.value) {
+    searchScope.value = scope
+    searchDialog.value?.focusInput()
+    return
+  }
+  searchReturnFocus = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+  searchSelection = null
+  searchQuery.value = scope === 'conversation' ? conversationQuery.value : ''
+  searchScope.value = scope
+  searchOverlayOpen.value = true
+  searchOpen.value = true
+}
+
+function openGlobalSearch(event: MouseEvent): void {
+  openSearch('global', event.currentTarget as HTMLElement)
+}
+
+function handleSearchShortcut(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey
+    || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f' || activePage.value !== 'main'
+    || (!searchOpen.value && document.querySelector('dialog[open], [aria-modal="true"]'))) return
+  event.preventDefault()
+  openSearch(canSearchConversation.value ? 'conversation' : 'global')
+}
+
+function closeSearch(): void {
+  searchOpen.value = false
+}
+
+function selectSearchResult(id: string): void {
+  if (!searchOpen.value) return
+  searchSelection = { scope: searchScope.value, id, query: searchQuery.value.trim(), threadId: activeThreadId.value }
+  closeSearch()
+}
+
+function restoreSearchFocus(): void {
+  const visible = (element: HTMLElement | null): element is HTMLElement => Boolean(
+    element?.isConnected && element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden'
+  )
+  const target = visible(searchReturnFocus) ? searchReturnFocus
+    : [...document.querySelectorAll<HTMLElement>('[data-search-trigger]')].find(visible)
+  target?.focus({ preventScroll: true })
+  searchReturnFocus = null
+}
+
+async function finishSearchClose(): Promise<void> {
+  if (searchOpen.value) return
+  searchOverlayOpen.value = false
+  const selection = searchSelection
+  searchSelection = null
+  restoreSearchFocus()
+  if (!selection) return
+  if (selection.scope === 'global') {
+    if (selection.id === activeThreadId.value) {
+      if (browserOccupiesChat.value) toggleBrowserExpanded()
+    } else {
+      await selectThread(selection.id)
+      if (selection.id === activeThreadId.value && browserOccupiesChat.value) toggleBrowserExpanded()
+    }
+  } else if (selection.threadId === activeThreadId.value) {
+    if (browserOccupiesChat.value) toggleBrowserExpanded()
+    conversationQuery.value = selection.query
+    await jumpToSearchHit(selection.id, true)
+  }
+}
+
+async function jumpToSearchHit(id: string, focus = false): Promise<void> {
+  const threadId = activeThreadId.value
+  const container = scrollArea.value
+  const hit = conversationHits.value.find(result => result.id === id)
+  if (!container || !hit) return
+  searchHitId.value = id
+  timelineJump = null
+  autoFollowConversation.value = false
+  await nextTick()
+  if (threadId !== activeThreadId.value || searchHitId.value !== id || scrollArea.value !== container) return
+  const target = container.querySelector<HTMLElement>('[data-search-current-hit]')
+  if (!target) return
+  const rect = target.getBoundingClientRect()
+  const offset = Math.max(12, (container.clientHeight - rect.height) / 2)
+  container.scrollTo({ top: container.scrollTop + rect.top - container.getBoundingClientRect().top - offset, behavior: 'instant' })
+  conversationScrollTop.value = container.scrollTop
+  activeTurnId.value = hit.turnId
+  timelineJump = { threadId, scrollTop: container.scrollTop }
+  if (focus) target.focus({ preventScroll: true })
+  triggerMessagePulse(target)
+}
+
+function navigateSearchHits(direction: -1 | 1): void {
+  const index = adjacentSearchIndex(searchHitIndex.value, conversationHits.value.length, direction)
+  const hit = conversationHits.value[index]
+  if (hit) void jumpToSearchHit(hit.id)
+}
+
+function clearConversationSearch(): void {
+  conversationQuery.value = ''
+  searchHitId.value = ''
+}
+
+watch(activeThreadId, () => {
+  clearConversationSearch()
+  if (searchOpen.value && searchScope.value === 'conversation') closeSearch()
+})
+watch(activePage, (page) => { if (page !== 'main') closeSearch() })
+
 /** Measure the same turn units that are rendered, including their disclosure state. */
 const virtualWindow = computed(() => computeConversationVirtualWindow({
   items: conversationTurns.value,
@@ -1970,11 +2114,15 @@ async function regenerateMessage(message: ChatMessage): Promise<void> {
   await runMessageTurn(thread, promptMessage.content, promptMessage.images ?? [], promptMessage.files)
 }
 
-interface AcpTurnOptions {
+interface AcpTurnOptions extends AcpHistoryConsent {
   acpMode: AcpMode
   acpModel?: string
   acpReasoning?: string
-  acpHistoryRevision?: string
+}
+
+interface PreparedAcpTurn {
+  options: AcpTurnOptions
+  isCurrent: () => boolean
 }
 
 function acpScopeKey(thread: ThreadItem, project?: ProjectItem): string {
@@ -2104,32 +2252,28 @@ function changeAcpSelection(key: 'mode' | 'model' | 'reasoning', value: string):
   acpSelections.set(thread.id, selection)
 }
 
-async function prepareAcpTurn(thread: ThreadItem, project?: ProjectItem): Promise<AcpTurnOptions | undefined> {
+async function prepareAcpTurn(thread: ThreadItem, project?: ProjectItem): Promise<PreparedAcpTurn | undefined> {
   if (!daemonState.value.connected) throw new Error('请先连接 SeekClaw Runtime。')
   const sessionId = thread.sessionId
   const scope = sessionScope(thread, project)
   const scopeKey = acpScopeKey(thread, project)
   const backendRevision = acpBackendRevision
-  let revision: string | undefined
-  if (sessionId) {
-    const response = await window.seekclaw.daemon.request('acp.historyPreview', { ...scope, sessionId }, { timeoutMs: 20_000 })
-    const preview = (typeof response.details?.required === 'boolean' ? response.details : JSON.parse(response.data)) as AcpHistoryPreview
-    if (!preview || typeof preview.required !== 'boolean') throw new Error('Runtime 返回了无效的历史预览。')
-    if (preview.required) {
-      if (typeof preview.text !== 'string' || !preview.text.trim() || typeof preview.revision !== 'string' || !preview.revision)
-        throw new Error('无法预览待发送给 Antigravity 的历史。')
-      if (!await confirmAction({
-        title: '将以下历史发送给 Antigravity？',
-        message: preview.text,
-        confirmLabel: '发送历史并继续'
-      })) return
-      revision = preview.revision
-    }
-  }
-  // Session or mode changes during the consent dialog invalidate the pending send.
-  if (thread !== activeThread.value || sessionId !== thread.sessionId || thread.archived || thread.running
-    || scopeKey !== activeAcpScope.value || backendRevision !== acpBackendRevision
-    || !acpEnabled.value || acpSwitching.value || !daemonState.value.connected) return
+  const selectionToken = conversationSelectionToken.value
+  const isCurrent = () => selectionToken === conversationSelectionToken.value && thread === activeThread.value
+    && sessionId === thread.sessionId && !thread.archived && !thread.running
+    && scopeKey === activeAcpScope.value && backendRevision === acpBackendRevision
+    && acpEnabled.value && !acpSwitching.value && daemonState.value.connected
+
+  const consent = sessionId ? await reviewHistory(async (messageIds) => {
+    const response = await window.seekclaw.daemon.request('acp.historyPreview', {
+      ...scope, sessionId, acpHistoryMessageIds: messageIds
+    }, { timeoutMs: 20_000 })
+    const preview = decodeAcpHistoryPreview(typeof response.details?.required === 'boolean'
+      ? response.details : JSON.parse(response.data))
+    if (!preview) throw new Error('Runtime 返回了无效的历史预览。')
+    return preview
+  }, isCurrent) : {}
+  if (!consent || !isCurrent()) return
   const selection = acpSelections.get(thread.id)
   const capabilities = acpOptionsFor(thread, project)
   // A loaded remote session may still have the old override. Restore the
@@ -2144,10 +2288,13 @@ async function prepareAcpTurn(thread: ThreadItem, project?: ProjectItem): Promis
   const mode = resolveAcpMode(capabilities, selection?.mode)
   if (!mode) throw new Error('请选择一个可用的 Antigravity 执行模式。')
   return {
-    acpMode: mode,
-    ...(model && (selection?.model !== null || !fresh) ? { acpModel: model } : {}),
-    ...(reasoning && (selection?.reasoning !== null || !fresh || (model && selection?.model !== null)) ? { acpReasoning: reasoning } : {}),
-    ...(revision ? { acpHistoryRevision: revision } : {})
+    isCurrent,
+    options: {
+      acpMode: mode,
+      ...(model && (selection?.model !== null || !fresh) ? { acpModel: model } : {}),
+      ...(reasoning && (selection?.reasoning !== null || !fresh || (model && selection?.model !== null)) ? { acpReasoning: reasoning } : {}),
+      ...consent
+    }
   }
 }
 
@@ -2165,13 +2312,14 @@ async function sendMessage(content: string, images: ImageAttachment[], files?: F
       acpNotice.value = 'Antigravity ACP 仅支持本机工作目录。'
       return
     }
+    const draft = composer.value?.getDraft() ?? { value: content, images, files: files ?? [] }
     acpPreflight.value = true
-    let options: AcpTurnOptions | undefined
-    try { options = await prepareAcpTurn(thread, project) }
+    let prepared: PreparedAcpTurn | undefined
+    try { prepared = await prepareAcpTurn(thread, project) }
     catch (error) { acpNotice.value = error instanceof Error ? error.message : String(error) }
     finally { acpPreflight.value = false }
-    if (!options) return
-    await runMessageTurn(thread, content, images, files, false, options)
+    if (!prepared) return
+    await runMessageTurn(thread, content, images, files, false, { ...prepared, draft })
     return
   }
   if (thread.running || thread.queueDraining) {
@@ -2436,8 +2584,9 @@ async function runMessageTurn(
   images: ImageAttachment[],
   files?: FileAttachment[],
   resumeGoal = false,
-  acpOptions?: AcpTurnOptions
+  acpTurn?: PreparedAcpTurn & { draft: ComposerDraft }
 ): Promise<void> {
+  const acpOptions = acpTurn?.options
   // A browser/worktree preparation can begin as a pending model change resolves.
   // Recheck both operations after every wait before claiming the first turn.
   let pending: Promise<void> | Promise<string> | undefined
@@ -2455,7 +2604,15 @@ async function runMessageTurn(
     }
     return
   }
-  if (acpOptions && thread.id === activeThreadId.value) composer.value?.clearSubmittedDraft(thread.id)
+  if (acpTurn) {
+    if (!acpTurn.isCurrent()) return
+    composer.value?.clearSubmittedDraft(thread.id)
+    acpHistoryRetry.delete(thread.id)
+  }
+  const previousUpdatedAt = thread.updatedAt
+  const previousContextBudgetNotice = thread.contextBudgetNotice
+  const previousTurnUsage = thread.turnUsage
+  const previousAcpUsage = acpTurn && thread.sessionId ? acpUsage.get(thread.sessionId) : undefined
   thread.contextBudgetNotice = undefined
   const { modelRef, reasoningLevel } = modelSettingsFor(thread)
   const hasUnsavedReasoning = !acpOptions && nextTurnReasoning.has(thread.id)
@@ -2497,6 +2654,7 @@ async function runMessageTurn(
   thread.requestId = undefined
   let terminalAssistant = assistant
   let backendMismatch = false
+  let acpHistoryRejected = false
   autoFollowConversation.value = true
   await scrollToBottom(false, true)
 
@@ -2537,9 +2695,13 @@ async function runMessageTurn(
       ...(resumeGoal ? { resumeGoal: true } : {}),
       ...scope
     }, { timeoutMs: CHAT_FIRST_EVENT_TIMEOUT_MS })
+    rememberFinishedRequest(thread, response.id)
+    if (acpTurn && isAcpHistoryConfirmationRequired(response)) {
+      acpHistoryRejected = true
+      return
+    }
     if (!resumeGoal) thread.hasStarted = true
     pendingQuestions.value = pendingQuestions.value.filter((question) => !finishesQuestionTurn(response, question))
-    rememberFinishedRequest(thread, response.id)
     const turnAssistantBubbles = thread.messages.slice(turnStartIndex).filter((item) => item.role === 'assistant')
     const finalAssistant = turnAssistantBubbles[turnAssistantBubbles.length - 1] ?? assistant
     terminalAssistant = finalAssistant
@@ -2573,9 +2735,17 @@ async function runMessageTurn(
     // A terminal event may already have started the next queued turn. Do not let
     // this older request clear that newer turn's state.
     if (thread.activeTurnToken !== turnToken) return
+    if (acpHistoryRejected) {
+      // The worker rejected this request before storing the user message or prompting.
+      thread.messages.splice(turnStartIndex)
+      thread.updatedAt = previousUpdatedAt
+      thread.contextBudgetNotice = previousContextBudgetNotice
+      thread.turnUsage = previousTurnUsage
+      if (thread.sessionId && previousAcpUsage) acpUsage.set(thread.sessionId, previousAcpUsage)
+    }
     if (acpOptions) {
       thread.titleGenerating = false
-      if (thread.requestId !== undefined || terminalAssistant.state !== 'error') void refreshAcpQuota()
+      if (!acpHistoryRejected && (thread.requestId !== undefined || terminalAssistant.state !== 'error')) void refreshAcpQuota()
     }
     if (acpOptions && thread.sessionId) {
       pendingApprovals.value = removeFinishedApprovals(pendingApprovals.value, {
@@ -2600,6 +2770,15 @@ async function runMessageTurn(
     thread.requestId = undefined
     thread.assistantId = undefined
     thread.phase = undefined
+    if (acpTurn && acpHistoryRejected) {
+      const targetComposer = thread.id === activeThreadId.value ? composer.value : undefined
+      const newer = targetComposer?.getDraft() ?? getTaskDraft(thread.id)
+      const restored = restoreAcpHistoryDraft(acpTurn.draft, newer)
+      if (targetComposer) targetComposer.populate(restored.value, restored.images, restored.files)
+      else saveTaskDraft(thread.id, restored.value, restored.images, restored.files)
+      acpHistoryRetry.add(thread.id)
+      return
+    }
     if (thread.sessionId && terminalAssistant.state !== 'error') {
       await reloadThreadSession(thread, project).catch(() => undefined)
     } else if (thread.sessionId && !thread.hasStarted) {
@@ -2849,6 +3028,8 @@ watch([acpEnabled, acpSwitching], ([enabled, switching]) => {
 })
 
 function handleDaemonMessage(event: DaemonMessage): void {
+  // The matching chat response owns rollback. Keep this event out of the generic error bubble path.
+  if (localAcp && isAcpHistoryConfirmationRequired(event)) return
   if (event.event === 'acp.changed') {
     if (localAcp) {
       const status = decodeAcpStatus(event.details)
@@ -3499,6 +3680,7 @@ watch(activePage, () => {
 }, { flush: 'sync' })
 
 onMounted(async () => {
+  document.addEventListener('keydown', handleSearchShortcut)
   applyTheme(theme.value)
   applyAccentColor(accentColor.value)
   applyFontFamily(fontFamily.value)
@@ -3538,12 +3720,14 @@ onMounted(async () => {
   measureConversationViewport()
   window.addEventListener('resize', scheduleConversationViewportMeasure)
   if (!daemonState.value.connected) projects.value.forEach((project) => { project.loaded = true })
-  if (activeThread.value && !imagePreview.value && !activePropertiesProject.value && !createProjectOpen.value) {
+  if (activeThread.value && !searchOverlayOpen.value && !imagePreview.value && !activePropertiesProject.value && !createProjectOpen.value) {
     composer.value?.focus()
   }
 })
 
 onBeforeUnmount(() => {
+  settleHistoryReview(false)
+  document.removeEventListener('keydown', handleSearchShortcut)
   appReadyForRecovery = false
   if (viewportMeasureRafId !== null) {
     cancelAnimationFrame(viewportMeasureRafId)
@@ -3620,6 +3804,9 @@ watch(theme, applyTheme)
               @reset-width="handleSidebarResetWidth"
               @toggle-sidebar="hideSidebarFromControl"
             >
+              <template #search>
+                <WorkspaceSearchTrigger :expanded="searchOpen" @open="openGlobalSearch" />
+              </template>
               <template #footer>
                 <ActivityBar
                   :version="appInfo.version"
@@ -3640,6 +3827,7 @@ watch(theme, applyTheme)
               @click="showSidebarFromToolbar">
               <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
             </button>
+            <WorkspaceSearchTrigger v-if="!effectiveSidebarOpen && !browserOccupiesChat" :expanded="searchOpen" @open="openGlobalSearch" />
             <div class="conversation-title" :title="conversationFullTitle">
               <span v-if="conversationProjectName" class="conversation-title-project">
                 <Folder :size="12" aria-hidden="true" />
@@ -3650,7 +3838,6 @@ watch(theme, applyTheme)
               <strong v-else>{{ conversationTitle }}</strong>
             </div>
             <ConversationToolbar
-              v-model="conversationQuery"
               :context-key="`${activePage}:${activeThreadId}:${activeProject?.id || ''}`"
               :has-project="Boolean(activeProject)"
               :has-workspace="Boolean(activeProject || runtimeWorkspacePath)"
@@ -3676,6 +3863,16 @@ watch(theme, applyTheme)
           </header>
 
           <p v-if="browserError" class="inline-error" role="alert">{{ browserError }}</p>
+          <div v-if="conversationQuery && !conversationLoading" class="conversation-search-navigation" role="group" aria-label="会话搜索结果">
+            <span class="conversation-search-query" :title="conversationQuery">{{ conversationQuery }}</span>
+            <span data-search-position role="status">{{ searchHitIndex + 1 }} / {{ conversationHits.length }}</span>
+            <button type="button" class="icon-button" aria-label="上一个匹配" title="上一个匹配" data-search-previous
+              :disabled="!conversationHits.length" @click="navigateSearchHits(-1)"><ChevronUp :size="15" aria-hidden="true" /></button>
+            <button type="button" class="icon-button" aria-label="下一个匹配" title="下一个匹配" data-search-next
+              :disabled="!conversationHits.length" @click="navigateSearchHits(1)"><ChevronDown :size="15" aria-hidden="true" /></button>
+            <button type="button" class="icon-button" aria-label="退出会话搜索" title="退出会话搜索"
+              @click="clearConversationSearch"><X :size="15" aria-hidden="true" /></button>
+          </div>
           <p v-if="sidebarActionError" class="inline-error" role="alert">{{ sidebarActionError }}</p>
           <ConversationTimeline
             v-if="userTurns.length > 0"
@@ -3713,7 +3910,7 @@ watch(theme, applyTheme)
                   :execution-workspace="activeThread.executionWorkspace"
                   :phase="activeThread.phase" :awaiting-user="Boolean(activeQuestion || activePendingApproval)"
                   :approval-call-ids="approvalCallIds" :active-approval-call-id="activePendingApproval?.callId"
-                  :assistant-id="activeThread.assistantId" :query="conversationQuery"
+                  :assistant-id="activeThread.assistantId" :query="conversationQuery" :search-hit-id="searchHitId"
                   :expanded="expandedProcesses.get(turnViewKey(turn.id)) ?? false"
                   :activity-disclosures="turnActivityDisclosures.get(turnViewKey(turn.id)) ?? emptyActivityDisclosures"
                   :sub-agent-disclosures="turnSubAgentDisclosures.get(turnViewKey(turn.id))"
@@ -3898,7 +4095,7 @@ watch(theme, applyTheme)
               </template>
             </Composer>
             <p v-if="acpEnabled || acpSwitching" class="composer-caption" role="status">
-              {{ acpSwitching ? '正在切换对话后端…' : acpPreflight ? '正在确认发送内容…' : acpNotice || acpDiscoveryError || 'Antigravity ACP · 原生审批模式、目标、提示词优化和 /compact 不可用' }}
+              {{ acpSwitching ? '正在切换对话后端…' : acpPreflight ? '正在确认发送内容…' : acpNotice || (activeThread && acpHistoryRetry.has(activeThread.id) ? acpHistoryRetryNotice : acpDiscoveryError) || 'Antigravity ACP · 原生审批模式、目标、提示词优化和 /compact 不可用' }}
             </p>
             <p v-else-if="composerCaption" class="composer-caption">{{ composerCaption }}</p>
           </footer>
@@ -3924,13 +4121,14 @@ watch(theme, applyTheme)
         </Transition>
         <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
           :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat"
-          :conversation-running="busy" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="panelResize.browser"
+          :conversation-running="busy" :suspended="Boolean(imagePreview)" :search-overlay-open="searchOverlayOpen" @changed="handleBrowserState" @resize="panelResize.browser"
           @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
           <template #leading>
             <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"
               type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false" @click="showSidebarFromToolbar">
               <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
             </button>
+            <WorkspaceSearchTrigger v-if="browserOccupiesChat && !effectiveSidebarOpen" :expanded="searchOpen" @open="openGlobalSearch" />
           </template>
         </ConversationBrowserPanel>
         <WorkspaceSidePanel v-else-if="browserPanelOpen && !imagePreview" title="会话浏览器" aria-label="会话浏览器"
@@ -4000,6 +4198,10 @@ watch(theme, applyTheme)
       </div>
     </div>
 
+    <WorkspaceSearchDialog :open="searchOpen" v-model:scope="searchScope" v-model:query="searchQuery"
+      :results="searchResults" :can-search-conversation="canSearchConversation" :conversation-loading="conversationLoading"
+      :selected-hit-id="selectedSearchHitId" @close="closeSearch" @closed="finishSearchClose" @select="selectSearchResult" />
+
     <AboutDialog :open="aboutOpen" :app-info="appInfo" @close="aboutOpen = false" />
 
 
@@ -4047,11 +4249,50 @@ watch(theme, applyTheme)
       @decide="decideBrowserApproval"
     />
 
-    <ConfirmDialog />
+    <ConfirmDialog :options="historyReview ? acpHistoryDialog : undefined"
+      :confirm-disabled="historyReview && !historyReview.preview" @decide="settleHistoryReview">
+      <template v-if="historyReview" #message="{ descriptionId }">
+        <AcpHistoryPreview :description-id="descriptionId" :options="historyReview.options"
+          :selected="historyReview.selected" :text="historyReview.preview?.text"
+          :loading="historyReview.loading" :error="historyReview.error"
+          @toggle="toggleHistoryOption" @retry="refreshHistoryReview" />
+      </template>
+    </ConfirmDialog>
   </div>
 </template>
 
 <style scoped>
+.sidebar-slide-leave-active :deep([data-search-trigger]) {
+  visibility: hidden;
+}
+
+.conversation-search-navigation {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+  padding: 2px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.conversation-search-query {
+  margin-inline-end: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-search-navigation > [role='status'] { white-space: nowrap; }
+.conversation-scroll :deep([data-search-current-hit]) {
+  outline: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+
 .browser-dock-empty {
   flex: 1;
   display: grid;

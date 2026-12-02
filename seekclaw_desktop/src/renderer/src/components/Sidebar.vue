@@ -16,7 +16,6 @@ import {
   Pin,
   PinOff,
   Plus,
-  Search,
   Settings,
   SlidersHorizontal,
   SquarePen,
@@ -121,8 +120,6 @@ function startResize(event: PointerEvent): void {
 const PINNED_THREADS_STORAGE_KEY = 'seekclaw-pinned-threads'
 const PINNED_PROJECTS_STORAGE_KEY = 'seekclaw-pinned-projects'
 
-const searching = ref(false)
-const query = ref('')
 const { taskSectionExpanded, projectSectionExpanded, expandedProjects, toggleProject } = useSidebarExpansion({
   projectIds: () => props.projects.map((project) => project.id),
   projectsReady: () => props.projectsReady
@@ -199,8 +196,6 @@ watch(() => props.threads, (items) => {
   }
 }, { immediate: true })
 
-const normalizedQuery = computed(() => query.value.trim().toLocaleLowerCase())
-
 function sortThreads(threads: ThreadItem[]): ThreadItem[] {
   return threads.sort((left, right) => {
     const leftPinned = isPinned(left) ? 1 : 0
@@ -217,7 +212,6 @@ function isRealThread(thread: ThreadItem): boolean {
 function visibleThreads(projectId: string): ThreadItem[] {
   const filtered = props.threads
     .filter((thread) => thread.projectId === projectId && !thread.archived && isRealThread(thread))
-    .filter((thread) => !normalizedQuery.value || displayTitle(thread).toLocaleLowerCase().includes(normalizedQuery.value))
   return sortThreads(filtered)
 }
 
@@ -240,7 +234,6 @@ function createTask(projectId?: string): void {
 const visibleGlobalThreads = computed(() => {
   const filtered = props.threads
     .filter((thread) => !thread.projectId && !thread.archived && isRealThread(thread))
-    .filter((thread) => !normalizedQuery.value || displayTitle(thread).toLocaleLowerCase().includes(normalizedQuery.value))
   return sortThreads(filtered)
 })
 
@@ -336,22 +329,13 @@ onBeforeUnmount(stopResize)
         <span>SeekClaw</span>
       </div>
       <div class="sidebar-header-actions">
-        <button class="icon-button" type="button" title="搜索任务" aria-label="搜索任务" :aria-expanded="searching" @click="searching = !searching">
-          <Search :size="16" :stroke-width="1.7" aria-hidden="true" />
-        </button>
+        <slot name="search" />
         <button class="icon-button sidebar-toggle" type="button" title="隐藏侧栏 (Ctrl+B)" aria-label="隐藏侧栏"
           aria-expanded="true" @click="emit('toggleSidebar')">
           <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
         </button>
       </div>
     </div>
-
-    <Transition name="collapse">
-      <div v-if="searching" class="sidebar-search">
-        <Search :size="15" />
-        <input v-model="query" autofocus aria-label="搜索任务" placeholder="搜索任务" />
-      </div>
-    </Transition>
 
     <div class="sidebar-scroll">
       <section class="sidebar-section tasks-section">

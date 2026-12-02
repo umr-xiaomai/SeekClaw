@@ -9,11 +9,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![.NET](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
 [![npm version](https://img.shields.io/npm/v/seekclaw-cli.svg)](https://www.npmjs.com/package/seekclaw-cli)
-[![GitHub Stars](https://img.shields.io/github/stars/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/stargazers)
+[![GitHub Stars](https://img.shields.io/github/stars/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw)
 [![GitHub Forks](https://img.shields.io/github/forks/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/network/members)
 [![GitHub Issues](https://img.shields.io/github/issues/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/issues)
 [![GitHub Pull Requests](https://img.shields.io/github/issues-pr/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/pulls)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/umr-xiaomai/SeekClaw/dotnet.yml?branch=master)](https://github.com/umr-xiaomai/SeekClaw/actions)
+[![Desktop Release](https://img.shields.io/github/v/release/umr-xiaomai/SeekClaw)](https://github.com/umr-xiaomai/SeekClaw/releases)
 
 **现代化、高性能的 AI Agent 运行时**
 
@@ -22,7 +22,7 @@ SeekClaw 是基于 .NET 10.0 构建的高性能 AI Agent 运行时，采用清�
 [🌐 官方网站与文档](https://seekclaw.hoilai.com) •
 [English](README_EN.md) •
 [界面预览](#-界面预览) •
-[快速开始](#-安装) •
+[快速开始](#-安装与运行) •
 [功能特性](#-功能特性) •
 [贡献指南](#-贡献指南)
 
@@ -58,32 +58,31 @@ SeekClaw 是基于 .NET 10.0 构建的高性能 AI Agent 运行时，采用清�
 
 ### 🚀 Runtime First 架构
 
-- **清洁架构**：以 `seekclaw_runtime` 为核心，`seekclaw_cli` 作为默认前端，关注点分离
+- **清洁架构**：以 `seekclaw_runtime` 为核心，为 CLI 和 Desktop 提供运行时能力
 - **插件系统**：通过 Tools、Skills 和 MCP（Model Context Protocol）实现可扩展性
 - **事件驱动**：通过事件总线实现渲染与业务逻辑解耦
 
 ### 🤖 多提供商支持
 
-- **OpenAI 兼容**：GPT-5.5、GPT-5.5-mini 及所有 OpenAI 兼容 API
+- **OpenAI 兼容**：OpenAI API 及兼容端点，模型 ID 以端点实际提供的为准
 - **Anthropic**：Claude Opus、Claude Sonnet、Claude Haiku
-- **Google**：Gemini Pro、Gemini Flash
+- **Google Gemini**：通过 OpenAI 兼容端点接入
 - **本地模型**：Ollama、LM Studio
-- **智能路由**：快速、均衡、质量、经济、离线等多种策略
+- **模型选择**：可按名称、别名或标签搜索已注册的模型，并配置回退顺序
 - **故障转移**：自动重试、指数退避和熔断器机制
 
 ### 🛠️ 工具生态系统
 
-- **内置工具**：文件操作（读/写/编辑）、搜索（grep/glob）、bash 执行
+- **内置工具**：文件操作（读/写/编辑）、搜索（grep/glob）、Shell 命令执行（Windows x64 使用 PowerShell 7）
 - **MCP 支持**：stdio、SSE 与 Streamable HTTP，环境变量认证、OAuth PKCE 与自动刷新，保留图片、音频、资源和结构化结果
 - **技能系统**：兼容 `SKILL.md` 和旧格式，元数据发现与 `load_skill` 按需加载，保留脚本和引用
 - **持续命令会话**：跨轮次读取输出、写入 stdin、PTY 与进程树取消
 
 ### 💻 现代化终端体验
 
-- **游戏式渲染**：30-60 FPS 刷新率，双缓冲技术
 - **流式输出**：实时 token 流式传输，显示思考/推理过程
 - **实时 UI**：加载动画、进度条、工具状态和 Markdown 渲染
-- **增量更新**：无闪烁、无滚动、平滑动画
+- **增量更新**：按帧差异更新终端活动区，保留已完成的输出
 
 ### 📁 工作区管理
 
@@ -98,29 +97,40 @@ SeekClaw 是基于 .NET 10.0 构建的高性能 AI Agent 运行时，采用清�
 - **内存系统**：工作区特定的内存，自动上下文注入
 - **跨对话记忆**：可选启用的用户级记忆，从成功对话中提炼长期偏好/纠正，并在后续新对话中自动召回（设置 → 高级设置，默认关闭）
 - **验证机制**：代码修改后自动构建/检查/修复循环
-- **热重载**：提示文件和配置无需重启即可重载
+- **热重载**：提示文件支持监视和重载
 - **子任务管理**：子 Agent 异步执行、查询、等待、取消与同上下文继续
 - **上下文自动化**：计划任务延续已有对话，可按变化或失败通知
 - **脚本与 CI**：`seekclaw exec` 提供 stdin、JSONL 事件、输出 schema、明确退出码与原子结果文件
 
 使用方式、Daemon 接口和恢复边界见 [任务执行、自动化与 CI](docs/task-runtime.md)。
 
+Desktop 的搜索弹窗统一支持任务标题和当前会话正文，选中正文结果可跳转到消息。使用 SeekClaw Runtime 时，输入框可查看上下文窗口用量，空闲会话可通过 `/compact` 手动压缩。
+
 Desktop 支持 [会话交互组件](docs/conversation-widgets.md)：AI 创建定时任务后直接显示可操作卡片，HTML/成果文件也可在本轮回答末尾预览和查看。
+
+Desktop 设置中可选启用 Antigravity ACP。确认并重启后，Desktop 会话统一交给本机 Antigravity CLI 处理，SeekClaw Runtime 继续提供本地服务。Google 登录由 `agy` 自行处理。
 
 ## 📦 安装与运行
 
 ### 方式一：使用 Desktop 桌面端（推荐）
 
-SeekClaw Desktop 是功能完备的图形客户端（基于 Electron + Vue 3），内置自包含 .NET Runtime，**无需单独安装 .NET SDK** 即可开箱即用。
+SeekClaw Desktop 是基于 Electron + Vue 3 的图形客户端。发布包内置自包含 .NET Runtime，**无需单独安装 .NET SDK**。可在 [GitHub Releases](https://github.com/umr-xiaomai/SeekClaw/releases) 下载以下版本。
 
-* **使用发布包**：下载解压 `SeekClaw-win-x64` 文件夹后，直接运行其中的 `SeekClaw.exe`。
-* **从源码构建**：
-  ```powershell
-  git clone https://github.com/umr-xiaomai/SeekClaw.git
-  cd SeekClaw
-  build.cmd
-  ```
-  `build.cmd` 将自动安装前端依赖、构建自包含 Runtime 与 Electron 应用，产物输出于 `publish\SeekClaw-win-x64\SeekClaw.exe`。Windows x64 随包提供 PowerShell 7。源码构建直接使用 Git 中的 `seekclaw_third_party/powershell/win-x64/` 运行文件。
+- **Windows x64**：运行 `.exe` 安装程序，或解压便携版 `.zip` 后运行 `SeekClaw.exe`。两种包均随附 [PowerShell 7](seekclaw_third_party/powershell/README.md)。
+- **Linux x64**：按发行版选用 `.deb` 或 `.rpm`，或解压便携版 `.tar.gz` 后运行 `seekclaw-desktop`。
+
+### 从源码开发和打包 Desktop
+
+准备 Git、.NET 10.0 SDK、Node.js 和 `seekclaw_desktop/package.json` 中 `packageManager` 指定的 pnpm 版本。Node.js 推荐使用 24.x LTS，依赖支持的版本范围见 `seekclaw_desktop/pnpm-lock.yaml`。以下命令从仓库根目录开始，在开发模式下运行 Desktop。
+
+```bash
+dotnet build seekclaw_cli
+cd seekclaw_desktop
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+打包还需要 Python 3。在仓库根目录运行 Windows 的 `./build.cmd` 或 Linux 的 `python3 build.py`，按菜单选择 Windows / Linux x64 和包类型。脚本会递增 Desktop 补丁版本、安装依赖、运行测试并打包，产物写入 `publish/`。运行 `python build.py --help`（Linux 上用 `python3`）可查看参数。
 
 ### 方式二：通过 npm 安装 CLI
 
@@ -128,7 +138,7 @@ SeekClaw Desktop 是功能完备的图形客户端（基于 Electron + Vue 3）�
 
 前置要求：
 - Node.js 18 或更高版本
-- Git（用于工作区检测）
+- Git（使用 Git 工作区与 worktree 功能时需要）
 
 ```powershell
 npm install -g seekclaw-cli
@@ -169,9 +179,9 @@ dotnet run --project seekclaw_cli -- "解释这个项目的架构"
 dotnet run --project seekclaw_cli -- --continue
 
 # 恢复特定会话
-dotnet run --project seekclaw_cli -- --resume <session-id>
+dotnet run --project seekclaw_cli -- --resume "SESSION_ID"
 
-# 覆盖模型
+# 覆盖模型（使用已配置的 provider/model）
 dotnet run --project seekclaw_cli -- --model "openai/gpt-5.5"
 ```
 
@@ -199,10 +209,10 @@ flowchart TD
             UT[UsageTracker]
         end
         subgraph Plugins[插件与扩展]
-            TR[ToolRegistry<br/>12+ 内置工具 / Computer Use]
+            TR[ToolRegistry<br/>内置工具 / Computer Use]
             PR[PromptRegistry]
             SK[SkillManager]
-            MCP[McpManager<br/>stdio / SSE]
+            MCP[McpManager<br/>stdio / SSE / Streamable HTTP]
         end
         PP[PromptProvider<br/>文件化·热加载·变量]
         WS[WorkspaceManager]
@@ -240,15 +250,16 @@ flowchart TD
 ```text
 SeekClaw/
 ├── seekclaw_desktop/       # 桌面客户端 (Electron + Vue 3)
-│   ├── src/main/           # Electron 主进程、Daemon IPC 客户端、Computer Use 光环
+│   ├── src/main/           # Electron 主进程、Daemon IPC 客户端
 │   ├── src/renderer/       # Vue 3 渲染进程（对话、项目、任务规划、设置中心）
 │   └── package.json
 ├── seekclaw_cli/           # CLI 终端前端
 │   ├── Commands/           # CLI 命令（provider、model、switch、doctor、skill、mcp 等）
-│   ├── Ui/                 # 终端渲染引擎与 Ansi 双缓冲
+│   ├── Ui/                 # 终端渲染引擎与 ANSI 增量更新
 │   └── Program.cs          # 入口点
 ├── seekclaw_runtime/       # 核心运行时引擎
-│   ├── Agents/             # Agent 循环和上下文规划
+│   ├── Agents/             # Agent 循环与上下文管理
+│   ├── Acp/                # 可选的 ACP 后端接入
 │   ├── ComputerUse/        # 计算机交互扩展（屏幕捕获与动作）
 │   ├── Configuration/      # 配置管理与版本迁移
 │   ├── Coordination/       # 文件写锁协调器
@@ -263,11 +274,15 @@ SeekClaw/
 │   ├── Tools/              # 内置工具 (文件、搜索、规划、命令、网络等)
 │   ├── Verification/       # 自动构建验证与自愈循环
 │   └── Workspaces/         # 工作区感知与项目类型检测
-├── seekclaw_webserver/     # 官方网站、在线文档与技能市场中心 (Blazor)
+├── seekclaw_webserver/     # Blazor Web 服务（文档、技能市场及 API）
+├── seekclaw_website/       # VitePress 官网与文档站源码
+├── docs/                   # 架构、交互与任务运行说明
+├── seekclaw_third_party/   # 随包提供的第三方运行文件
 ├── seekclaw_tests/         # 运行时单元测试
 ├── seekclaw_cli_tests/     # CLI 单元测试
-├── packaging/              # npm 与发布安装包分发定义
-├── build.cmd / build.py    # 跨平台一键构建脚本 (Runtime + Desktop)
+├── packaging/npm/         # npm 打包时生成的暂存目录
+├── build.cmd / build.py    # Desktop 发布打包脚本
+├── publish_npm.cmd / publish_npm.py  # CLI npm 打包与发布脚本
 └── SeekClaw.slnx           # .NET 解决方案定义
 ```
 
@@ -275,7 +290,7 @@ SeekClaw/
 
 ### 全局配置
 
-位于 `~/.seekclaw/config.json`：
+全局配置位于 `~/.seekclaw/config.json`。下例中的 API Key 和模型 ID 请换成实际值。模型容量可自动解析，也可用 `contextWindow` 和 `maxOutput` 手动设置。未知模型的估算值为 128,000 上下文 Token 和 8,192 输出 Token。
 
 ```json
 {
@@ -293,9 +308,7 @@ SeekClaw/
       "priority": 1,
       "models": [
         {
-          "id": "gpt-5.5",
-          "contextWindow": 128000,
-          "maxOutput": 8192
+          "id": "gpt-5.5"
         }
       ]
     },
@@ -306,7 +319,10 @@ SeekClaw/
       "baseUrl": "https://api.anthropic.com",
       "apiKey": "sk-ant-...",
       "enabled": true,
-      "priority": 2
+      "priority": 2,
+      "models": [
+        { "id": "claude-opus-4-6", "alias": "claude-opus" }
+      ]
     }
   ],
   "routing": {
@@ -359,7 +375,7 @@ seekclaw "修复项目中的构建错误"
 # 交互式切换 Provider 与模型
 seekclaw switch
 
-# 或直接激活指定模型/Provider
+# 或直接激活已配置的模型/Provider
 seekclaw model use openai/gpt-5.5
 seekclaw provider use anthropic
 ```
@@ -389,7 +405,7 @@ seekclaw sessions
 
 # 恢复上一次或指定会话
 seekclaw --continue
-seekclaw --resume <session-id>
+seekclaw --resume "SESSION_ID"
 ```
 
 会话数据和 Desktop 项目列表统一保存在全局 SQLite 数据库 `~/.seekclaw/seekclaw.db`，用量记录保存在 `~/.seekclaw/usage.jsonl`。Desktop 专用的应用程序配置目录为 `~/.seekclaw/desktop/`。
@@ -399,9 +415,9 @@ seekclaw --resume <session-id>
 SeekClaw 从 `~/.seekclaw/workspaces/<workspace-key>/skills/` 加载项目技能，也会发现 `.agents/skills/` 和 `.claude/skills/` 提供的外部技能。项目内旧的 `.seekclaw/skills/` 和项目根目录的 `skills/` 不再参与技能发现。
 
 ```bash
-# 技能管理（支持从官方技能市场或 URL 直接安装）
+# 从本地 .md / .zip 或 HTTP(S) URL 安装技能
 seekclaw skill list
-seekclaw skill install code-review
+seekclaw skill install ./code-review.zip
 seekclaw skill enable code-review
 
 # MCP 管理
@@ -424,37 +440,32 @@ seekclaw usage --days 7
 实现 `ITool` 接口：
 
 ```csharp
+using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Tools;
+
 public class MyTool : ITool
 {
     public string Name => "my_tool";
     public string Description => "执行有用的操作";
-    public JsonElement ParameterSchema => /* JSON schema */;
+    public JsonObject ParameterSchema => new() { ["type"] = "object" };
     public bool Mutating => false;
     public string StatusLabel => "正在运行我的工具";
     
-    public async Task<ToolResult> ExecuteAsync(
+    public Task<ToolResult> ExecuteAsync(
         JsonObject args, ToolContext ctx, CancellationToken ct)
     {
-        // 实现
+        return Task.FromResult(ToolResult.Ok("操作完成"));
     }
 }
 ```
 
 ### 创建技能
 
-在 `skills/` 目录中创建：
-
-```
-skills/
-  my-skill/
-    skill.yaml          # 元数据和配置
-    prompt.txt          # 提示模板
-    tools/              # 可选的工具实现
-```
+在 `~/.seekclaw/workspaces/<workspace-key>/skills/my-skill/` 下创建 `SKILL.md`。在 YAML front matter 中填写 `name` 和 `description`，随后在 Markdown 正文中写入技能指令。也可使用旧版 `skill.yaml` 和 `prompt.txt`。
 
 ### MCP 服务器
 
-在 `mcp/servers.json` 中配置：
+在工作区状态目录 `~/.seekclaw/workspaces/<workspace-key>/` 下的 `mcp/servers.json` 中配置。全局配置则使用 `~/.seekclaw/config.json` 的 `mcp.servers`。下面是工作区 `servers.json` 的格式。
 
 ```json
 {
@@ -471,21 +482,23 @@ skills/
 ## 🧪 测试
 
 ```bash
-# 运行所有测试
-dotnet test seekclaw_tests
+# 运行 Runtime 和 CLI 测试
+dotnet test SeekClaw.slnx
 
 # 运行特定测试类
-dotnet test seekclaw_tests --filter "ClassName=ProviderTests"
+dotnet test seekclaw_tests --filter "FullyQualifiedName~SeekClaw.Tests.ProviderTests"
+
+# 运行 Desktop 测试（需先安装前端依赖）
+pnpm --dir seekclaw_desktop test
 ```
 
 ## 📊 监控
 
 SeekClaw 包含内置监控：
 
-- **使用统计**：Token 计数、成本、响应时间
+- **使用统计**：CLI `seekclaw usage` 显示输入、缓存与输出 Token 及平均延迟。Desktop「诊断与用量」提供用量热力图和明细。
 - **健康检查**：提供商可用性和延迟
 - **熔断器**：自动故障检测和恢复
-- **会话分析**：对话历史和模式
 
 ## 🤝 贡献指南
 
@@ -512,7 +525,6 @@ SeekClaw 包含内置监控：
 - 使用 .NET 10.0 和 System.CommandLine 构建
 - 使用 Spectre.Console 进行终端渲染
 - 遵循清洁架构和垂直切片模式
-- 采用 Native AOT 友好的设计理念
 
 ---
 

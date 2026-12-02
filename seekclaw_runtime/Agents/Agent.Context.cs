@@ -5,9 +5,7 @@ namespace SeekClaw.Runtime.Agents;
 public sealed partial class Agent
 {
     /// <summary>
-    /// History copy with image payloads removed, used for text-only turns so earlier
-    /// attachments are not re-uploaded on every follow-up message (slow) and do not
-    /// force the non-streaming provider path.
+    /// History copy with image payloads removed for text-only consumers.
     /// </summary>
     internal static IReadOnlyList<ChatMessage> WithoutImages(IReadOnlyList<ChatMessage> messages)
     {
@@ -17,11 +15,17 @@ public sealed partial class Agent
     }
 
     private static ChatMessage StripMessageImages(ChatMessage message) =>
-        message.Images is not { Count: > 0 } ? message : new ChatMessage
+        message.Images is not { Count: > 0 } ? message : WithProjectedImages(message, null);
+
+    private static ChatMessage WithProjectedImages(ChatMessage message, IReadOnlyList<ChatImageAttachment>? images,
+        string? text = null) => new()
         {
             Role = message.Role,
             StartsTurn = message.StartsTurn,
-            Text = message.Text,
+            IsContextSummary = message.IsContextSummary,
+            IsDerivedHistory = message.IsDerivedHistory,
+            Text = text ?? message.Text,
+            Images = images,
             ModelRef = message.ModelRef,
             FinishReason = message.FinishReason,
             ErrorMessage = message.ErrorMessage,

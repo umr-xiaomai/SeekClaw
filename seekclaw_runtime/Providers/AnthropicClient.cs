@@ -17,7 +17,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
     {
         var http = request.SingleSend ? httpFactory.GetSingleSendClient(request.Provider) : httpFactory.GetClient(request.Provider);
         var url = LlmUrl.JoinV1(request.Provider.BaseUrl, "messages");
-        var hasImages = request.Messages.Any(message => message.Images is { Count: > 0 });
+        var hasImages = request.HasImages;
 
         using var message = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -113,6 +113,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                     retryable: true);
             }
 
+            var markVisionProgress = hasImages;
             await using (stream)
             await using (var events = SseReader.ReadAsync(stream, idleTimeout, ct).GetAsyncEnumerator())
             {
@@ -141,6 +142,11 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                     }
                     if (!hasNext) break;
 
+                    if (markVisionProgress)
+                    {
+                        markVisionProgress = false;
+                        yield return new LlmVisionStreamStarted();
+                    }
                     var sse = events.Current;
                     JsonNode? node;
                     try { node = JsonNode.Parse(sse.Data); }
@@ -403,7 +409,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
             ["max_tokens"] = request.MaxTokens ?? request.Model.EffectiveMaxOutput,
             // Some Anthropic-compatible vision gateways keep an image SSE request open
             // without emitting message_stop. Use the complete response path for image turns.
-            ["stream"] = !request.Messages.Any(message => message.Images is { Count: > 0 }),
+            ["stream"] = request.StreamResponse,
         };
 
         if (!string.IsNullOrEmpty(request.System))

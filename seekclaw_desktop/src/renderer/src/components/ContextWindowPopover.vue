@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch, type CSSProperties } from 'vue'
 import type { ContextWindowView } from '../context-window'
+import type { ContextImageOmissionReason } from '../types'
 
 const props = defineProps<{
   context: ContextWindowView
@@ -14,10 +15,19 @@ const trigger = ref<HTMLButtonElement>()
 const panel = ref<HTMLElement>()
 const open = ref(false)
 const position = ref<CSSProperties>({})
+const workspace = ref<HTMLElement>()
+let anchorObserver: ResizeObserver | undefined
 const unavailable = '暂不可用'
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 })
 const exact = new Intl.NumberFormat('zh-CN')
 const percentFormatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
+const omissionLabels: Record<ContextImageOmissionReason, string> = {
+  model: '模型不支持图片',
+  recency: '超出历史保留范围',
+  budget: '超出请求预算',
+  checkpoint: '所在历史已压缩',
+  other: '其他原因'
+}
 
 function tokens(value?: number): string {
   return value === undefined ? unavailable : compact.format(value)
@@ -71,16 +81,30 @@ const toolContext = computed(() => {
   ].filter(Boolean).join(' · ')
 })
 
+const historyCounts = computed(() => {
+  const history = props.context.history
+  if (!history) return []
+  const rows = [
+    { label: '原文消息', count: history.originalMessages, unit: '条' },
+    { label: '检查点摘要', count: history.summaries, unit: '条' },
+    { label: '工具结果', count: history.toolResults, unit: '条' },
+    { label: '发送图片', count: history.images, unit: '张' },
+    { label: '省略图片', count: history.omittedImages, unit: '张' }
+  ]
+  return rows.flatMap(({ label, count, unit }) => count === undefined ? [] : [{ label, value: `${exact.format(count)} ${unit}` }])
+})
+
 function place(): void {
   if (!trigger.value || !open.value) return
-  const rect = trigger.value.getBoundingClientRect()
-  const edge = 10
-  const gap = 8
-  const width = Math.min(464, window.innerWidth - edge * 2)
-  const left = Math.max(edge, Math.min(rect.left - 36, window.innerWidth - width - edge))
+  const anchor = trigger.value.getBoundingClientRect()
+  if (!anchor.width || !anchor.height) {
+    close()
+    return
+  }
+  const bounds = workspace.value?.getBoundingClientRect()
   position.value = {
-    width: `${width}px`, left: `${left}px`, bottom: `${window.innerHeight - rect.top + gap}px`,
-    maxHeight: `${Math.max(0, rect.top - gap - edge)}px`
+    '--anchor-left': `${anchor.left - (bounds?.left ?? 0)}px`,
+    '--anchor-bottom': `${(bounds?.bottom ?? window.innerHeight) - anchor.top}px`
   }
 }
 
@@ -108,12 +132,15 @@ function toggle(): void {
     close(true)
     return
   }
+  workspace.value = trigger.value?.closest<HTMLElement>('.workspace-main') ?? undefined
   open.value = true
   place()
   void nextTick(() => panel.value?.focus({ preventScroll: true }))
 }
 
 function detach(): void {
+  anchorObserver?.disconnect()
+  anchorObserver = undefined
   document.removeEventListener('pointerdown', handleOutside, true)
   document.removeEventListener('keydown', handleEscape, true)
   window.removeEventListener('resize', place)
@@ -129,6 +156,11 @@ watch(open, (visible) => {
   document.addEventListener('keydown', handleEscape, true)
   window.addEventListener('resize', place)
   window.addEventListener('scroll', place, true)
+  anchorObserver = new ResizeObserver(place)
+  if (trigger.value) anchorObserver.observe(trigger.value)
+  if (workspace.value) anchorObserver.observe(workspace.value)
+  const composerRegion = trigger.value?.closest('.composer-region')
+  if (composerRegion) anchorObserver.observe(composerRegion)
 })
 watch(() => [props.contextKey, props.context.modelRef, props.disabled, props.acp], () => close())
 onBeforeUnmount(detach)
@@ -151,9 +183,10 @@ onBeforeUnmount(detach)
       :style="{ '--context-remaining': `${remaining ?? 0}%` }" aria-hidden="true" />
     <span>{{ triggerText }}</span>
   </button>
-  <Teleport to="body">
+  <Teleport :to="workspace ?? 'body'">
     <Transition name="context-window-popover">
-      <section v-if="open" :id="popoverId" ref="panel" class="context-window-popover" :style="position"
+      <section v-if="open" :id="popoverId" ref="panel" class="context-window-popover"
+        :class="{ 'is-workspace-anchored': workspace }" :style="position"
         role="dialog" aria-label="上下文用量" tabindex="-1">
         <header class="context-window-heading">
           <strong>{{ context.remainingTokens === undefined ? '剩余上下文' : `剩余 ${context.estimated ? '约 ' : ''}${contextTokens(context.remainingTokens)} tokens` }}</strong>
@@ -189,6 +222,20 @@ onBeforeUnmount(detach)
             <div v-if="context.sessionTotalTokens !== undefined"><dt>会话累计 tokens</dt><dd>{{ tokens(context.sessionTotalTokens) }}</dd></div>
             <div><dt>最近一次工具上下文</dt><dd>{{ toolContext }}</dd></div>
           </dl>
+          <section v-if="context.history" class="context-window-history" :aria-labelledby="`${popoverId}-history`">
+            <h3 :id="`${popoverId}-history`">最近一次实际请求</h3>
+            <dl class="context-window-group">
+              <div v-for="row in historyCounts" :key="row.label"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div>
+              <div v-if="context.history.imageOmissions?.length" class="context-window-breakdown-row">
+                <dt>图片省略原因</dt>
+                <dd class="context-window-breakdown">
+                  <span v-for="{ reason, count } in context.history.imageOmissions" :key="reason">
+                    {{ omissionLabels[reason] }} <strong>{{ exact.format(count) }} 张</strong>
+                  </span>
+                </dd>
+              </div>
+            </dl>
+          </section>
         </template>
       </section>
     </Transition>
@@ -240,6 +287,15 @@ onBeforeUnmount(detach)
 .context-window-popover {
   position: fixed;
   z-index: 1001;
+  /* Keep the popover inside its containing block even during a layout change. */
+  --popover-edge: 10px;
+  --popover-width: 464px;
+  bottom: calc(var(--anchor-bottom) + 8px);
+  left: clamp(var(--popover-edge), calc(var(--anchor-left) - 36px),
+    max(var(--popover-edge), calc(100% - var(--popover-width) - var(--popover-edge))));
+  width: min(var(--popover-width), calc(100% - 2 * var(--popover-edge)));
+  max-height: max(0px, calc(100% - var(--anchor-bottom) - 8px - var(--popover-edge)));
+  container: context-usage / inline-size;
   overflow: auto;
   overscroll-behavior: contain;
   padding: 16px 18px;
@@ -254,6 +310,8 @@ onBeforeUnmount(detach)
   outline: none;
   transform-origin: bottom left;
 }
+
+.context-window-popover.is-workspace-anchored { position: absolute; }
 
 .context-window-heading,
 .context-window-group > div {
@@ -272,11 +330,15 @@ onBeforeUnmount(detach)
 .context-window-breakdown span { white-space: nowrap; color: var(--text-secondary); }
 .context-window-breakdown strong { color: var(--text); font-weight: 500; }
 
+.context-window-history { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.context-window-history h3 { margin: 0; font-size: inherit; font-weight: 600; }
+.context-window-history .context-window-group { margin-top: 6px; }
+
 .context-window-popover-enter-active, .context-window-popover-leave-active { transition: opacity 125ms ease, transform 125ms ease; }
 .context-window-popover-enter-from, .context-window-popover-leave-to { opacity: 0; transform: translateY(5px) scale(.99); }
 
-@media (max-width: 390px) {
-  .context-window-popover { padding: 12px; }
+@container context-usage (max-width: 340px) {
+  .context-window-heading { flex-wrap: wrap; gap: 4px 8px; }
   .context-window-group > div { gap: 8px; }
   .context-window-group .context-window-breakdown-row { display: grid; gap: 4px; }
   .context-window-breakdown { justify-content: flex-start; }

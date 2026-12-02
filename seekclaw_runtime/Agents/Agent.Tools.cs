@@ -9,6 +9,7 @@ using SeekClaw.Runtime.Goals;
 using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Tools;
+using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Tools.Builtin;
 using SeekClaw.Runtime.Workspaces;
 
@@ -24,7 +25,7 @@ public sealed partial class Agent
         WorkspaceInfo sessionWorkspace,
         ModelInfo model,
         ReasoningLevel reasoningSelection,
-        string sessionId,
+        AgentSession session,
         bool networkEnabled,
         string? turnRequestId,
         Func<string, IReadOnlyList<string>, CancellationToken, Task<string>>? askUser,
@@ -34,6 +35,7 @@ public sealed partial class Agent
         string? toolBatchId,
         SemaphoreSlim? serializedApprovals = null)
     {
+        var sessionId = session.Header.Id;
         var parsedArguments = ToolArguments.Parse(call.ArgumentsJson);
         var effectiveArgumentsJson = parsedArguments.Obj is not null ? parsedArguments.Json : call.ArgumentsJson;
         var tool = toolRegistry.Resolve(call.Name);
@@ -164,6 +166,9 @@ public sealed partial class Agent
             CallId = call.Id,
             ToolBatchId = toolBatchId,
             SessionId = sessionId,
+            CanReadSession = tool.Name is ReadSessionTool.ToolName or "invoke_subagent" or "subagent"
+                ? subAgentScope is { Depth: > 0 } ? subAgentScope.CanReadSession : SessionHistory.CreateAccess(session)
+                : null,
             GoalExecution = goal,
             TurnRequestId = turnRequestId,
             AskUser = askUser,

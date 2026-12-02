@@ -1,4 +1,6 @@
 // Run after pnpm build: node scripts/test-desktop-visual.mjs [path-to-out]
+// Set SEEKCLAW_VISUAL_ONLY_CHROME=1 for the updater and Markdown inline-icon regressions.
+// Set SEEKCLAW_VISUAL_ONLY_INLINE_ICONS=1 to run just the Markdown regression.
 // Uses the production renderer and preload in a disposable Electron window.
 // Main-process IPC is in-memory, and the renderer cannot make network requests.
 import assert from 'node:assert/strict'
@@ -21,6 +23,18 @@ const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === 
 const onlyBrowser = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER === '1'
 const onlyWorkspaceSettings = process.env.SEEKCLAW_VISUAL_ONLY_WORKSPACE_SETTINGS === '1'
 const onlySplitPane = process.env.SEEKCLAW_VISUAL_ONLY_SPLIT_PANE === '1'
+const onlySearch = process.env.SEEKCLAW_VISUAL_ONLY_SEARCH === '1'
+const onlyChrome = process.env.SEEKCLAW_VISUAL_ONLY_CHROME === '1'
+const onlyInlineIcons = process.env.SEEKCLAW_VISUAL_ONLY_INLINE_ICONS === '1'
+const checkInlineIcons = onlyChrome || onlyInlineIcons
+const inlineIconLinks = [
+  ['Server.cs', 'src/Server.cs', 'C#'],
+  ['client.ts', 'src/client.ts', 'TS'],
+  ['theme.css', 'src/theme.css', 'CSS'],
+  ['guide.pdf', 'docs/guide.pdf', 'PDF'],
+  ['example.seekclaw-fixture', 'docs/example.seekclaw-fixture', null],
+  ['Website', 'https://example.invalid/', null],
+]
 const splitPaneModel = 'fixture/gpt-6.2-sol'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
@@ -74,10 +88,9 @@ const selectors = {
   settings: 'button[aria-label="设置"]',
   closeSettings: 'button[title="返回应用"]',
   appMenu: 'button[aria-label="应用菜单"]',
-  search: '.conversation-toolbar button[aria-label="搜索对话"]',
-  searchPopover: '[role="dialog"][aria-label="搜索对话"]',
-  searchField: '.toolbar-search-field',
-  searchInput: 'input[aria-label="搜索内容"]',
+  search: '[data-search-trigger]',
+  searchDialog: 'dialog[data-search-dialog][open]',
+  searchInput: '[data-search-input]',
   projectDialog: '.project-create-dialog[role="dialog"]',
   browserPanel: '.conversation-browser-panel',
   browserCollapse: 'button[aria-label="收起会话浏览器面板"]',
@@ -160,6 +173,13 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     modelRef: standardModel, boundModelRef: standardModel, contextWindow: 128000,
     usedTokens: 32000, estimated: false
   }
+  const requestHistory = {
+    originalMessages: 9, summaries: 1, toolResults: 2, images: 0, omittedImages: 5,
+    imageOmissions: [
+      { reason: 'model', count: 1 }, { reason: 'recency', count: 1 }, { reason: 'budget', count: 1 },
+      { reason: 'checkpoint', count: 1 }, { reason: 'future-reason', count: 1 }
+    ]
+  }
   const savedTurnUsage = {
     totalInputTokens: 1200, outputTokens: 80, cachedInputTokens: 300, elapsedMs: 2400
   }
@@ -177,6 +197,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     { role: 'tool', text: '已更新侧栏尺寸。', toolCallId: 'fixture-edit', toolName: 'edit_file', toolFilePath: 'src/desktop.ts', toolDiff: diff },
     { role: 'assistant', modelRef: models[0], text: `### ${reply}\n\n侧栏可折叠，消息和输入区继续使用独立的内容列。\n\n1. 宽屏：保持聊天内容可读。\n2. 窄窗：保留发送与模型操作。\n\n${'```'}ts\nexport const desktopLayout = { sidebar: "collapsible", composer: "always-reachable" };\n${'```'}\n\n| 场景 | 预期 |\n| --- | --- |\n| 工作面板 | 聊天仍可用 |\n| 跟随系统 | 及时切换明暗 |` },
   ]
+  if (checkInlineIcons) {
+    transcript.push({ role: 'assistant', modelRef: standardModel, text: [
+      '### Inline icon alignment fixture',
+      ...inlineIconLinks.map(([label, href]) => `H [${label}](${href}) H`),
+    ].join('\n\n') })
+  }
   let configuredDefault = standardModel
   let acpStatus = { enabled: nativeOnly, available: nativeOnly }
   let savedAcpStatus = acpStatus
@@ -239,6 +265,34 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   let resolveAcpReply
   let acceptFreshAcpTitle
   let resolveAcpCrash
+  const acpHistoryText = '用户：离线历史预览'
+  const acpBindingReason = 'The previous Antigravity turn was interrupted. Its remote history could not be verified.'
+  const acpBindingDraft = '  ACP binding draft  \n请继续原任务。  '
+  const acpBindingReply = 'ACP 绑定恢复成功'
+  const acpHistoryOptions = [
+    { messageId: 42, preview: '旧轮次：核对设置布局' },
+    { messageId: 18, preview: '旧轮次：读取项目文档' }
+  ]
+  let legacyAcpBinding = 'legacy'
+  let pendingSelectedHistory
+  let pendingBindingFailure
+  const legacyHistoryPreview = ids => {
+    if (legacyAcpBinding === 'bound') return { required: false, text: null, revision: null, options: [] }
+    const selected = ids.map(id => {
+      const option = acpHistoryOptions.find(item => item.messageId === id)
+      assert.ok(option, 'Unknown history option ' + id)
+      return option.preview
+    })
+    const interrupted = legacyAcpBinding === 'interrupted'
+    const excerpt = interrupted ? acpBindingReason + '\n\n用户：重新绑定后的历史预览' : acpHistoryText
+    const extra = selected.length ? [...selected, ...Array(24).fill('Antigravity：所选轮次的详细内容')] : []
+    return {
+      required: true,
+      text: [excerpt, ...extra].join('\n'),
+      revision: [interrupted ? 'fixture-recovery' : 'fixture-legacy', ...ids].join('-'),
+      options: acpHistoryOptions
+    }
+  }
   const approvalCommand = `# offline fixture\nWrite-Output '${'longtoken'.repeat(160)}'\n# end of command`
   const approvalTitle = approvalCommand.split('\n')[1].slice(0, 200)
   const approvalArgs = { command: approvalCommand, cwd: workspace }
@@ -293,9 +347,13 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     })
   }
   const archivedFixture = { ...other, id: 'archived-fixture', title: '示例归档任务', archived: true }
-  if (onlyWorkspaceSettings) sessions.set(archivedFixture.id, {
-    header: archivedFixture, messages: [{ role: 'assistant', text: '### 已归档的对话内容' }], global: true,
-  })
+  const projectArchivedFixture = { ...saved, id: 'project-archived-fixture', title: '项目内归档记录', archived: true }
+  if (onlyWorkspaceSettings) {
+    sessions.set(archivedFixture.id, {
+      header: archivedFixture, messages: [{ role: 'assistant', text: '### 已归档的对话内容' }], global: true,
+    })
+    sessions.set(projectArchivedFixture.id, { header: projectArchivedFixture, messages: [], global: false })
+  }
   const compactSession = {
     ...saved, id: 'compaction-fixture-session', title: '上下文压缩验收任务',
     updatedAt: '2026-01-03T10:00:00.000Z'
@@ -371,9 +429,18 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       window.webContents.send('daemon:event', { id: 0, event: 'acp.changed', data: '', details: acpStatus })
       return result(acpStatus)
     }
-    if (method === 'acp.historyPreview') return result(params.sessionId === freshAcpSessionId
-      ? { required: false }
-      : { required: true, text: '用户：离线历史预览', revision: 'fixture-revision' })
+    if (method === 'acp.historyPreview') {
+      assert.ok(Array.isArray(params.acpHistoryMessageIds), 'Desktop passes an explicit history selection')
+      if (params.sessionId === freshAcpSessionId) return result({ required: false })
+      assert.equal(params.sessionId, saved.id)
+      const history = legacyHistoryPreview(params.acpHistoryMessageIds)
+      if (params.acpHistoryMessageIds.length && pendingSelectedHistory) {
+        const gate = pendingSelectedHistory
+        pendingSelectedHistory = undefined
+        await gate.promise
+      }
+      return result(history)
+    }
     if (method === 'agent.mode.get') return { data: onlySplitPane ? 'full' : 'ask' }
     if (method === 'model.catalog') {
       return result(models.map(ref => ({
@@ -412,7 +479,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         ...session.header, messages: session.messages,
         contextUsage: params.id === splitSession.id
           ? { ...contextUsage, modelRef: splitPaneModel, boundModelRef: splitPaneModel, usedTokens: 36096 }
-          : params.id === saved.id ? contextUsage : null,
+          : params.id === saved.id ? { ...contextUsage, history: requestHistory }
+            : params.id === other.id ? contextUsage : null,
         turnUsage: params.id === saved.id ? savedTurnUsage : null
       })
       if (onlyNextTurnReasoning && params.id === saved.id && params.reasoningLevel !== undefined) {
@@ -468,13 +536,37 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         const crash = params.message === 'ACP crash draft'
         const fresh = params.message === acpFreshTitle
         const reset = params.message === acpResetPrompt
-        assert.equal(params.acpMode, crash ? 'default' : (fresh || reset) ? 'accept-edits' : 'plan')
-        const [expectedModel, expectedEffort] = fresh || crash ? [alternateAcpModel, alternateAcpEffort]
+        const recovery = params.message === acpBindingDraft.trim()
+        assert.equal(params.acpMode, crash || recovery ? 'default' : (fresh || reset) ? 'accept-edits' : 'plan')
+        const [expectedModel, expectedEffort] = fresh || crash || recovery ? [alternateAcpModel, alternateAcpEffort]
           : reset ? [defaultAcpModel, defaultAcpEffort] : []
         assert.equal(params.acpModel, expectedModel?.modelId, 'ACP model sent with the prompt')
         assert.equal(params.acpReasoning, expectedEffort?.value, 'ACP effort sent with the prompt')
         assert.equal(params.expectedBackend, 'acp')
-        assert.equal(params.acpHistoryRevision, fresh || reset ? undefined : 'fixture-revision')
+        const preview = fresh || reset ? { required: false } : legacyHistoryPreview(params.acpHistoryMessageIds ?? [])
+        assert.equal(params.acpHistoryRevision, preview.revision ?? undefined)
+        if (!preview.required) assert.equal(params.acpHistoryMessageIds, undefined)
+        if (recovery) {
+          if (pendingBindingFailure) {
+            assert.equal(preview.required, false, 'The previous binding still appeared resumable during preflight')
+            const gate = pendingBindingFailure
+            pendingBindingFailure = undefined
+            await gate.promise
+            legacyAcpBinding = 'interrupted'
+            const context = { id: 824, sessionId: params.sessionId, requestMethod: 'chat' }
+            window.webContents.send('daemon:event', { ...context,
+              event: 'acp.usage', data: '', details: { used: null, size: null } })
+            const error = { ...context, event: 'error', data: 'Review the current history preview and send again.',
+              details: { backend: 'acp', code: 'acp_history_confirmation_required' } }
+            window.webContents.send('daemon:event', error)
+            return error
+          }
+          assert.equal(legacyAcpBinding, 'interrupted', 'Recovery must follow a newly confirmed preview')
+          assert.deepEqual(params.acpHistoryMessageIds, [])
+          sessions.get(params.sessionId).messages.push({ role: 'user', text: params.message }, { role: 'assistant', text: acpBindingReply })
+          legacyAcpBinding = 'bound'
+          return { id: 825, event: 'done', data: acpBindingReply }
+        }
         if (fresh) {
           assert.equal(sessions.get(params.sessionId).header.title, undefined, 'The draft placeholder must not be saved as a title')
           freshAcpSessionId = params.sessionId
@@ -520,6 +612,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
           details: { backend: 'acp', sessionId: params.sessionId, title, generating: false } })
         await new Promise(resolve => { resolveAcpReply = resolve })
         session.messages.push({ role: 'user', text: params.message }, { role: 'assistant', text: acpReply })
+        if (!fresh) legacyAcpBinding = 'bound'
         return { id: 822, event: 'done', data: acpReply }
       }
       const session = sessions.get(params.sessionId)
@@ -618,12 +711,31 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     browserLayouts.push(layout)
   })
 
+  const updateStatus = Promise.withResolvers()
+  const updateInstalls = []
+  const updateChecks = []
+  let updateStatusRequests = 0
+  if (onlyChrome) {
+    handle('desktop-update:status', () => { updateStatusRequests++; return updateStatus.promise })
+    handle('desktop-update:check', (...args) => {
+      assert.deepEqual(args, [], 'Manual check sends no renderer parameters')
+      const check = Promise.withResolvers()
+      updateChecks.push(check)
+      return check.promise
+    })
+    handle('desktop-update:install', () => {
+      const attempt = Promise.withResolvers()
+      updateInstalls.push(attempt)
+      return attempt.promise
+    })
+  }
+
   const window = new BrowserWindow({
     width: 1360, height: 880, minWidth: 760, minHeight: 620, useContentSize: true,
     show: false, titleBarStyle: 'hidden', titleBarOverlay: process.platform === 'darwin' ? false : { height: 46, color: '#ffffff', symbolColor: '#1a1c1f' },
     webPreferences: {
       preload: join(out, 'preload', 'index.cjs'), session: isolated, sandbox: true,
-      contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: true
+      contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: !checkInlineIcons
     }
   })
   window.on('close', event => {
@@ -974,13 +1086,57 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => visible(archived), 'archive shortcut opens the Settings section')
     assert.ok(await findText('#settings-workspace-pages [aria-current="page"]', '归档任务'))
     await standaloneTop('narrow archived settings', { inlineHeadingDrag: false })
-    await layout('narrow archived settings', [
-      '.settings-workspace-toggle', `${archived} select`, `${archived} input[aria-label="搜索已归档"]`,
-    ])
+    const scopeLabel = '按项目筛选归档任务'
+    const trigger = `${archived} .custom-select-trigger[aria-label="${scopeLabel}"]`
+    const menu = `.custom-select-menu[role="listbox"][aria-label="${scopeLabel}"]`
+    const search = `${archived} input[aria-label="搜索已归档"]`
+    await layout('narrow archived settings', [ '.settings-workspace-toggle', trigger, search ])
     await screenshot('25-narrow-archived-tasks')
     if (onlyWorkspaceSettings) {
       const task = `${archived} .archive-task-main`
-      await until(() => visible(task), 'archived task from the session list')
+      const taskTitles = () => evaluate(s => [...document.querySelectorAll(s)].map(row => row.title).sort(), task)
+      const allLabel = '全部任务（2）'
+      const globalLabel = '未绑定项目（1）'
+      const projectLabel = `${projectName}（1）`
+      const closed = () => evaluate(s => document.querySelector(s).getAttribute('aria-expanded') === 'false', trigger)
+      await until(() => findText(trigger, allLabel), 'all archive scopes are loaded')
+      assert.deepEqual(await taskTitles(), [archivedFixture.title, projectArchivedFixture.title].sort())
+      await evaluate(s => document.querySelector(s).focus(), trigger)
+      await pressKey('ArrowDown', 'ArrowDown', 40)
+      await until(() => visible(menu), 'arrow key opens the shared archive filter')
+      await screenshot('25a-narrow-archived-filter')
+      await layout('narrow archived filter menu', [menu])
+      assert.deepEqual(await evaluate(s => [...document.querySelectorAll(`${s} [role="option"] strong`)]
+        .map(option => option.textContent.trim()), menu), [allLabel, globalLabel, projectLabel])
+      await pressKey('ArrowDown', 'ArrowDown', 40)
+      await pressKey('Enter', 'Enter', 13)
+      await until(async () => await closed() && await focusIs(trigger), 'keyboard selects the global scope and restores focus')
+      assert.ok(await findText(trigger, globalLabel))
+      assert.deepEqual(await taskTitles(), [archivedFixture.title])
+
+      await click(trigger)
+      const projectOption = `${menu} [role="option"]`
+      await until(() => findText(projectOption, projectLabel), 'project scope is available')
+      await click(projectOption, projectLabel)
+      await until(() => findText(trigger, projectLabel), 'project scope is selected')
+      assert.deepEqual(await taskTitles(), [projectArchivedFixture.title])
+
+      await click(trigger)
+      await until(() => visible(menu), 'archive filter reopens')
+      await pressEscape()
+      await until(async () => await closed() && await focusIs(trigger), 'Escape closes only the archive filter')
+      assert.ok(await visible(archived))
+      await click(trigger)
+      await until(() => visible(menu), 'archive filter opens for outside dismissal')
+      await click(search)
+      await until(async () => await closed() && await focusIs(search), 'outside click closes the menu and focuses archive search')
+      await cdp('Input.insertText', { text: archivedFixture.title })
+      await until(() => findText(`${archived} .archived-empty strong`, '没有匹配的任务'), 'search intersects the project scope')
+      await click(trigger)
+      await until(() => findText(projectOption, allLabel), 'scope counts are independent of the search query')
+      await click(projectOption, allLabel)
+      await until(async () => (await taskTitles()).length === 1, 'switching scope keeps the search query')
+      assert.deepEqual(await taskTitles(), [archivedFixture.title])
       await click(task)
       await until(() => findText('.conversation-content h3', '已归档的对话内容'), 'opening an archive task shows its conversation')
       assert.equal(await visible('.settings-workbench'), false)
@@ -1049,6 +1205,270 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (requireTitlebar) assert.ok(intersectsTitlebar, selector + ' must sit in the title bar')
     assert.ok(!intersectsTitlebar || (control.left >= band.left && control.right <= band.right),
       selector + ' overlaps native caption controls: ' + JSON.stringify({ control, band }))
+  }
+
+  async function inlineIconScenario() {
+    const links = '.markdown-body a.md-link'
+    await until(async () => await evaluate((selector, cases) => cases.every(([label, href]) =>
+      [...document.querySelectorAll(selector)].some(link => link.textContent.endsWith(label) && link.getAttribute('href') === href)),
+    links, inlineIconLinks), 'production Markdown inline icons are rendered')
+    const metrics = await evaluate(async (selector, cases) => {
+      await document.fonts.ready
+      const canvas = document.createElement('canvas').getContext('2d')
+      function inkCenter(text, element, baseline) {
+        const font = getComputedStyle(element)
+        canvas.font = `${font.fontStyle} ${font.fontWeight} ${font.fontSize} ${font.fontFamily}`
+        const { actualBoundingBoxAscent, actualBoundingBoxDescent } = canvas.measureText(text)
+        return baseline + (actualBoundingBoxDescent - actualBoundingBoxAscent) / 2
+      }
+      function baselineProbe() {
+        const marker = document.createElement('span')
+        // An empty zero-height inline-block exposes the baseline of the rendered line.
+        marker.style.cssText = 'display:inline-block; width:0; height:0; padding:0; border:0; vertical-align:baseline'
+        return marker
+      }
+      return cases.map(([label, href, expectedBadge]) => {
+        const link = [...document.querySelectorAll(selector)].find(item => item.textContent.endsWith(label) && item.getAttribute('href') === href)
+        const icon = link.querySelector(':scope > .md-link-icon')
+        const badge = icon?.querySelector(':scope > .md-file-badge')
+        const svg = icon?.querySelector(':scope > svg')
+        const kind = href.startsWith('https:') ? 'web' : 'file'
+        if (!link.classList.contains(`md-link--${kind}`) || !icon || (expectedBadge ? badge?.textContent !== expectedBadge : !svg)) {
+          return { label, error: `Expected ${expectedBadge ?? 'an SVG icon'}` }
+        }
+        const marker = baselineProbe()
+        link.append(marker)
+        const capCenter = inkCenter('H', link, marker.getBoundingClientRect().bottom)
+        marker.remove()
+        let iconCenter
+        if (badge) {
+          // Keep the glyph run and its baseline marker together as one flex item.
+          const run = document.createElement('span')
+          const text = badge.firstChild
+          run.append(text, marker)
+          badge.append(run)
+          iconCenter = inkCenter(expectedBadge, badge, marker.getBoundingClientRect().bottom)
+          badge.append(text)
+          run.remove()
+        } else {
+          const { x, y, width, height } = svg.getBBox()
+          iconCenter = new DOMPoint(x + width / 2, y + height / 2).matrixTransform(svg.getScreenCTM()).y
+        }
+        return { label, delta: iconCenter - capCenter }
+      })
+    }, links, inlineIconLinks)
+    for (const { label, delta, error } of metrics) {
+      // Glyph ink bounds and layout can round differently at small font sizes.
+      assert.ok(!error && Math.abs(delta) <= 1, `${label}: ${error ?? `icon center is ${delta.toFixed(2)}px from cap-height center`}`)
+    }
+    console.log('PASS: Markdown cap-height alignment (CSS px from center)',
+      Object.fromEntries(metrics.map(({ label, delta }) => [label, Number(delta.toFixed(2))])))
+  }
+
+  async function updaterScenario() {
+    const control = '.app-update-control'
+    const button = `${control} > button`
+    const tooltip = `${control} [role="tooltip"]`
+    const menu = '[role="menu"][aria-label="应用菜单"]'
+    const stateLabel = label => evaluate((s, text) => document.querySelector(s)?.getAttribute('aria-label') === text, button, label)
+    const setState = state => contents.send('desktop-update:state', state)
+    const geometry = () => evaluate((button, menu) => {
+      const shell = document.querySelector('.app-shell')
+      const rect = element => element?.getBoundingClientRect().toJSON() ?? null
+      return {
+        button: rect(document.querySelector(button)),
+        count: document.querySelectorAll(button).length,
+        menu: rect(document.querySelector(menu)),
+        band: rect(shell.querySelector('.app-chrome-menu')),
+        padding: getComputedStyle(shell.querySelector('.conversation-header')).paddingInlineEnd,
+        reserve: getComputedStyle(shell).getPropertyValue('--app-update-space').trim(),
+        width: innerWidth,
+      }
+    }, button, selectors.appMenu)
+    const frames = () => evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+    assert.ok(await evaluate(() => ['status', 'check', 'install', 'onState'].every(method =>
+      typeof window.seekclaw?.desktopUpdate?.[method] === 'function')),
+    'Build the current production preload with the desktop updater bridge before running this mode')
+    await until(() => updateStatusRequests === 1, 'renderer requests the updater snapshot')
+    const beforeStatus = await geometry()
+    assert.equal(beforeStatus.count, 0)
+    assert.equal(beforeStatus.reserve, '0px')
+    assert.deepEqual(beforeStatus.band, beforeStatus.menu, 'Pending snapshot reserves only the application menu')
+    assert.equal(await evaluate(() => window.__visualUpdaterAppearances), 0, 'No updater appeared before the initial state')
+    updateStatus.resolve('hidden')
+    await frames()
+    assert.deepEqual(await geometry(), beforeStatus, 'Hidden snapshot leaves titlebar layout unchanged')
+    assert.equal(await evaluate(() => window.__visualUpdaterAppearances), 0, 'Hidden snapshot never creates the updater')
+    assert.equal(updateInstalls.length, 0)
+
+    const rootItem = `${menu} [role="menuitem"]`
+    const helpItem = '[role="menu"][aria-label="帮助"] [role="menuitem"]'
+    const toast = '.global-toast-layer .global-toast span'
+    async function openHelp() {
+      await click(selectors.appMenu)
+      await until(() => findText(rootItem, '帮助'), 'application Help menu exists')
+      await click(rootItem, '帮助')
+      await until(() => findText(helpItem, '检查更新'), 'Help shows the manual update command')
+    }
+    async function checkFromMenu(requestCount) {
+      await openHelp()
+      await click(helpItem, '检查更新')
+      await until(() => updateChecks.length === requestCount, 'manual check invokes the actual preload bridge')
+      await until(() => findText(toast, '正在检查更新…'), 'manual check shows progress')
+    }
+
+    await checkFromMenu(1)
+    await openHelp()
+    assert.deepEqual(await evaluate(selector => {
+      const item = [...document.querySelectorAll(selector)].find(el => el.textContent.trim() === '检查更新')
+      return [item.disabled, item.nextElementSibling.getAttribute('role'), item.nextElementSibling.nextElementSibling.textContent.trim()]
+    }, helpItem), [true, 'separator', '关于 SeekClaw'], 'Pending action is disabled and shown in the group above About')
+    await pressEscape()
+    if (await visible(menu)) await pressEscape()
+    await until(async () => !await visible(menu), 'Help menu closes after verifying the disabled action')
+    assert.equal(updateChecks.length, 1)
+    updateChecks[0].resolve('failed')
+    await until(() => findText(toast, '检查更新失败，请稍后重试'), 'network failure is reported explicitly')
+    assert.equal(await findText(toast, '未发现可用更新'), false)
+    assert.equal(await visible(button), false)
+
+    await checkFromMenu(2)
+    updateChecks[1].resolve('current')
+    await until(() => findText(toast, '未发现可用更新'), 'successful check with no update reports the result')
+    await checkFromMenu(3)
+    updateChecks[2].resolve('unsupported')
+    await until(() => findText(toast, '当前版本不支持应用内更新，仅支持 Windows x64 安装版'), 'unsupported build explains eligibility')
+    await checkFromMenu(4)
+    setState('available')
+    updateChecks[3].resolve('available')
+    await until(() => findText(toast, '发现新版本，点击标题栏更新图标安装'), 'new version shows feedback')
+    await until(() => stateLabel('更新并重启'), 'manual check uses the original update icon')
+    assert.equal(updateInstalls.length, 0, 'Manual check never invokes installation')
+    assert.equal(await visible('dialog[open], [role="dialog"][aria-modal="true"]'), false, 'Manual check uses a non-modal toast')
+    setState('hidden')
+    await until(async () => !(await geometry()).count, 'reset manual check fixture state')
+
+    async function checkAvailable(baseline, name) {
+      setState('available')
+      await until(() => stateLabel('更新并重启'), `${name}: download button appears`)
+      await frames()
+      const available = await geometry()
+      assert.equal(available.count, 1)
+      assert.equal(await evaluate(s => document.querySelectorAll(`${s} > svg`).length, button), 1)
+      assert.deepEqual(available.menu, baseline.menu, `${name}: the application menu does not move`)
+      assert.ok(available.button.right <= available.menu.left && available.button.top === available.menu.top &&
+        available.menu.left - available.button.right <= 6, `${name}: update sits immediately left of the menu`)
+      assert.ok(parseFloat(available.padding) - parseFloat(baseline.padding) >= available.button.width,
+        `${name}: the conversation title reserves the updater width`)
+      await captionClear(button, true)
+      await captionClear(selectors.appMenu, true)
+      await controlPoint(button, undefined, true)
+      assert.equal(await evaluate(s => getComputedStyle(document.querySelector(s)).getPropertyValue('-webkit-app-region'), button), 'no-drag')
+      if (process.platform === 'win32') {
+        const exclusion = await evaluate(() => {
+          const rule = getComputedStyle(document.querySelector('.app-shell'), '::after')
+          return { region: rule.getPropertyValue('-webkit-app-region'), width: parseFloat(rule.width) }
+        })
+        assert.deepEqual(exclusion, { region: 'no-drag', width: available.band.width },
+          `${name}: Windows drag exclusion spans both buttons`)
+      }
+    }
+
+    await checkAvailable(beforeStatus, 'wide')
+    setState('hidden')
+    await until(async () => !(await geometry()).count, 'hidden event removes the updater')
+    await frames()
+    assert.deepEqual(await geometry(), beforeStatus)
+    window.setMinimumSize(620, 620)
+    window.setContentSize(680, 700)
+    await until(async () => (await geometry()).width <= 700, 'narrow window crosses the shell breakpoint')
+    await frames()
+    const narrow = await geometry()
+    assert.deepEqual(narrow.band, narrow.menu)
+    await checkAvailable(narrow, 'narrow')
+    await click(selectors.appMenu)
+    await until(() => visible(menu), 'application menu stays clickable with updater visible')
+    await pressEscape()
+    await until(async () => !await visible(menu), 'application menu closes')
+
+    async function checkTooltip(label) {
+      await frames()
+      await until(() => evaluate((s, name) => {
+        const tip = document.querySelector(s)
+        return tip?.textContent.trim() === name && getComputedStyle(tip).visibility === 'visible'
+      }, tooltip, label), `in-app tooltip ${label}`)
+      const tip = await evaluate((t, b) => {
+        const rect = document.querySelector(t).getBoundingClientRect()
+        const anchor = document.querySelector(b).getBoundingClientRect()
+        return rect.left >= 0 && rect.right <= innerWidth && rect.top >= anchor.bottom &&
+          rect.left <= anchor.right && rect.right >= anchor.left && rect.bottom <= innerHeight
+      }, tooltip, button)
+      assert.ok(tip, 'Tooltip stays below its button and inside the window')
+    }
+
+    await until(() => focusIs(selectors.appMenu), 'menu close restores focus to its trigger')
+    await pressKey('Tab', 'Tab', 9, 8)
+    await until(() => focusIs(button), 'Shift+Tab reaches the updater from the application menu')
+    await checkTooltip('更新并重启')
+    await pressKey('Tab', 'Tab', 9)
+    await until(() => focusIs(selectors.appMenu), 'Tab returns to the application menu')
+    await frames()
+    await until(() => evaluate(s => getComputedStyle(document.querySelector(s)).visibility === 'hidden', tooltip),
+      'tooltip hides when the updater loses focus')
+    await movePointer(button)
+    await checkTooltip('更新并重启')
+    const downloadIcon = await evaluate(s => {
+      window.__visualUpdaterButton = document.querySelector(s)
+      return window.__visualUpdaterButton.querySelector('svg').innerHTML
+    }, button)
+    await click(button)
+    await until(() => updateInstalls.length === 1, 'pointer click invokes the preload install bridge')
+    await until(() => stateLabel('正在下载更新'), 'click immediately shows download feedback before the main process sends a state')
+    setState('downloading')
+    const assertBusy = async () => {
+      assert.ok(await visible(`${button} svg.app-update-spinner`), 'Busy feedback replaces the button icon')
+      assert.equal(await evaluate(s => document.querySelector(s).getAttribute('aria-disabled'), button), 'true')
+      assert.equal(await evaluate(s => getComputedStyle(document.querySelector(s)).animationName, `${button} svg`), 'none')
+    }
+    await assertBusy()
+    await checkTooltip('正在下载更新')
+    await click(button)
+    await click(button)
+    await pressKey('Enter', 'Enter', 13)
+    await frames()
+    assert.equal(updateInstalls.length, 1, 'Repeated pointer and key presses do not invoke install again')
+
+    const updateRect = (await geometry()).button
+    setState('failed')
+    updateInstalls[0].resolve()
+    await until(async () => await stateLabel('更新失败，点击重试') && await evaluate(s =>
+      document.querySelector(s).getAttribute('aria-disabled') !== 'true', button), 'download failure exposes retry')
+    await checkTooltip('更新失败，点击重试')
+    assert.equal(await visible('dialog[open], [role="dialog"][aria-modal="true"]'), false, 'Retry needs no dialog')
+    assert.deepEqual((await geometry()).button, updateRect, 'Retry occupies the same titlebar position')
+    assert.ok(await evaluate((s, originalIcon) => {
+      const control = document.querySelector(s)
+      const icons = control.querySelectorAll(':scope > svg')
+      return control === window.__visualUpdaterButton && icons.length === 1 &&
+        !icons[0].classList.contains('app-update-spinner') && icons[0].innerHTML !== originalIcon
+    }, button, downloadIcon), 'Failure replaces the spinner with one retry icon inside the original button')
+    await click(button)
+    await until(() => updateInstalls.length === 2, 'the same control retries once')
+    setState('installing')
+    await until(() => stateLabel('正在安装更新'), 'installing has an accessible label')
+    await assertBusy()
+    await checkTooltip('正在安装更新')
+    await checkFromMenu(5)
+    updateChecks[4].resolve('busy')
+    await until(() => findText(toast, '正在下载或安装更新'), 'manual check reports an active installation')
+    updateInstalls[1].resolve()
+    setState('hidden')
+    await until(async () => !(await geometry()).count, 'return to hidden clears the titlebar')
+    await frames()
+    assert.deepEqual(await geometry(), narrow)
+    assert.equal(updateInstalls.length, 2)
+    console.log('PASS: manual update menu and preload feedback, updater layout, tooltips, one install per operation, inline retry and reduced motion')
   }
 
   async function standaloneTop(scenario, { inlineHeadingDrag, back = selectors.closeSettings }) {
@@ -1127,63 +1547,131 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
 
   async function searchScenario() {
-    await click(selectors.search)
-    await until(() => focusIs(selectors.searchInput), 'click opens search and focuses its input')
-    await pressKey('Escape', 'Escape', 27)
-    await until(() => focusIs(selectors.search), 'Escape restores search trigger focus')
-    await pressKey('ArrowDown', 'ArrowDown', 40)
-    await until(() => evaluate(s => document.activeElement?.matches(s + ':focus-visible'), selectors.searchInput),
-      'keyboard opening gives the search input visible focus')
-    const state = await evaluate(({ searchPopover, searchField, searchInput }) => {
-      const popup = document.querySelector(searchPopover)
-      const field = popup.querySelector(searchField)
-      const input = field.querySelector(searchInput)
-      const rect = el => el.getBoundingClientRect().toJSON()
-      const rings = [field, input].map(el => {
-        const style = getComputedStyle(el)
-        const borders = ['Top', 'Right', 'Bottom', 'Left'].map(edge => parseFloat(style['border' + edge + 'Width']))
-        return {
-          outline: style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth),
-          border: Math.max(...borders), shadow: style.boxShadow
-        }
-      })
-      const surface = getComputedStyle(popup)
-      return {
-        bounds: rect(popup), icon: rect(field.querySelector('svg')), input: rect(input), rings,
-        width: innerWidth, height: innerHeight, border: parseFloat(surface.borderTopWidth),
-        outline: surface.outlineStyle === 'none' ? 0 : parseFloat(surface.outlineWidth),
-        backdrop: getComputedStyle(popup.parentElement).backgroundColor
-      }
-    }, selectors)
-    const { bounds, icon, input, rings, width, height } = state
-    assert.ok(bounds.width <= 625 && bounds.left >= 8 && bounds.right <= width - 8 &&
-      Math.abs((bounds.left + bounds.right) / 2 - width / 2) <= 3 && bounds.bottom < height / 2,
-      'Search should sit near the top center with side clearance: ' + JSON.stringify(bounds))
-    assert.ok(icon.right <= input.left && Math.abs((icon.top + icon.bottom - input.top - input.bottom) / 2) <= 4,
-      'Search icon and input must share one row')
-    for (const ring of rings) assert.deepEqual(ring, { outline: 0, border: 0, shadow: 'none' }, 'Search row must stay borderless when focused')
-    assert.ok(state.border > 0 && state.border <= 2 && state.outline <= 1,
-      'Search surface should use a thin border: ' + JSON.stringify({ border: state.border, outline: state.outline }))
-    assert.equal(state.backdrop, 'rgba(0, 0, 0, 0)', 'Search must leave the transcript undimmed')
+    const { search, searchDialog, searchInput } = selectors
+    const globalScope = '[data-search-scope="global"]'
+    const conversationScope = '[data-search-scope="conversation"]'
+    const result = '[data-search-result]'
+    const currentHit = '[data-search-current-hit]'
+    const clear = `${searchDialog} button[aria-label="清除搜索"]`
+    const results = () => evaluate(s => [...document.querySelectorAll(s)].map(item => item.title), result)
+    const openSearch = async () => {
+      await click(search)
+      await until(() => focusIs(searchInput), 'unified search opens and focuses its input')
+    }
+    const closed = () => evaluate(() => !document.querySelector('[data-search-dialog]'))
+    const pressEnter = () => pressKey('Enter', 'Enter', 13)
+    const visibleSearchCount = () => evaluate(s => [...document.querySelectorAll(s)]
+      .filter(button => button.getClientRects().length && getComputedStyle(button).visibility === 'visible').length, search)
+    await until(() => visible(`${selectors.sidebar} ${search}`), 'search is in the sidebar header')
+    assert.equal(await visibleSearchCount(), 1, 'only one search entry is visible with the sidebar open')
+    assert.equal(await visible('.conversation-toolbar button[aria-label="搜索对话"]'), false)
+    await openSearch()
+    assert.ok(await visible(`${globalScope}[aria-pressed="true"]`), 'sidebar search opens with all tasks selected')
+    assert.ok(await visible(`${search}[aria-expanded="true"]`))
+    await screenshot('19-wide-unified-search')
+    await layout('unified search', [searchInput, globalScope, conversationScope])
+    const surface = await evaluate(s => {
+      const dialog = document.querySelector(s)
+      const card = dialog.querySelector('.search-card').getBoundingClientRect()
+      const sample = document.createElement('canvas').getContext('2d')
+      sample.fillStyle = getComputedStyle(dialog).backgroundColor
+      sample.fillRect(0, 0, 1, 1)
+      const alpha = sample.getImageData(0, 0, 1, 1).data[3] / 255
+      return { card: card.toJSON(), alpha, width: innerWidth, height: innerHeight, modal: dialog.matches(':modal') }
+    }, searchDialog)
+    const { card, alpha, width, height, modal } = surface
+    assert.ok(modal && card.left >= 8 && card.right <= width - 8 && card.top >= 8 && card.bottom <= height - 8 &&
+      Math.abs((card.left + card.right - width) / 2) <= 4 && Math.abs((card.top + card.bottom - height) / 2) <= 4,
+      'Search should be a centered modal with viewport clearance: ' + JSON.stringify(surface))
+    assert.ok(alpha >= 0.05 && alpha <= 0.5, `Search should use a dimming backdrop (alpha ${alpha})`)
+    await until(async () => (await results()).includes(sessionTitle) && (await results()).includes(other.title), 'recent tasks include project and global sessions')
+    await cdp('Input.insertText', { text: '整理发布说明' })
+    await until(async () => JSON.stringify(await results()) === JSON.stringify([other.title]), 'global search filters session titles')
+    await pressEnter()
+    await until(async () => await closed() && await findText('.conversation-title strong', other.title), 'Enter opens the matching task')
+
+    await openSearch()
+    await cdp('Input.insertText', { text: sessionTitle })
+    await until(() => findText(`${result} .result-title`, sessionTitle), 'project task matches from a global conversation')
+    await pressEnter()
+    await until(async () => await closed() && await findText('.conversation-title strong', sessionTitle), 'global search returns to the project task')
+    await until(() => findText('.conversation-content h3', reply), 'project transcript is ready for message search')
+    await openSearch()
+    await click(conversationScope)
+    await until(async () => await focusIs(searchInput) && await visible(`${conversationScope}[aria-pressed="true"]`),
+      'current conversation scope focuses search input')
     await cdp('Input.insertText', { text: reply })
-    const clear = 'button[aria-label="清除搜索"]'
-    await until(() => visible(clear), 'typing exposes clear search')
-    assert.equal(await evaluate(s => document.querySelector(s).value, selectors.searchInput), reply)
-    await screenshot('19-wide-conversation-search')
-    await layout('conversation search', [selectors.searchInput, clear])
-    // Sample the focused border after the screenshot has waited for rendering to settle.
-    const searchBorder = () => evaluate(s => getComputedStyle(document.querySelector(s)).borderTopColor, selectors.searchPopover)
-    assert.ok(await evaluate(s => document.activeElement?.matches(s + ':focus-visible'), selectors.searchInput),
-      'The search input must still have visible focus before Tab')
-    const focusedBorder = await searchBorder()
-    await pressKey('Tab', 'Tab', 9)
-    await until(() => focusIs(clear), 'Tab reaches clear search')
-    await until(async () => (await searchBorder()) !== focusedBorder, 'Keyboard focus should change the surface border')
+    await until(async () => await findText('[data-search-count]', '1 条结果') && await visible(`${result}[data-search-hit]`),
+      'message search finds the matching reply')
+    await screenshot('19a-wide-current-conversation-search')
+    await layout('current conversation search', [searchInput, clear, `${result}[data-search-hit]`])
     await click(clear)
-    await until(() => focusIs(selectors.searchInput), 'clear search returns focus to the input')
-    await pressKey('Escape', 'Escape', 27)
-    await until(async () => !(await visible(selectors.searchPopover)), 'Escape dismisses search')
-    assert.ok(await focusIs(selectors.search), 'Escape returns focus to the conversation toolbar')
+    await until(async () => await focusIs(searchInput) && !(await visible(clear)), 'clearing a query returns focus to the input')
+    await cdp('Input.insertText', { text: reply })
+    await until(() => visible(`${result}[data-search-hit]`), 'matching message returns after typing')
+    await click(`${result}[data-search-hit]`)
+    await until(async () => await closed() && await focusIs(currentHit) && await findText(`${currentHit} h3`, reply),
+      'selecting a message marks and focuses the matching transcript row')
+    await screenshot('19b-wide-current-conversation-hit')
+    assert.ok(await evaluate(s => {
+      const hit = document.querySelector(s)
+      const scroll = hit.closest('.conversation-scroll').getBoundingClientRect()
+      const heading = hit.querySelector('h3').getBoundingClientRect()
+      return heading.top >= scroll.top - 2 && heading.bottom <= scroll.bottom + 2
+    }, currentHit), 'The matched heading is scrolled into the conversation viewport')
+
+    await openSearch()
+    await pressEscape()
+    await until(async () => await closed() && await focusIs(search), 'Escape dismisses search and restores trigger focus')
+    await openSearch()
+    const outside = await evaluate(s => {
+      const dialog = document.querySelector(s)
+      const { left, top, height } = dialog.querySelector('.search-card').getBoundingClientRect()
+      const x = Math.floor(left / 2)
+      const y = Math.floor(top + height / 2)
+      return document.elementFromPoint(x, y) === dialog ? { x, y } : null
+    }, searchDialog)
+    assert.ok(outside, 'The dimmed backdrop is clickable outside the search card')
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...outside, button: 'left', clickCount: 1 })
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...outside, button: 'left', clickCount: 1 })
+    await until(async () => await closed() && await focusIs(search), 'backdrop click dismisses search and restores trigger focus')
+    const position = '[data-search-position]'
+    const previous = '[data-search-previous]'
+    const next = '[data-search-next]'
+    const exitConversationSearch = 'button[aria-label="退出会话搜索"]'
+    assert.ok(await findText(position, '1 / 1'), 'search exposes the current match position after closing the dialog')
+    await click(selectors.collapse)
+    await until(() => visible(`.conversation-header ${search}`), 'the collapsed layout exposes search in the conversation header')
+    assert.equal(await visibleSearchCount(), 1, 'only one search entry is visible while the sidebar closes')
+    await until(async () => !(await visible(selectors.sidebar)), 'the sidebar is closed')
+    assert.equal(await visibleSearchCount(), 1, 'only one search entry is visible with the sidebar closed')
+    await openSearch()
+    assert.ok(await visible(`${searchDialog} ${globalScope}[aria-pressed="true"]`), 'the compact trigger opens the same dialog in all-tasks scope')
+    await pressEscape()
+    await until(async () => await closed() && await focusIs(search), 'closing the dialog restores compact trigger focus')
+    await click(selectors.composer)
+    await pressKey('f', 'KeyF', 70, 2)
+    await until(async () => await focusIs(searchInput) && await visible(`${conversationScope}[aria-pressed="true"]`),
+      'Ctrl+F opens the same dialog in the current conversation scope')
+    await click(clear)
+    await cdp('Input.insertText', { text: '。' })
+    await until(async () => (await results()).length >= 2, 'the fixture transcript contains multiple message matches')
+    const matchCount = (await results()).length
+    await pressEnter()
+    await until(async () => await closed() && await findText(position, `1 / ${matchCount}`), 'Enter starts at the first message match')
+    const firstMatch = await evaluate(s => document.querySelector(s).textContent, currentHit)
+    await click(next)
+    await until(() => findText(position, `2 / ${matchCount}`), 'next selects the second match')
+    assert.notEqual(await evaluate(s => document.querySelector(s).textContent, currentHit), firstMatch)
+    await click(previous)
+    await until(() => findText(position, `1 / ${matchCount}`), 'previous returns to the first match')
+    assert.equal(await evaluate(s => document.querySelector(s).textContent, currentHit), firstMatch)
+    await click(exitConversationSearch)
+    await until(async () => !(await visible(position)) && !(await visible(currentHit)), 'exiting message search clears the match and its controls')
+    await click(selectors.restore)
+    await until(() => visible(`${selectors.sidebar} ${search}`), 'search returns to the sidebar when it reopens')
+    assert.equal(await visibleSearchCount(), 1, 'reopening the sidebar leaves one search entry')
+    console.log('PASS: unified search entry with sidebar open and closed, task filters, message navigation, Ctrl+F, and dismissal')
   }
 
   async function projectScenario() {
@@ -1557,6 +2045,16 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.ok(await findText(popover + ' .context-window-breakdown span', '输出 80'))
     assert.ok(await evaluate(s => [...document.querySelectorAll(s + ' dt')].some(label =>
       label.textContent === '上下文容量' && label.nextElementSibling?.textContent === '128K tokens'), popover))
+    const details = popover + ' .context-window-history'
+    assert.ok(await findText(details + ' h3', '最近一次实际请求'))
+    for (const [label, value] of [
+      ['原文消息', '9 条'], ['检查点摘要', '1 条'], ['工具结果', '2 条'], ['发送图片', '0 张'], ['省略图片', '5 张']
+    ]) assert.equal(await metric(label), value)
+    for (const reason of ['模型不支持图片', '超出历史保留范围', '超出请求预算', '所在历史已压缩', '其他原因']) {
+      assert.ok(await findText(details + ' .context-window-breakdown span', reason + ' 1 张'))
+    }
+    assert.ok(await visible('.composer-region'))
+    await screenshot('context-window-native-request-details')
     await pressEscape()
     await until(() => focusIs(trigger), 'Escape returns focus to the context ring')
     await until(async () => !(await visible(popover)), 'context usage popover finishes closing')
@@ -1575,7 +2073,20 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.ok(await findText(rules + ' .token-usage-item-values span', '512 Token'))
     await click(editor + ' button[aria-label="关闭"]')
     await until(async () => !(await visible(editor)), 'project editor closes')
-    console.log('PASS: Composer context ring and project Token details')
+    await click('.thread-row', other.title)
+    await until(() => findText('.conversation-title strong', other.title), 'legacy context session is active')
+    await until(() => evaluate(s => document.querySelector(s)?.getAttribute('aria-label') === '查看上下文，剩余 75%', trigger),
+      'legacy token snapshot reaches the ring')
+    await click(trigger)
+    await until(() => focusIs(popover), 'legacy context ring opens and focuses its popover')
+    assert.equal(await metric('上下文容量'), '128K tokens')
+    assert.equal(await evaluate(s => document.querySelectorAll(s).length, details), 0,
+      'Legacy snapshot must not invent request counts')
+    await click('.conversation-title strong', other.title)
+    await until(async () => !(await visible(popover)), 'outside click closes the context popover')
+    await click('.thread-row', sessionTitle)
+    await until(() => findText('.conversation-title strong', sessionTitle), 'original context session restored')
+    console.log('PASS: Composer request details, legacy context snapshot, closing the popover, and project Token details')
   }
 
   async function splitPaneScenario() {
@@ -1822,7 +2333,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const collapse = selectors.browserCollapse
     const more = '.conversation-toolbar button[aria-label="更多操作"]'
     const menu = '[role="menu"][aria-label="更多会话操作"]'
-    const toggleBrowser = () => click(`${menu} [role="menuitem"]`, '会话浏览器')
+    const browserMenuItem = `${menu} [role="menuitem"]`
+    const browserMenuItemText = '会话浏览器'
+    const toggleBrowser = () => click(browserMenuItem, browserMenuItemText)
     const button = label => `${panel} button[aria-label="${label}"]`
     const add = button('新标签页')
     const expand = button('放大会话浏览器')
@@ -1848,9 +2361,31 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const element = document.querySelector(s)
       return Boolean(element && element.getClientRects().length && getComputedStyle(element).visibility === 'visible')
     }, menu)
+    // The titlebar inset and ResizeObserver-positioned menu can move across frames after a dock closes.
+    const waitForOpenTarget = (selector, name, label) => until(() => evaluate(async (dock, query, text) => {
+      const sample = () => {
+        if (document.querySelector(dock)) return null
+        const button = [...document.querySelectorAll(query)].find(element => element.getClientRects().length &&
+          (!text || element.textContent.trim() === text))
+        if (!button || button.disabled) return null
+        const { left, top, right, bottom, width, height } = button.getBoundingClientRect()
+        const overlay = navigator.windowControlsOverlay
+        const band = overlay?.visible ? overlay.getTitlebarAreaRect() : null
+        if (band?.width && top < band.bottom && bottom > band.top &&
+            (left < band.left || right > band.right)) return null
+        const hit = document.elementFromPoint(left + width / 2, top + height / 2)
+        return button.contains(hit) ? [left, top, width, height] : null
+      }
+      const first = await new Promise(resolve => requestAnimationFrame(() => resolve(sample())))
+      if (!first) return false
+      const second = await new Promise(resolve => requestAnimationFrame(() => resolve(sample())))
+      return second?.every((value, index) => value === first[index]) ?? false
+    }, panel, selector, name), label)
     const open = async () => {
+      await waitForOpenTarget(more, undefined, 'browser panel is gone and more actions has a stable hit target')
       await click(more)
       await until(menuReady, 'more conversation actions opens')
+      await waitForOpenTarget(browserMenuItem, browserMenuItemText, 'the conversation browser menu item has a stable hit target')
       await toggleBrowser()
       await until(() => visible(panel), 'conversation browser opens')
     }
@@ -1993,11 +2528,22 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => addressIs(first.url), 'closing new tab returns to the original page')
     assert.ok(await visible(panel) && await visible(tab(first)), 'Closing a non-final tab keeps the browser open')
 
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' },
+    ] })
     await click(selectors.search)
-    await until(() => visible(selectors.searchPopover), 'search opens above the conversation browser')
+    await until(() => focusIs(selectors.searchInput), 'unified search opens above the conversation browser')
     await until(() => browserOverlay && browserLayout?.visible === false, 'search hides the native view')
+    await until(() => evaluate(s => !document.querySelector(s)?.classList.contains('workspace-search-enter-active'), selectors.searchDialog),
+      'search entrance animation finishes')
     await pressEscape()
-    await until(() => !browserOverlay && browserLayout?.visible, 'search restores the native view')
+    assert.ok(await visible(`${selectors.searchDialog}.workspace-search-leave-active`), 'search animates out')
+    assert.ok(browserOverlay && browserLayout?.visible === false, 'search keeps the native view hidden during its exit')
+    await until(async () => !(await visible(selectors.searchDialog)) && !browserOverlay && browserLayout?.visible,
+      'search restores the native view after the exit animation')
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' },
+    ] })
     contents.send('browser:approval-request', {
       id: 'fixture-browser-approval', kind: 'permission', scope: browserScope, sessionId: saved.id,
       origin: browserOrigin, url: first.url, permission: 'notifications'
@@ -2105,6 +2651,46 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => evaluate((s, before) => document.querySelector(s).scrollLeft < before, strip, scrollBefore), 'wheel scrolls only the tab strip')
     await layout('narrow browser', [add, expand, collapse, address, external, selectors.composer])
     await screenshot('27-narrow-conversation-browser')
+
+    const contextTrigger = '.composer-region .context-window-trigger'
+    const contextPopover = '[role="dialog"][aria-label="上下文用量"]'
+    const layoutsBeforeContext = browserLayouts.length
+    const overlaysBeforeContext = browserOverlays.length
+    const checkContextBesideBrowser = async label => {
+      const { chat, dock, popover } = await evaluate((dialog, browser) => {
+        const rect = selector => document.querySelector(selector)?.getBoundingClientRect().toJSON()
+        return { chat: rect('.workspace-main'), dock: rect(browser), popover: rect(dialog) }
+      }, contextPopover, panel)
+      assert.ok(popover?.width && popover.height && chat.width < 464, `${label}: the popover opens in a narrow chat column`)
+      assert.deepEqual({
+        withinChat: popover.left >= chat.left - 1 && popover.right <= Math.min(chat.right + 1, dock.left),
+        browserOverlay,
+        browserVisible: browserLayout?.visible,
+      }, { withinChat: true, browserOverlay: false, browserVisible: true },
+      `${label}: context popover stays within chat and keeps the browser visible (chat ${chat.left}–${chat.right}, popover ${popover.left}–${popover.right})`)
+    }
+    await click(contextTrigger)
+    await until(() => focusIs(contextPopover), 'context ring opens beside the narrow browser')
+    await until(() => browserLayouts.length > layoutsBeforeContext, 'native browser processes the context popover opening')
+    await checkContextBesideBrowser('opening context usage')
+    await screenshot('27a-narrow-context-usage-and-browser')
+
+    // Resize the window with the popover open so the dock and chat reflow without clicking outside it.
+    window.setContentSize(800, 680)
+    await until(() => evaluate(() => innerWidth === 800), 'resize the narrow split with context usage open')
+    const resized = await checkBrowserBounds('resized split with context usage open')
+    assert.notEqual(resized.dock.width, narrowWidth, 'The window resize adjusts the split width')
+    await checkContextBesideBrowser('resizing with context usage open')
+    const layoutsBeforeContextClose = browserLayouts.length
+    await pressEscape()
+    await until(async () => !(await visible(contextPopover)) && await focusIs(contextTrigger) &&
+      browserLayouts.length > layoutsBeforeContextClose, 'context usage closes and native browser processes the change')
+    assert.ok(browserLayout?.visible && !browserOverlay, 'Closing context usage leaves the browser visible')
+    assert.ok(browserLayouts.slice(layoutsBeforeContext).every(layout => layout?.visible),
+      'The native view stays visible while opening, resizing and closing context usage')
+    assert.ok(browserOverlays.slice(overlaysBeforeContext).every(visible => !visible),
+      'Context usage never activates the browser overlay')
+    console.log('PASS: context usage stays inside the narrow chat and keeps the native browser visible')
     publish({ tabs: [{ ...first, agentControlled: false }], activeTabId: first.id })
     window.setContentSize(1360, 880)
     await until(() => visible(selectors.sidebar), 'wide window restores sidebar')
@@ -2834,12 +3420,38 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       localStorage.setItem('seekclaw-sidebar-visible-v1', 'true');
       localStorage.setItem('seekclaw-sidebar-expansion-v2', ${JSON.stringify(JSON.stringify({ projects: { 'visual-project': true }, tasks: true }))});
     ` })
+    if (onlyChrome) {
+      await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+        window.__visualUpdaterAppearances = 0;
+        new MutationObserver(records => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (node.matches?.('.app-update-control') || node.querySelector?.('.app-update-control')) {
+                window.__visualUpdaterAppearances++;
+              }
+            }
+          }
+        }).observe(document, { childList: true, subtree: true });
+      ` })
+    }
     await window.loadFile(join(out, 'renderer', 'index.html'))
+    if (checkInlineIcons) window.showInactive()
     // Capturing the fixture and dispatching CDP input also work with a hidden window.
     console.log('Desktop renderer loaded')
     await until(() => findText('.thread-row', onlyAcp ? acpLegacyTitle : sessionTitle), 'fixture chat row')
-    await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
+    await until(() => findText('.conversation-content h3', checkInlineIcons ? 'Inline icon alignment fixture' : reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (checkInlineIcons) {
+      activeScenario = 'Markdown inline icon cap-height alignment'
+      await inlineIconScenario()
+      if (onlyChrome) {
+        activeScenario = 'desktop updater titlebar'
+        await updaterScenario()
+      }
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts, windowCloseRequests },
+        { checks: [], errors: [], unexpected: [], networkAttempts: [], windowCloseRequests: [] })
+      return
+    }
     if (onlySplitPane) {
       activeScenario = 'file preview split pane and Composer'
       await splitPaneScenario()
@@ -2867,6 +3479,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (onlyBrowser) {
       activeScenario = 'conversation browser'
       await browserScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlySearch) {
+      activeScenario = 'unified workspace and conversation search'
+      await searchScenario()
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
       return
     }
@@ -3142,7 +3760,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       await pressEscape()
       await closeChoices('思考强度')
 
-      activeScenario = 'Antigravity ACP history consent and crash recovery'
+      activeScenario = 'Antigravity ACP history consent and exact selection'
       await click('.thread-row-title', acpLegacyTitle)
       await until(() => titleVisible(acpLegacyTitle), 'previous ACP conversation restored')
       await checkFooter()
@@ -3150,21 +3768,50 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.equal(await visible('.composer-toolbar select'), false)
       await click(ring)
       await until(() => findText(`${usage} dd`, '等待 Antigravity 上报'), 'unreported context is unavailable')
+      assert.equal(await evaluate(s => document.querySelectorAll(s).length, usage + ' .context-window-history'), 0,
+        'ACP must not display native request details')
       await pressEscape()
-      const beforeLegacyChat = requests.filter(r => r.method === 'chat').length
+      const chatRequests = () => requests.filter(({ method, params }) => method === 'chat' && params.sessionId === saved.id)
+      const historyRequests = () => requests.filter(({ method, params }) => method === 'acp.historyPreview' && params.sessionId === saved.id)
+      const beforeLegacyChat = chatRequests().length
+      const historyText = '.acp-history-text'
+      const historyChoices = '.acp-history-choice'
+      const historyConfirm = '.confirmation-dialog .primary-action'
+      const historyDialog = '.confirmation-dialog'
+      const historyCancel = '.confirmation-dialog button'
       await setDraft('ACP draft')
       await until(() => evaluate(s => document.querySelector(s)?.disabled === false, selectors.send), 'Restored ACP session is ready to send')
       await click(selectors.send)
-      await until(() => findText('.confirmation-dialog p', '用户：离线历史预览'), 'historical consent')
+      await until(() => findText(historyText, acpHistoryText), 'default history preview')
       assert.ok(await evaluate(s => document.querySelector(s).disabled, modeButton))
       assert.ok(await evaluate(s => document.querySelector(s).disabled, ring))
-      await click('.confirmation-dialog button', '取消')
-      await until(async () => !await visible('.confirmation-dialog'), 'historical consent dismissed')
+      const stalePreview = pendingSelectedHistory = Promise.withResolvers()
+      await click(historyChoices, acpHistoryOptions[1].preview)
+      await until(() => !pendingSelectedHistory, 'selection triggers preview refresh')
+      assert.deepEqual(historyRequests().at(-1).params.acpHistoryMessageIds, [18])
+      assert.ok(await evaluate(s => document.querySelector(s).disabled, historyConfirm), 'Cannot confirm the old preview while the selection loads')
+      await click(historyCancel, '取消')
+      stalePreview.resolve()
+      await until(async () => !await visible(historyDialog), 'historical consent dismissed')
       assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), 'ACP draft')
-      assert.equal(requests.filter(r => r.method === 'chat').length, beforeLegacyChat)
+      assert.equal(chatRequests().length, beforeLegacyChat)
       await click(selectors.send)
-      await until(() => findText('.confirmation-dialog p', '用户：离线历史预览'), 'historical consent shown again')
-      await click('.confirmation-dialog button', '发送历史并继续')
+      await until(() => findText(historyText, acpHistoryText), 'new consent starts with the default preview')
+      assert.equal(await evaluate(s => document.querySelectorAll(s + ' input:checked').length, historyChoices), 0)
+      const selectedHistory = legacyHistoryPreview([42])
+      await click(historyChoices, acpHistoryOptions[0].preview)
+      await until(() => findText(historyText, selectedHistory.text), 'selected history preview shown verbatim')
+      assert.deepEqual(historyRequests().at(-1).params.acpHistoryMessageIds, [42])
+      assert.deepEqual(await evaluate(s => {
+        const element = document.querySelector(s)
+        return { font: getComputedStyle(element).fontFamily === getComputedStyle(document.body).fontFamily,
+          lines: getComputedStyle(element).whiteSpace, scrollable: element.scrollHeight > element.clientHeight }
+      }, historyText), { font: true, lines: 'pre-wrap', scrollable: true })
+      assert.equal(chatRequests().length, beforeLegacyChat)
+      await click(historyConfirm, '发送历史并继续')
+      await until(() => chatRequests().length === beforeLegacyChat + 1, 'confirmed chat sent once')
+      assert.deepEqual(chatRequests().at(-1).params.acpHistoryMessageIds, [42])
+      assert.equal(chatRequests().at(-1).params.acpHistoryRevision, selectedHistory.revision)
       await until(() => titleVisible(acpAcceptedTitle), 'title arrives before ACP reply')
       assert.equal(await visible(titleSkeleton), false)
       assert.ok(await visible('button[aria-label="停止生成"]'))
@@ -3234,12 +3881,53 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       window.setMinimumSize(420, 620)
       window.setContentSize(420, 680)
       await until(() => evaluate(() => innerWidth === 420), '420px approval viewport')
-      await setDraft('ACP crash draft')
-      await until(() => evaluate(s => document.querySelector(s)?.disabled === false, selectors.send), 'send enabled in the approval viewport')
-      // Drive the send handler independently of CDP hit-testing during the native resize.
+      activeScenario = 'Antigravity ACP binding interruption and manual recovery'
+      const historyChatCount = chatRequests().length
+      const beforeRecovery = sessions.get(saved.id).messages.length
+      const failure = pendingBindingFailure = Promise.withResolvers()
+      await setDraft(acpBindingDraft)
+      const waitForSend = () => until(() => evaluate(s => document.querySelector(s)?.disabled === false, selectors.send), 'ACP send is ready')
+      // Drive the first send independently of CDP hit-testing during the native resize.
+      await waitForSend()
       await evaluate(s => document.querySelector(s).click(), selectors.send)
-      await until(() => findText('.confirmation-dialog p', '用户：离线历史预览'), 'historical consent before simulated crash')
-      await click('.confirmation-dialog button', '发送历史并继续')
+      await until(() => chatRequests().length === historyChatCount + 1, 'bound chat starts without history confirmation')
+      assert.equal(await visible(historyDialog), false)
+      assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), '')
+      const conversationContains = text => evaluate(value => document.querySelector('.conversation-content').textContent.includes(value), text)
+      assert.ok(await conversationContains('ACP binding draft'), 'The provisional user message appears before the worker rejects it')
+      assert.ok(await visible('button[aria-label="停止生成"]'))
+      const previewsBeforeFailure = historyRequests().length
+      failure.resolve()
+      await until(() => evaluate(s => document.querySelector(s)?.textContent.includes('会话绑定已中断'), footer), 'Chinese binding recovery notice')
+      assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), acpBindingDraft)
+      assert.equal(await conversationContains('ACP binding draft'), false, 'Rejected optimistic message was removed')
+      assert.equal(await conversationContains('Review the current history preview and send again.'), false, 'No generic assistant error bubble')
+      assert.equal(await visible('button[aria-label="停止生成"]'), false)
+      assert.equal(await visible(historyDialog), false)
+      assert.equal(sessions.get(saved.id).messages.length, beforeRecovery)
+      assert.equal(chatRequests().length, historyChatCount + 1, 'The renderer does not automatically retry')
+      assert.equal(historyRequests().length, previewsBeforeFailure)
+      await checkUsage()
+
+      await waitForSend()
+      await click(selectors.send)
+      const freshHistory = legacyHistoryPreview([])
+      await until(() => findText(historyText, freshHistory.text), 'manual send shows the new binding interruption preview')
+      assert.ok(freshHistory.text.includes(acpBindingReason))
+      assert.deepEqual(historyRequests().at(-1).params.acpHistoryMessageIds, [])
+      assert.equal(chatRequests().length, historyChatCount + 1, 'Reviewing the new preview cannot send a prompt')
+      await click(historyConfirm, '发送历史并继续')
+      await until(() => findText('.conversation-content p', acpBindingReply), 'manually confirmed chat completed')
+      assert.equal(chatRequests().length, historyChatCount + 2, 'Confirming recovery sends exactly once')
+      assert.deepEqual(chatRequests().at(-1).params.acpHistoryMessageIds, [])
+      assert.equal(chatRequests().at(-1).params.acpHistoryRevision, freshHistory.revision)
+      assert.equal(sessions.get(saved.id).messages.length, beforeRecovery + 2)
+      assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), '')
+
+      activeScenario = 'Antigravity ACP narrow approval and CLI crash'
+      await setDraft('ACP crash draft')
+      await waitForSend()
+      await click(selectors.send)
       await until(() => findText('.inline-approval-tag', 'Antigravity'), 'ACP tagged approval')
       await until(() => visible('button[aria-label="停止生成"]'), 'stop active while ACP waits for approval')
       for (const selector of [modeButton, modelButton]) {
@@ -3356,7 +4044,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.equal(await hasRoundStats(), false)
       assert.ok(await titleVisible(acpAcceptedTitle))
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
-      console.log('PASS: ACP restart confirmation, save failures, draft selectors, defaults, first-turn overrides, model quotas, context usage, titles, preferences, narrow approvals and crash recovery')
+      console.log('PASS: ACP restart, model preferences and quota, exact history consent and cancellation, binding interruption and manual recovery, narrow approvals and crash recovery')
       return
     }
     activeScenario = 'inline context compaction'

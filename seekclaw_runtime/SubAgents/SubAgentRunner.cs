@@ -244,6 +244,7 @@ public sealed class SubAgentRunner(
                 SessionId = context.SessionId, Owner = context.Owner, Coordinator = context.Coordinator,
                 SessionWorkspace = storageWorkspace, NetworkEnabled = context.NetworkEnabled && (record["networkEnabled"]?.GetValue<bool>() ?? false),
                 ApprovalGate = context.ApprovalGate, SubAgentDepth = context.SubAgentDepth,
+                CanReadSession = context.CanReadSession,
                 InvokedModel = context.InvokedModel, ReasoningSelection = context.ReasoningSelection };
             session.Header.NetworkEnabled &= record["networkEnabled"]?.GetValue<bool>() ?? false;
             record["model"] = route.Model.Ref;
@@ -357,6 +358,7 @@ public sealed class SubAgentRunner(
             {
                 PinnedModel = route.PinModel ? route.Model : null,
                 PrimaryModelRef = route.PrimaryModelRef,
+                CanReadSession = context.CanReadSession,
             };
             await using var isolatedRuntime = SeekClawRuntime.CreateIsolated(
                 context.Workspace,

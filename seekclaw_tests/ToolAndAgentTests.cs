@@ -74,7 +74,7 @@ public sealed class ToolAndAgentTests
     }
 
     [Fact]
-    public async Task ImageTextImageTurns_OnlySendCurrentImagesAndKeepHistoryTextStable()
+    public async Task ImageTextImageTurns_ReplayRecentImagesOnLegacyRouteAndKeepHistoryTextStable()
     {
         var dir = Path.Combine(Path.GetTempPath(), "seekclaw-vision-test", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -87,11 +87,11 @@ public sealed class ToolAndAgentTests
                 Id = "openai",
                 Kind = "openai",
                 BaseUrl = "https://test.local/v1",
-                Models = [new ModelConfig { Id = "text-only", ContextWindow = 32_000, MaxOutput = 256 }],
+                Models = [new ModelConfig { Id = "legacy-unspecified", ContextWindow = 32_000, MaxOutput = 256 }],
             });
             store.Config.Provider = "openai";
-            store.Config.Model = "text-only";
-            store.Config.Routing.Fallback = ["openai/text-only"];
+            store.Config.Model = "legacy-unspecified";
+            store.Config.Routing.Fallback = ["openai/legacy-unspecified"];
 
             var capture = new CapturingClientFactory();
             var globalWorkspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
@@ -121,7 +121,8 @@ public sealed class ToolAndAgentTests
             Assert.Equal("done", text.Text);
             Assert.NotNull(capture.LastRequest);
             var textMessages = capture.LastRequest.Messages;
-            Assert.DoesNotContain(textMessages, message => message.Images is { Count: > 0 });
+            Assert.Equal("legacy-unspecified", capture.LastRequest.Model.Id);
+            Assert.Equal(firstImage, Assert.Single(textMessages.SelectMany(message => message.Images ?? [])));
             Assert.Equal(firstMessages.Select(message => (message.Role, message.Text)),
                 textMessages.Take(firstMessages.Count).Select(message => (message.Role, message.Text)));
 
@@ -130,7 +131,8 @@ public sealed class ToolAndAgentTests
             Assert.Null(second.Error);
             Assert.NotNull(capture.LastRequest);
             var secondMessages = capture.LastRequest.Messages;
-            Assert.Equal(secondImage, Assert.Single(secondMessages.SelectMany(message => message.Images ?? [])));
+            Assert.Equal("legacy-unspecified", capture.LastRequest.Model.Id);
+            Assert.Equal([firstImage, secondImage], secondMessages.SelectMany(message => message.Images ?? []));
             Assert.Equal(textMessages.Select(message => (message.Role, message.Text)),
                 secondMessages.Take(textMessages.Count).Select(message => (message.Role, message.Text)));
             Assert.Equal([firstImage, secondImage], session.Messages.SelectMany(message => message.Images ?? []));

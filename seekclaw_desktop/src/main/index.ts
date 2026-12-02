@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, shell, Tray } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import icon from '../../resources/logo.png?asset'
-import type { AppInfo, DaemonMessage, DaemonRequestOptions, OpenLinkResult, RevertDiffItem } from '../shared/ipc.js'
+import type { AppInfo, DaemonMessage, DaemonRequestOptions, DaemonState, OpenLinkResult, RevertDiffItem } from '../shared/ipc.js'
 import { isExecutableLinkPath, resolveMarkdownLinkTarget } from '../shared/markdown-links.js'
 import { readLocalLinkPreview } from './file-preview.js'
 import { BrowserConversationActivity, ConversationBrowser } from './conversation-browser.js'
@@ -15,6 +15,15 @@ import type { BrowserApprovalDecision, BrowserApprovalRequest, BrowserCommand, B
 import { isAcpMethod, stampClientSurface } from '../shared/acp.js'
 import { DaemonClient } from './daemon-client.js'
 import { configureDesktopPaths } from './desktop-paths.js'
+import { DesktopUpdater } from './desktop-update.js'
+import {
+  createDesktopUpdateHandoff,
+  initializeDesktopUpdateStaging,
+  isInstalledDesktop,
+  launchDesktopInstaller,
+  registerDesktopUpdateIpc,
+  waitForRuntimeShutdown
+} from './desktop-update-ipc.js'
 import { readUsageDashboard } from './usage-dashboard.js'
 import { PendingApprovalCache } from './pending-approval-cache.js'
 import { checkoutGitBranch, createGitBranch, getGitBranches, getGitCommitDiff, getGitHistory, getGitOverview, listWorkspaceFiles, openProjectTerminal, revertFileDiffs } from './project-tools.js'
@@ -42,6 +51,9 @@ let tray: Tray | null = null
 let isQuitting = false
 let managedDaemon: ChildProcess | null = null
 let runtimeShutdownPending = false
+let desktopUpdate: ReturnType<typeof registerDesktopUpdateIpc> | undefined
+let runtimeRecovery: Promise<void> | undefined
+let lateRuntimeExit: ChildProcess | undefined
 let acpRestartState: (() => 'saving' | 'restarting' | undefined) | undefined
 const acpRestartBlockedMethods = new Set([
   'chat', 'agent.runTurn', 'agent/runTurn', 'session.new', 'session.resume', 'session.fork',
@@ -76,6 +88,8 @@ const lanWebServer = new LanWebServer({
 })
 const activeNotifications = new Set<Notification>()
 const supportsMica = process.platform === 'win32' && Number(release().split('.')[2] ?? 0) >= 22000
+const packagedRendererFile = join(__dirname, '../renderer/index.html')
+const desktopRendererUrl = is.dev ? process.env.ELECTRON_RENDERER_URL : undefined
 const maxImageCount = 10
 const maxImageBytes = 10 * 1024 * 1024
 const maxTotalImageBytes = 40 * 1024 * 1024
@@ -123,7 +137,7 @@ function resolveRuntimeExecutable(): string | null {
 
 async function ensureDaemonRunning(): Promise<void> {
   const existing = await daemon.connect()
-  if (existing.connected) return
+  if (existing.connected || isQuitting) return
 
   const executable = resolveRuntimeExecutable()
   if (!executable) {
@@ -195,6 +209,66 @@ async function stopManagedDaemon(): Promise<void> {
   if (child.exitCode === null) child.kill()
   if (managedDaemon === child) managedDaemon = null
 }
+
+function checkDesktopUpdateEligibility(): Promise<boolean> {
+  if (is.dev || !app.isPackaged) return Promise.resolve(false)
+  return isInstalledDesktop({
+    packaged: app.isPackaged,
+    platform: process.platform,
+    arch: process.arch,
+    executable: app.getPath('exe')
+  })
+}
+
+async function stopRuntimeForUpdate(): Promise<void> {
+  const child = managedDaemon
+  if (!child) return
+  await waitForRuntimeShutdown(child, () => daemon.request('shutdown', undefined, { timeoutMs: 5_000 }))
+}
+
+function recoverRuntimeAfterUpdateFailure(): Promise<void> {
+  if (isQuitting) return Promise.resolve()
+  const child = managedDaemon
+  if (child) {
+    // A timed-out shutdown request can still complete later. Restore the old
+    // Runtime on that exit without starting a second daemon while it is alive.
+    if (lateRuntimeExit !== child) {
+      lateRuntimeExit = child
+      child.once('exit', () => {
+        lateRuntimeExit = undefined
+        void recoverRuntimeAfterUpdateFailure().catch(logDesktopUpdateError)
+      })
+    }
+    return Promise.resolve()
+  }
+  runtimeRecovery ??= Promise.resolve().then(async () => {
+    if (isQuitting) return
+    daemon.disconnect()
+    await ensureDaemonRunning()
+  }).finally(() => {
+    runtimeRecovery = undefined
+    if (!isQuitting && !daemon.state.connected) publishRuntimeState(daemon.state)
+  })
+  return runtimeRecovery
+}
+
+function logDesktopUpdateError(error: unknown): void {
+  console.warn('SeekClaw Desktop update:', error)
+}
+
+function canInstallDesktopUpdate(): boolean {
+  return !isQuitting && !runtimeShutdownPending && !acpRestartState?.()
+}
+
+const desktopUpdateHandoff = createDesktopUpdateHandoff({
+  canStart: canInstallDesktopUpdate,
+  checkInstallation: checkDesktopUpdateEligibility,
+  stopRuntime: stopRuntimeForUpdate,
+  restoreRuntime: recoverRuntimeAfterUpdateFailure,
+  launch: launchDesktopInstaller,
+  quit: () => app.quit(),
+  onError: logDesktopUpdateError
+})
 
 function nativeWindowColors(): { background: string; titlebar: string; symbols: string } {
   const dark = nativeTheme.shouldUseDarkColors
@@ -392,10 +466,10 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
-  if (is.dev && process.env.ELECTRON_RENDERER_URL)
-    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  if (desktopRendererUrl)
+    void mainWindow.loadURL(desktopRendererUrl)
   else
-    void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    void mainWindow.loadFile(packagedRendererFile)
 }
 
 async function attachBrowser(): Promise<void> {
@@ -412,6 +486,26 @@ function browserFor(event: Electron.IpcMainInvokeEvent): ConversationBrowser {
 }
 
 function registerIpc(): void {
+  const updateStaging = join(app.getPath('temp'), 'SeekClaw-Desktop-update')
+  desktopUpdate = registerDesktopUpdateIpc({
+    ipc: ipcMain,
+    getWindow: () => mainWindow,
+    applicationUrl: desktopRendererUrl || pathToFileURL(packagedRendererFile).href,
+    eligible: async () => {
+      if (!await checkDesktopUpdateEligibility()) return false
+      await initializeDesktopUpdateStaging(updateStaging)
+      return true
+    },
+    createUpdater: (onState) => new DesktopUpdater({
+      currentVersion: app.getVersion(),
+      tempDirectory: updateStaging,
+      onState,
+      requestInstall: desktopUpdateHandoff.requestInstall
+    }),
+    canInstall: canInstallDesktopUpdate,
+    onError: logDesktopUpdateError
+  })
+
   ipcMain.handle('app:info', () => ({
     ...buildAppInfo(),
     runtimeMode: 'desktop' as const
@@ -681,7 +775,7 @@ function registerIpc(): void {
       if (currentUrl.href !== rendererUrl.href)
         throw new Error('This operation is available only to the SeekClaw Desktop application page.')
       return window
-    }, (method, params, options) => daemon.request(method, params, options), () => !isQuitting)
+    }, (method, params, options) => daemon.request(method, params, options), () => !isQuitting && !desktopUpdateHandoff.isActive())
   }
 
   ipcMain.handle('daemon:connect', async () => {
@@ -772,9 +866,15 @@ function registerIpc(): void {
       conversationBrowser?.publishConversationActivity(changedSessions)
       conversationBrowser?.cancelAgentRequests()
     }
-    mainWindow?.webContents.send('daemon:state', state)
-    lanWebServer.broadcastDaemonState(state)
+    // Auto-recovery in the renderer may quit on repeated failed reconnects.
+    // Keep a planned handoff disconnect internal while Desktop owns recovery.
+    if (state.connected || (!desktopUpdateHandoff.isActive() && !runtimeRecovery)) publishRuntimeState(state)
   })
+}
+
+function publishRuntimeState(state: DaemonState): void {
+  mainWindow?.webContents.send('daemon:state', state)
+  lanWebServer.broadcastDaemonState(state)
 }
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
@@ -793,6 +893,7 @@ if (!hasSingleInstanceLock) {
     await ensureDaemonRunning().catch((error) => console.error('Unable to start SeekClaw Runtime:', error))
     await lanWebServer.init().catch((error) => console.error('Unable to initialize LAN Web Server:', error))
     createWindow()
+    desktopUpdate?.startInBackground()
     nativeTheme.on('updated', syncNativeWindowTheme)
 
     app.on('activate', () => {
@@ -802,13 +903,14 @@ if (!hasSingleInstanceLock) {
 }
 
 app.on('before-quit', (event) => {
-  if (runtimeShutdownPending || acpRestartState?.() === 'saving') {
+  if (runtimeShutdownPending || desktopUpdateHandoff.isActive() || acpRestartState?.() === 'saving') {
     event.preventDefault()
     return
   }
   // The second before-quit runs after the managed Runtime has been stopped.
   if (isQuitting) return
   isQuitting = true
+  const updateDisposal = desktopUpdate?.dispose()
   pendingApprovals.clear()
   destroyComputerOverlay()
   conversationBrowser?.dispose()
@@ -817,13 +919,14 @@ app.on('before-quit', (event) => {
     tray.destroy()
     tray = null
   }
-  if (!managedDaemon) {
+  if (!managedDaemon && !updateDisposal) {
     daemon.disconnect()
     return
   }
   event.preventDefault()
   runtimeShutdownPending = true
-  void stopManagedDaemon().finally(() => {
+  const cleanup = updateDisposal ? Promise.race([updateDisposal, delay(500)]) : undefined
+  void Promise.all([stopManagedDaemon(), cleanup]).finally(() => {
     runtimeShutdownPending = false
     app.quit()
   })

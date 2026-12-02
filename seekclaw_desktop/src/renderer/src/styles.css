@@ -343,24 +343,6 @@ body.is-resizing-sidebar .app-body {
   height: 20px;
 }
 
-.sidebar-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  margin: 3px 4px 10px;
-  padding: 0 10px;
-  color: var(--text-muted);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-}
-
-.sidebar-search:focus-within {
-  border-color: var(--border-strong);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
-}
-
 .collapse-enter-active,
 .collapse-leave-active {
   overflow: hidden;
@@ -378,14 +360,6 @@ body.is-resizing-sidebar .app-body {
 .collapse-enter-to,
 .collapse-leave-from {
   max-height: 42px;
-}
-
-.sidebar-search input {
-  width: 100%;
-  padding: 0;
-  background: transparent;
-  border: 0;
-  outline: 0;
 }
 
 .primary-nav {
@@ -1708,7 +1682,6 @@ body.is-resizing-sidebar .app-body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  vertical-align: -0.16em;
   margin-right: 4px;
   line-height: 1;
   user-select: none;
@@ -1723,6 +1696,16 @@ body.is-resizing-sidebar .app-body {
   letter-spacing: -0.03em;
   line-height: 1;
   translate: 0 1px;
+}
+
+/* Shift from the x-height midpoint to the cap-height midpoint for both SVGs and letter badges. */
+.markdown-body .md-link > .md-link-icon {
+  vertical-align: middle;
+  translate: 0 calc((1ex - 1cap) / 2);
+}
+
+.markdown-body .md-link > .md-link-icon > .md-file-badge {
+  translate: none;
 }
 
 .markdown-body code:not(pre code) {

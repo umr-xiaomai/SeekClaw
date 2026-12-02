@@ -88,6 +88,18 @@ public static class ModelCapabilityResolver
         _ => (null, null),
     };
 
+    public static bool SupportsImageInput(ProviderConfig provider, ModelConfig model) =>
+        model.Capabilities.ImageInputSupported ?? VisionCatalog(provider, model)?.ImageInputSupported ?? true;
+
+    internal static bool CanStreamVision(LlmRequest request) => request.Model.Capabilities.Streaming
+        && SupportsImageInput(request.Provider, request.Model)
+        && (request.Model.Capabilities.VisionStreaming ?? VisionCatalog(request.Provider, request.Model)?.VisionStreaming) == true;
+
+    private static ModelCatalogCapabilities? VisionCatalog(ProviderConfig provider, ModelConfig model) =>
+        model.CatalogCapabilities is { } catalog
+            && (catalog.Protocol is null || string.Equals(catalog.Protocol, Protocol(provider), StringComparison.OrdinalIgnoreCase))
+                ? catalog : null;
+
     public static ResolvedReasoningCapabilities ResolveReasoning(ProviderConfig provider, ModelConfig model) =>
         ResolveDeclaredReasoning(provider, model, suppressRejected: true);
 

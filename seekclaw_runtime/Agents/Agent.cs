@@ -184,7 +184,8 @@ public sealed partial class Agent(
             string? lastRepeatToolArgs = null;
             var consecutiveRepeatToolCount = 0;
             ModelInfo? activeModel = null;
-            bool activeRequiresVision = false;
+            // New attachments, steering screenshots and tool results can change the route preference mid-turn.
+            bool TurnHasImages() => session.Messages.Skip(turnMessageIndex).Any(message => message.Images is { Count: > 0 });
             var isChild = subAgentScope is { Depth: > 0 };
             // Capture the user's selection once. Failover changes the wire mapping and the
             // eligible delegation targets, not the orchestration mode of an ongoing turn.
@@ -229,35 +230,18 @@ public sealed partial class Agent(
                     PublishWorkflow(step, "think", "自动续步", $"已执行 {step - 1} 步，自动延展继续执行");
                 }
 
-                // Only messages appended by this turn decide whether vision is needed: the current
-                // input, steering guidance that arrives mid-turn (possibly with a screenshot), and
-                // tool results such as capture_screen. Attachments from earlier turns must not drag
-                // a text-only turn onto a vision model or re-upload images on every follow-up.
-                var turnHasImages = session.Messages
-                    .Skip(turnMessageIndex)
-                    .Any(message => message.Images is { Count: > 0 });
-                var model = pinnedModel ?? (turnHasImages
-                    ? providerManager.BuildCandidates(workspace.Config)
-                        .FirstOrDefault(candidate => candidate.Model.Capabilities.Vision)
-                      ?? throw new LlmException(
-                          "No configured model supports image understanding.",
-                          retryable: false)
-                    : providerManager.ResolveActive(workspace.Config));
-                if (turnHasImages && !model.Capabilities.Vision)
-                    throw new LlmException($"Session model '{model.Ref}' does not support image understanding.", retryable: false);
+                var model = pinnedModel ?? providerManager.ResolveActive(workspace.Config);
                 if (!isChild)
                     turnSelection ??= ModelCapabilityResolver.ResolveMainDefault(configStore.Config, model.Provider, model.Model);
-                var requiresVision = turnHasImages && model.Model.Capabilities.Vision;
                 var effectiveNetworkEnabled = session.Header.NetworkEnabled && agentConfig.NetworkEnabled;
                 activeModel = model;
-                activeRequiresVision = requiresVision;
 
                 events.Publish(new StatusEvent("Thinking"));
                 PublishWorkflow(step, "think", "思考");
 
                 var (completion, invokedModel, streamFailure, tools, invokedSelection) = await StreamOnceAsync(
                     model, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
-                    turnSelection ?? ReasoningLevel.Auto, requiresVision, allowTools: !finalizingGoal,
+                    turnSelection ?? ReasoningLevel.Auto, TurnHasImages(), allowTools: !finalizingGoal,
                     includeGoalTool: goal is not null, includeAskUser: askUser is not null,
                     goal is null ? null : goal.SupplementPrompt, ct, pinnedModel, turnInstructions).ConfigureAwait(false);
                 invokedModelRef = invokedModel.Ref;
@@ -378,9 +362,7 @@ public sealed partial class Agent(
                     if (ultraReport is not null)
                         AppendUltraFindings(ultraReport);
                     else
-                        sessionStore.Append(session, ChatMessage.User(
-                            ">>> [System Directive: This model cannot call tools. Respond in text using available context.]"),
-                            suggestInputTitle: false);
+                        AppendUltraFindings(new UltraDelegationReport(UltraFindingsPrefix + "\n" + UltraNoToolsNotice, false));
                     truncatedSteps = 0;
                     isContinuation = false;
                     continue;
@@ -434,7 +416,7 @@ public sealed partial class Agent(
                         try
                         {
                             var answer = await ExecuteToolAsync(questionCall, workspace, sessionWorkspace, invokedModel, invokedSelection,
-                                session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
+                                session, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
                             sessionStore.Append(session, answer.Message);
                             if (answer.Message.ToolSuccess)
                             {
@@ -468,7 +450,7 @@ public sealed partial class Agent(
                             && readOnlyBatch.Contains(single.Call);
                         foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
                         var runningTools = Task.WhenAll(readOnlyBatch.Select(c =>
-                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id,
+                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session,
                                 effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId,
                                 canTopUp ? ultraApprovals : null)));
                         if (canTopUp)
@@ -526,7 +508,7 @@ public sealed partial class Agent(
                                 PublishWorkflow(step, "tool", call.Name);
                                 var started = Stopwatch.GetTimestamp();
                                 var singleResult = await ExecuteToolAsync(
-                                    preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
+                                    preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
                                 var elapsed = Stopwatch.GetElapsedTime(started);
                                 mutated |= singleResult.ToolMutated;
                                 var singleMessage = AppendRepeatToolReminderIfNeeded(
@@ -717,7 +699,7 @@ public sealed partial class Agent(
 
                         var (finalCompletion, wrapUpModel, _, _, wrapUpSelection) = await StreamOnceAsync(
                             activeModel, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
-                            turnSelection ?? ReasoningLevel.Auto, activeRequiresVision, allowTools: false,
+                            turnSelection ?? ReasoningLevel.Auto, TurnHasImages(), allowTools: false,
                             includeGoalTool: false, includeAskUser: false, goal is null ? null : goal.SupplementPrompt,
                             ct, pinnedModel, turnInstructions, excludeFromTurnUsage: true).ConfigureAwait(false);
                         invokedModelRef = wrapUpModel.Ref;

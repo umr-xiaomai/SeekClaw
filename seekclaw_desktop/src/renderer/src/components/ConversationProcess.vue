@@ -3,7 +3,7 @@ import { Check, ChevronRight, CircleAlert } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { messageMatches } from '../app-helpers'
 import { collectTurnDiff, type ToolDiffPreview } from '../conversation-diffs'
-import { type ConversationProcessItem, type ConversationTurnProjection } from '../conversation-process'
+import { hasVisibleProcessMessage, type ConversationProcessItem, type ConversationTurnProjection } from '../conversation-process'
 import { animateReverseLineCollapse, captureCollapseSnapshot, type CollapseSnapshot, type ReverseCollapseController } from '../reverse-collapse'
 import { groupSubAgentRuns, isDelegation, isSubAgentPoll, type SubAgentExecutionBatch } from '../subagent-groups'
 import { extractThinkingHeading } from '../thinking-status'
@@ -31,6 +31,7 @@ const props = withDefaults(defineProps<{
   activeApprovalCallId?: string
   imageSources?: Record<string, string>
   query?: string
+  searchHitId?: string
   /** Optional controlled state, retained by the virtualized conversation view. */
   expanded?: boolean
   /** Open activity disclosures, retained when a virtualized turn leaves the viewport. */
@@ -87,12 +88,6 @@ const responseTools = computed(() => props.turn.response ? visibleNonSubAgentToo
 const hasProcessError = computed(() => props.turn.process.some(({ message }) =>
   Boolean(message.errorMessage?.trim())
 ))
-
-function hasVisibleMessage(item: ConversationProcessItem): boolean {
-  const message = item.message
-  return Boolean(message.content.trim() || message.errorMessage?.trim()
-    || message.images?.length || message.files?.length || item.widgets.length)
-}
 
 type ActivityStep = {
   kind: 'activity'; id: string; tools: DisplayToolActivity[]; reasoning: string[]; explorationGrouped?: boolean
@@ -190,9 +185,9 @@ const processSteps = computed(() => {
   }
 
   for (const item of props.turn.process) {
-    if (hasVisibleMessage(item) || item.message.contextCompacted) flushPostBatchReasoning()
+    if (hasVisibleProcessMessage(item) || item.message.contextCompacted) flushPostBatchReasoning()
     addCompactionNotice(item.message)
-    if (hasVisibleMessage(item)) {
+    if (hasVisibleProcessMessage(item)) {
       const id = `message:${item.message.id}`
       steps.push({ kind: 'message', id, item })
       startSegmentAfter(id)
@@ -286,7 +281,7 @@ const liveStatus = computed(() => {
   }
   if (batches.value.some(batch => batch.agents.some(agent => agent.live && agent.status === 'running'))) return null
   if (hasImageAttachment) {
-    const hasOutput = currentItem && (hasVisibleMessage(currentItem) || currentItem.message.thinking?.trim()
+    const hasOutput = currentItem && (hasVisibleProcessMessage(currentItem) || currentItem.message.thinking?.trim()
       || currentItem.message.tools?.length || batches.value.some(batch => batch.messageId === currentItem.message.id))
     return hasOutput ? null : { label: '等待模型响应…', shimmer: true }
   }
@@ -394,7 +389,10 @@ function onToggle(event: Event): void {
 
 <template>
   <div class="conversation-turn" :data-turn-id="turn.id">
-    <ConversationMessage v-if="turn.user" :message="turn.user.message" :image-sources="imageSources"
+    <ConversationMessage v-if="turn.user" :message="turn.user.message"
+      :data-search-current-hit="searchHitId === turn.user.message.id ? '' : undefined"
+      :tabindex="searchHitId === turn.user.message.id ? -1 : undefined"
+      :image-sources="imageSources"
       :widgets="turn.user.widgets" :session-id="sessionId" :workspace="workspace"
       :show-footer="turn.user.showFooter" :is-intermediate="turn.user.isIntermediate"
       :read-only="readOnly" :compact-task-prompt="compactTaskPrompt" :dimmed="isDimmed(turn.user.message)"
@@ -440,7 +438,10 @@ function onToggle(event: Event): void {
             @load-sub-agent="emit('loadSubAgent', $event)" @open-sub-agent="emit('openSubAgent', $event)"
             @open-diff="(path, diff) => emit('openDiff', path, diff)"
             @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
-          <ConversationMessage v-else :message="step.item.message" :image-sources="imageSources" :widgets="step.item.widgets"
+          <ConversationMessage v-else :message="step.item.message"
+            :data-search-current-hit="searchHitId === step.item.message.id ? '' : undefined"
+            :tabindex="searchHitId === step.item.message.id ? -1 : undefined"
+            :image-sources="imageSources" :widgets="step.item.widgets"
             :session-id="sessionId" :workspace="workspace" :streaming="isStreaming(step.item.message)"
             :smooth-output="!query.trim()" :show-footer="showsFooter(step.item)" :is-intermediate="step.item.isIntermediate"
             progress hide-tools hide-sub-agents :read-only="readOnly"
@@ -454,7 +455,10 @@ function onToggle(event: Event): void {
     <div ref="wipeHostRef" class="collapse-wipe-host" aria-hidden="true" />
 
     <div v-if="turn.response" class="turn-response-host">
-      <ConversationMessage :message="turn.response.message" :image-sources="imageSources"
+      <ConversationMessage :message="turn.response.message"
+        :data-search-current-hit="searchHitId === turn.response.message.id ? '' : undefined"
+        :tabindex="searchHitId === turn.response.message.id ? -1 : undefined"
+        :image-sources="imageSources"
         :widgets="turn.response.widgets" :turn-diff="turnDiff" :session-id="sessionId" :workspace="workspace"
         :streaming="isStreaming(turn.response.message)" :show-footer="showsFooter(turn.response)"
         :smooth-output="!query.trim()" :read-only="readOnly"

@@ -14,8 +14,12 @@ public static class ContextPlanner
     private const string ContextCheckpointMarker = ">>> [Context compaction]";
     private const string HistoryTrimNotice = "[Earlier conversation history was trimmed to fit the model's context window.]";
 
-    internal static ChatMessage CheckpointMessage(string summary) => ChatMessage.User(
-        $"{ContextCheckpointMarker} Summary of earlier conversation. Use it with the messages that follow.\n\n{summary}");
+    internal static ChatMessage CheckpointMessage(string summary) => new()
+    {
+        Role = ChatRole.User,
+        IsContextSummary = true,
+        Text = $"{ContextCheckpointMarker} Summary of earlier conversation. Use it with the messages that follow.\n\n{summary}",
+    };
 
     /// <summary>
     /// Hard cap for any single repository fragment injected into model context

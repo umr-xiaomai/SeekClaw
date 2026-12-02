@@ -1,4 +1,5 @@
 import type { ConversationBrowserApi } from './browser.js'
+import type { DesktopUpdateApi } from './desktop-update.js'
 import type { UsageDashboardData, UsageDashboardQuery } from './usage-dashboard.js'
 import type { FilePreviewDirectoryEntry, FilePreviewPayload, OpenLinkResult } from './markdown-links.js'
 import type {
@@ -169,6 +170,7 @@ export interface WorkspaceFileItem {
 }
 
 export interface DesktopApi {
+  desktopUpdate?: DesktopUpdateApi
   /** Available only from the primary local Electron window. */
   acp?: {
     setEnabledAndRestart(enabled: boolean): Promise<void>

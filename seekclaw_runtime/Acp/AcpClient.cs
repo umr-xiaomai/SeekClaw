@@ -24,7 +24,8 @@ public sealed class AcpClient : IAsyncDisposable
     private Task? _shutdown;
     private int _nextId;
     private bool _initialized;
-    private bool _canLoad;
+    internal bool CanLoad { get; private set; }
+    internal bool CanResume { get; private set; }
     private bool _canClose;
     private string? _sessionId;
     private string? _loadingSessionId;
@@ -68,7 +69,8 @@ public sealed class AcpClient : IAsyncDisposable
         if (!Get(result, "protocolVersion").EqualsNumber(1))
             throw new AcpException(AcpError.Protocol, "Antigravity CLI did not negotiate ACP v1.");
         var capabilities = Get(result, "agentCapabilities");
-        _canLoad = Get(capabilities, "loadSession").ValueKind == JsonValueKind.True;
+        CanLoad = Get(capabilities, "loadSession").ValueKind == JsonValueKind.True;
+        CanResume = Get(Get(capabilities, "sessionCapabilities"), "resume").ValueKind == JsonValueKind.Object;
         _canClose = Get(Get(capabilities, "sessionCapabilities"), "close").ValueKind == JsonValueKind.Object;
         _initialized = true;
         return AcpMetadata.Initialize(result);
@@ -86,18 +88,28 @@ public sealed class AcpClient : IAsyncDisposable
         return selectInitialMode ? await SelectInitialModeAsync(id, metadata, ct).ConfigureAwait(false) : metadata;
     }, ct);
 
-    /// <summary>Loads a session in the client's workspace and reports the mode returned by the agent. Reapply a mode saved by the host after loading.</summary>
-    public Task<JsonElement> LoadSessionAsync(string sessionId, CancellationToken ct = default) => RunAsync(async () =>
+    /// <summary>Loads a session and delivers its replay through the update callback before returning.</summary>
+    public Task<JsonElement> LoadSessionAsync(string sessionId, CancellationToken ct = default) =>
+        RestoreSessionAsync(sessionId, replay: true, ct);
+
+    internal Task<JsonElement> ResumeSessionAsync(string sessionId, CancellationToken ct = default) =>
+        RestoreSessionAsync(sessionId, replay: false, ct);
+
+    private Task<JsonElement> RestoreSessionAsync(string sessionId, bool replay, CancellationToken ct) => RunAsync(async () =>
     {
         EnsureUnbound();
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        if (!_canLoad) throw new AcpException(AcpError.Protocol, "Antigravity CLI does not support loading ACP sessions.");
-        lock (_state) _loadingSessionId = sessionId;
+        if (replay ? !CanLoad : !CanResume)
+            throw new AcpException(AcpError.Protocol, "Antigravity CLI does not advertise the required ACP session restore operation.");
+        lock (_state) _loadingSessionId = replay ? sessionId : null;
         try
         {
             var parameters = SetupParams();
             parameters["sessionId"] = sessionId;
-            var result = await CallAsync("session/load", parameters, ct).ConfigureAwait(false);
+            var result = await CallAsync(replay ? "session/load" : "session/resume", parameters, ct).ConfigureAwait(false);
+            if (result.ValueKind != JsonValueKind.Object ||
+                (Get(result, "sessionId").ValueKind != JsonValueKind.Undefined && String(result, "sessionId") != sessionId))
+                throw new AcpException(AcpError.Protocol, "Antigravity did not confirm the requested ACP session.");
             lock (_state) _sessionId = sessionId;
             return AcpMetadata.Session(result, sessionId);
         }
@@ -472,7 +484,7 @@ public sealed class AcpClient : IAsyncDisposable
         return code switch
         {
             -32000 => new(AcpError.AuthenticationRequired, "Sign in using the official Antigravity CLI, then retry in SeekClaw.", code),
-            -32002 when method == "session/load" => new(AcpError.SessionNotFound, "Antigravity could not find the saved ACP session.", code),
+            -32002 when method is "session/load" or "session/resume" => new(AcpError.SessionNotFound, "Antigravity could not find the saved ACP session.", code),
             -32601 => new(AcpError.Protocol, "This Antigravity CLI version does not support the requested ACP operation.", code),
             _ => new(AcpError.RequestFailed, $"Antigravity could not complete {method} (ACP error {code}).", code)
         };

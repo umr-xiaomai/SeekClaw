@@ -10,6 +10,7 @@ import {
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ProjectItem, ThreadItem } from '../types'
+import SelectMenu from './SelectMenu.vue'
 import TwoPaneLayout from './TwoPaneLayout.vue'
 
 const props = withDefaults(defineProps<{
@@ -34,11 +35,17 @@ type TaskFilter = 'all' | 'global' | 'project'
 const query = ref('')
 const taskFilter = ref<TaskFilter>('all')
 const projectFilter = ref('all')
-const archiveScope = computed<string | null>({
-  get: () => taskFilter.value === 'all' ? null : taskFilter.value === 'global' ? '' : projectFilter.value,
+const projectScopePrefix = 'project:'
+const archiveScope = computed<string>({
+  get: () => taskFilter.value === 'project' ? `${projectScopePrefix}${projectFilter.value}` : taskFilter.value,
   set: (value) => {
-    taskFilter.value = value === null ? 'all' : value === '' ? 'global' : 'project'
-    projectFilter.value = value || 'all'
+    if (value === 'all' || value === 'global') {
+      taskFilter.value = value
+      projectFilter.value = 'all'
+    } else if (value.startsWith(projectScopePrefix)) {
+      taskFilter.value = 'project'
+      projectFilter.value = value.slice(projectScopePrefix.length)
+    }
   }
 })
 
@@ -87,8 +94,17 @@ const projectGroupsWithCount = computed(() => {
       path: project.path,
       count
     }
-  }).filter((item) => item.count > 0 || (props.embedded && item.id === archiveScope.value))
+  }).filter((item) => item.count > 0 || (props.embedded && archiveScope.value === `${projectScopePrefix}${item.id}`))
 })
+
+const archiveScopeOptions = computed(() => [
+  { value: 'all', label: `全部任务（${archivedCount.value}）` },
+  { value: 'global', label: `未绑定项目（${globalArchivedCount.value}）` },
+  ...projectGroupsWithCount.value.map((item) => ({
+    value: `${projectScopePrefix}${item.id}`,
+    label: `${item.name}（${item.count}）`
+  }))
+])
 
 const activeCategoryTitle = computed(() => {
   if (taskFilter.value === 'global') return '未绑定项目任务'
@@ -218,13 +234,13 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
 
       <template #embedded-controls>
         <div class="archived-embedded-controls">
-          <select v-model="archiveScope" aria-label="按项目筛选归档任务">
-            <option :value="null">全部任务（{{ archivedCount }}）</option>
-            <option value="">未绑定项目（{{ globalArchivedCount }}）</option>
-            <option v-for="item in projectGroupsWithCount" :key="item.id" :value="item.id">
-              {{ item.name }}（{{ item.count }}）
-            </option>
-          </select>
+          <SelectMenu
+            v-model="archiveScope"
+            class="archived-scope-select"
+            label="按项目筛选归档任务"
+            :options="archiveScopeOptions"
+            :disabled="!active"
+          />
           <div class="archived-sidebar-search">
             <Search :size="15" />
             <input v-model="query" type="search" placeholder="搜索已归档..." aria-label="搜索已归档" />
@@ -320,17 +336,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
   padding: 4px var(--workspace-inset) 12px;
 }
 
-.archived-embedded-controls select {
-  min-width: 0;
-  max-width: 100%;
-  height: 34px;
-  padding: 0 8px;
-  color: var(--text);
-  background: var(--workspace-field);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control, 8px);
-  font: inherit;
-  font-size: 13px;
+.archived-scope-select {
+  flex: 0 1 auto;
+  max-width: min(100%, 240px);
 }
 
 .archived-embedded-controls .archived-sidebar-search {

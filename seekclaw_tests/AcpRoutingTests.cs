@@ -192,7 +192,7 @@ public sealed partial class DaemonServerTests
         var workspace = _runtime!.Workspace;
         var store = (SessionStore)_runtime.Sessions;
         var session = store.Create(workspace, modelRef: "native/reference");
-        store.BeginAcpTurn(session, ChatMessage.User("first ACP user input"));
+        store.BeginAcpTurn(session, ChatMessage.User("first ACP user input"), "remote", workspace.WorkingDirectory, null);
         store.CompleteAcpTurn(session, ChatMessage.Assistant("first ACP answer"), "remote", workspace.WorkingDirectory);
         store.Append(session, ChatMessage.User("first native message"));
         var previewParams = new JsonObject { ["sessionId"] = session.Header.Id };
@@ -552,7 +552,7 @@ public sealed partial class DaemonServerTests
         var session = store.Create(workspace);
         if (restore)
         {
-            store.BeginAcpTurn(session, ChatMessage.User("previous prompt"));
+            store.BeginAcpTurn(session, ChatMessage.User("previous prompt"), "remote", workspace.WorkingDirectory, null);
             store.CompleteAcpTurn(session, ChatMessage.Assistant("previous answer"), "remote", workspace.WorkingDirectory);
         }
         return session;
@@ -591,7 +591,8 @@ public sealed partial class DaemonServerTests
         frame["id"]!.GetValue<int>() == id && frame["event"]!.GetValue<string>() == name;
 
     private sealed class RoutingWorker(bool crash, bool holdTeardown, bool complete = false, bool includeReply = true,
-        string? modeSession = null) : IAcpTransport
+        string? modeSession = null, bool canLoad = true, bool canResume = false, int? restoreError = null,
+        bool dropOnRestore = false, string[]? replayChunks = null) : IAcpTransport
     {
         private readonly Channel<string> _responses = Channel.CreateUnbounded<string>();
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -602,6 +603,7 @@ public sealed partial class DaemonServerTests
         internal JsonArray? Prompt { get; private set; }
         internal string? LoadedSession { get; private set; }
         internal List<string> Changes { get; } = [];
+        internal List<string> Calls { get; } = [];
         internal void CompletePrompt() => Reply(_promptId?.DeepClone(), """{"stopReason":"end_turn"}""");
         internal void Exit() => _responses.Writer.TryComplete();
         internal void ReleaseTeardown() => _release.TrySetResult();
@@ -613,17 +615,45 @@ public sealed partial class DaemonServerTests
         {
             var method = message["method"]?.GetValue<string>();
             var id = message["id"]?.DeepClone();
+            if (method is not null) Calls.Add(method);
             switch (method)
             {
                 case "initialize":
-                    Reply(id, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}}}""");
+                    var capabilities = new JsonObject
+                    {
+                        ["loadSession"] = canLoad,
+                        ["promptCapabilities"] = new JsonObject { ["image"] = true },
+                    };
+                    if (canResume) capabilities["sessionCapabilities"] = new JsonObject { ["resume"] = new JsonObject() };
+                    Reply(id, new JsonObject { ["protocolVersion"] = 1, ["agentCapabilities"] = capabilities }.ToJsonString());
                     break;
                 case "session/new":
                     Reply(id, modeSession ?? """{"sessionId":"remote","modes":{"currentModeId":"default","availableModes":[{"id":"plan"},{"id":"default"}]}}""");
                     break;
                 case "session/load":
+                case "session/resume":
                     LoadedSession = message["params"]?["sessionId"]?.GetValue<string>();
-                    Emit("session/update", """{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignored replay"}}}""");
+                    if (dropOnRestore) { Exit(); break; }
+                    if (restoreError is { } code)
+                    {
+                        Enqueue(new() { ["id"] = id, ["error"] = new JsonObject { ["code"] = code, ["message"] = "Mock restore rejected" } });
+                        break;
+                    }
+                    if (method == "session/load")
+                        foreach (var chunk in replayChunks ?? ["assistant:ignored replay"])
+                        {
+                            var separator = chunk.IndexOf(':');
+                            var updateType = chunk[..separator] == "user" ? "user_message_chunk" : "agent_message_chunk";
+                            Emit("session/update", new JsonObject
+                            {
+                                ["sessionId"] = LoadedSession,
+                                ["update"] = new JsonObject
+                                {
+                                    ["sessionUpdate"] = updateType,
+                                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = chunk[(separator + 1)..] },
+                                },
+                            }.ToJsonString());
+                        }
                     Reply(id, modeSession ?? """
                         {"sessionId":"remote","modes":{"currentModeId":"plan"},"configOptions":[
                           {"id":"model","category":"model","currentValue":"first","options":[{"value":"first"},{"value":"second"}]},
@@ -651,6 +681,9 @@ public sealed partial class DaemonServerTests
                     ModeSessionId = message["params"]?["sessionId"]?.GetValue<string>();
                     SelectedMode = message["params"]?["modeId"]?.GetValue<string>();
                     Reply(id, "{}");
+                    break;
+                case "session/cancel":
+                    Reply(_promptId?.DeepClone(), """{"stopReason":"cancelled"}""");
                     break;
                 case "session/prompt":
                     _promptId = id;

@@ -9,7 +9,33 @@ public sealed record ContextUsage(string ModelRef, int ContextWindow, long UsedT
     /// <summary>Session binding or effective primary route captured when this snapshot was created.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? BoundModelRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ContextHistoryUsage? History { get; init; }
 }
+
+/// <summary>History included in the most recent successful main-model request.</summary>
+public sealed record ContextHistoryUsage(int OriginalMessages, int Summaries, int ToolResults, int Images,
+    int OmittedImages, IReadOnlyList<ContextImageOmission> ImageOmissions)
+{
+    public bool Equals(ContextHistoryUsage? other) => other is not null
+        && OriginalMessages == other.OriginalMessages && Summaries == other.Summaries
+        && ToolResults == other.ToolResults && Images == other.Images && OmittedImages == other.OmittedImages
+        && ImageOmissions.SequenceEqual(other.ImageOmissions);
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(OriginalMessages);
+        hash.Add(Summaries);
+        hash.Add(ToolResults);
+        hash.Add(Images);
+        hash.Add(OmittedImages);
+        foreach (var omission in ImageOmissions) hash.Add(omission);
+        return hash.ToHashCode();
+    }
+}
+
+public sealed record ContextImageOmission(string Reason, int Count);
 
 /// <summary>Sent tool definitions, prior calls in the projection, and estimated tokens for definitions, calls and results.</summary>
 public sealed record ToolContextUsage(int ToolCount, int CallCount, long Tokens);

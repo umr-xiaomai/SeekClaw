@@ -42,7 +42,7 @@ public static class PromptVariables
             ["scope"] = workspace?.IsGlobal == true ? "global" : "workspace",
             ["model"] = model?.Model.Id ?? "",
             ["provider"] = model?.Provider.Id ?? "",
-            ["vision"] = model?.Model.Capabilities.Vision == true ? "true" : "false",
+            ["vision"] = model is not null && ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model) ? "true" : "false",
             ["image"] = model?.Model.Capabilities.Image == true ? "true" : "false",
             ["tool"] = toolNames is null ? "" : string.Join(", ", toolNames),
             ["memory"] = memory ?? "",

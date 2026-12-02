@@ -5,6 +5,7 @@ namespace SeekClaw.Runtime.SubAgents;
 /// <summary>Sub-agent scope identifier attached to DI during turn execution.</summary>
 public sealed record SubAgentScope(int Depth = 0, string? SubAgentId = null, string? Role = null)
 {
+    internal Func<string, bool>? CanReadSession { get; init; }
     internal ModelInfo? PinnedModel { get; init; }
     internal string? PrimaryModelRef { get; init; }
 }

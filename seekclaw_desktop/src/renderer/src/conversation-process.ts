@@ -19,6 +19,12 @@ export interface ConversationTurnProjection<T extends ConversationProcessItem = 
   running: boolean
 }
 
+export function hasVisibleProcessMessage(item: ConversationProcessItem): boolean {
+  const message = item.message
+  return Boolean(message.content.trim() || message.errorMessage?.trim()
+    || message.images?.length || message.files?.length || item.widgets.length)
+}
+
 export interface ConversationProcessOptions {
   running?: boolean
   assistantId?: string

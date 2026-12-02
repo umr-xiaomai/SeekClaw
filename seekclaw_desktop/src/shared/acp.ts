@@ -8,10 +8,46 @@ export interface AcpStatus {
   detail?: string
 }
 
-export interface AcpHistoryPreview {
-  required: boolean
-  text?: string
-  revision?: string
+export interface AcpHistoryOption {
+  messageId: number
+  preview: string
+}
+
+export type AcpHistoryPreview = { required: false } | {
+  required: true
+  text: string
+  revision: string
+  options: AcpHistoryOption[]
+}
+
+export const MAX_ACP_HISTORY_SELECTION = 8
+
+export function isAcpHistoryConfirmationRequired(message: {
+  event: string
+  details?: Record<string, unknown>
+}): boolean {
+  return message.event === 'error' && message.details?.code === 'acp_history_confirmation_required'
+}
+
+export function decodeAcpHistoryPreview(value: unknown): AcpHistoryPreview | undefined {
+  if (!record(value)) return
+  if (value.required === false) return { required: false }
+  if (value.required !== true || !usableText(value.text) || !usableText(value.revision)) return
+  const options: AcpHistoryOption[] = []
+  const seen = new Set<number>()
+  if (Array.isArray(value.options)) {
+    for (const item of value.options) {
+      if (!record(item) || typeof item.messageId !== 'number' || !Number.isSafeInteger(item.messageId)
+        || item.messageId <= 0 || seen.has(item.messageId) || !usableText(item.preview)) continue
+      seen.add(item.messageId)
+      options.push({ messageId: item.messageId, preview: item.preview })
+    }
+  }
+  return { required: true, text: value.text, revision: value.revision, options }
+}
+
+function usableText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
 }
 
 export type AcpMode = 'plan' | 'default' | 'accept-edits' | 'auto'
@@ -66,6 +102,7 @@ export function stampClientSurface(
   const stamped = { ...params, clientSurface: surface } as Record<string, unknown>
   if (surface === 'lan') {
     delete stamped.acpHistoryRevision
+    delete stamped.acpHistoryMessageIds
     delete stamped.acpMode
     delete stamped.acpModel
     delete stamped.acpReasoning

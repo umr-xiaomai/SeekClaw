@@ -1,11 +1,12 @@
 import { EventEmitter } from 'node:events'
 import { createConnection, type Socket } from 'node:net'
-import { isAcpMethod } from '../shared/acp.js'
+import { isAcpHistoryConfirmationRequired, isAcpMethod } from '../shared/acp.js'
 import type { DaemonMessage, DaemonRequestOptions, DaemonState } from '../shared/ipc.js'
 import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type UserQuestion } from '../shared/user-questions.js'
 
 interface PendingRequest {
   method: string
+  localAcpChat: boolean
   resolve: (message: DaemonMessage) => void
   reject: (error: Error) => void
   /** Safety net that rejects the request if the daemon never answers at all. */
@@ -103,7 +104,8 @@ export class DaemonClient extends EventEmitter {
     const id = this.nextId++
     const timeoutMs = options.timeoutMs ?? 60_000
     return new Promise<DaemonMessage>((resolve, reject) => {
-      const pending: PendingRequest = { method, resolve, reject }
+      const localAcpChat = method === 'chat' && params.clientSurface === 'desktop' && params.expectedBackend === 'acp'
+      const pending: PendingRequest = { method, localAcpChat, resolve, reject }
       this.pending.set(id, pending)
       if (isAcpMethod(method)) this.localAcpRequests.set(id, method)
       // A request that never produces any event (for example a chat turn the
@@ -223,7 +225,10 @@ export class DaemonClient extends EventEmitter {
 
     if (!request) return
     this.pending.delete(message.id)
-    if (message.event === 'error') request.reject(new Error(message.data))
+    // Electron invoke drops custom Error fields. Return this pre-commit ACP
+    // rejection intact so the renderer can recover the owning draft by code.
+    if (message.event === 'error' && !(request.localAcpChat && isAcpHistoryConfirmationRequired(event)))
+      request.reject(new Error(message.data))
     else request.resolve(event)
   }
 

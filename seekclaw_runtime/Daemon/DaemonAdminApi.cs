@@ -1476,7 +1476,7 @@ internal sealed partial class DaemonAdminApi(
             ["maxOutputSource"] = CapacitySource(capacity.MaxOutputSource),
             ["contextWindowAuto"] = model.ContextWindowAuto, ["maxOutputAuto"] = model.MaxOutputAuto,
             ["detectedContextWindow"] = model.DetectedContextWindow, ["detectedMaxOutput"] = model.DetectedMaxOutput,
-            ["vision"] = true,
+            ["vision"] = ModelCapabilityResolver.SupportsImageInput(provider, model),
             ["subAgentEnabled"] = model.SubAgentEnabled,
             ["reasoning"] = ResolvedReasoningJson(provider, model),
             ["capabilities"] = ModelCapabilitiesJson(model.Capabilities),
@@ -1486,6 +1486,8 @@ internal sealed partial class DaemonAdminApi(
             {
                 ["protocol"] = catalog.Protocol,
                 ["supportsReasoning"] = catalog.SupportsReasoning,
+                ["imageInputSupported"] = catalog.ImageInputSupported,
+                ["visionStreaming"] = catalog.VisionStreaming,
                 ["supportedReasoningLevels"] = catalog.SupportedReasoningLevels is { } levels
                     ? Strings(levels.Select(level => level.ToWireValue())) : null,
                 ["defaultReasoningLevel"] = catalog.DefaultReasoningLevel?.ToWireValue(),
@@ -1497,6 +1499,8 @@ internal sealed partial class DaemonAdminApi(
     {
         Protocol = node["protocol"]?.GetValue<string>(),
         SupportsReasoning = node["supportsReasoning"]?.GetValue<bool?>(),
+        ImageInputSupported = node["imageInputSupported"]?.GetValue<bool?>(),
+        VisionStreaming = node["visionStreaming"]?.GetValue<bool?>(),
         SupportedReasoningLevels = node["supportedReasoningLevels"] is JsonArray levels
             ? levels.Select(item => ParseReasoningLevel(item, "catalogCapabilities.supportedReasoningLevels", wireNamesOnly: true)).ToList()
             : null,
@@ -1524,6 +1528,8 @@ internal sealed partial class DaemonAdminApi(
         var result = new JsonObject
         {
             ["streaming"] = capabilities.Streaming,
+            ["imageInputSupported"] = capabilities.ImageInputSupported,
+            ["visionStreaming"] = capabilities.VisionStreaming,
             ["tools"] = capabilities.ToolCalling,
             ["thinking"] = capabilities.Thinking,
             ["reasoning"] = capabilities.Reasoning,
@@ -1576,6 +1582,8 @@ internal sealed partial class DaemonAdminApi(
             capabilities.DefaultReasoningLevel = defaultLevel;
         }
 
+        if (caps.ContainsKey("imageInputSupported")) capabilities.ImageInputSupported = caps["imageInputSupported"]?.GetValue<bool?>();
+        if (caps.ContainsKey("visionStreaming")) capabilities.VisionStreaming = caps["visionStreaming"]?.GetValue<bool?>();
         if (caps["streaming"]?.GetValue<bool?>() is { } streaming) capabilities.Streaming = streaming;
         if (caps["tools"]?.GetValue<bool?>() is { } tools) capabilities.ToolCalling = tools;
         if (caps["toolCalling"]?.GetValue<bool?>() is { } toolCalling) capabilities.ToolCalling = toolCalling;

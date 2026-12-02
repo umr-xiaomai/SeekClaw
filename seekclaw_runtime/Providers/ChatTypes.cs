@@ -25,6 +25,8 @@ public sealed class ChatMessage
     public ChatRole Role { get; init; }
     /// <summary>First user message of a Runtime turn. Used for transcript retention.</summary>
     public bool StartsTurn { get; init; }
+    internal bool IsContextSummary { get; init; }
+    internal bool IsDerivedHistory { get; init; }
     public string Text { get; set; } = "";
     public IReadOnlyList<ChatImageAttachment>? Images { get; init; }
     public string? Thinking { get; set; }
@@ -122,6 +124,9 @@ public sealed record LlmRequest
     public bool OptimizeDeepSeek { get; init; }
     /// <summary>Optional transport-level intent tag (e.g. "compaction" or "session-title").</summary>
     public string? Purpose { get; init; }
+    internal bool HasImages => Messages.Any(message => message.Images is { Count: > 0 });
+    internal bool StreamResponse => !HasImages || ModelCapabilityResolver.CanStreamVision(this);
+    internal ContextHistoryUsage? HistoryUsage { get; init; }
     internal bool SingleSend { get; init; }
     internal (int Step, string BoundModelRef, ContextRequestEstimate Estimate)? MainContext { get; init; }
     internal bool ExcludeFromTurnUsage { get; init; }
@@ -130,6 +135,9 @@ public sealed record LlmRequest
 // ---------------------------------------------------------------- stream events
 
 public abstract record LlmStreamEvent;
+
+/// <summary>A visual SSE request began producing frames. The provider manager must not replay it on a transport failure.</summary>
+internal sealed record LlmVisionStreamStarted : LlmStreamEvent;
 
 public sealed record LlmTextDelta(string Text) : LlmStreamEvent;
 

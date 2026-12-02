@@ -9,11 +9,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![.NET](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
 [![npm version](https://img.shields.io/npm/v/seekclaw-cli.svg)](https://www.npmjs.com/package/seekclaw-cli)
-[![GitHub Stars](https://img.shields.io/github/stars/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/stargazers)
+[![GitHub Stars](https://img.shields.io/github/stars/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw)
 [![GitHub Forks](https://img.shields.io/github/forks/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/network/members)
 [![GitHub Issues](https://img.shields.io/github/issues/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/issues)
 [![GitHub Pull Requests](https://img.shields.io/github/issues-pr/umr-xiaomai/SeekClaw.svg)](https://github.com/umr-xiaomai/SeekClaw/pulls)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/umr-xiaomai/SeekClaw/dotnet.yml?branch=master)](https://github.com/umr-xiaomai/SeekClaw/actions)
+[![Desktop Release](https://img.shields.io/github/v/release/umr-xiaomai/SeekClaw)](https://github.com/umr-xiaomai/SeekClaw/releases)
 
 **Modern, High-Performance AI Agent Runtime**
 
@@ -22,7 +22,7 @@ SeekClaw is a high-performance AI agent runtime built on .NET 10.0, featuring cl
 [🌐 Official Website & Docs](https://seekclaw.hoilai.com) •
 [中文](README.md) •
 [Screenshots](#-screenshots) •
-[Getting Started](#-installation) •
+[Getting Started](#-installation--getting-started) •
 [Features](#-features) •
 [Contributing](#-contributing)
 
@@ -58,37 +58,38 @@ SeekClaw is a high-performance AI agent runtime built on .NET 10.0, featuring cl
 
 ### 🚀 Runtime First Architecture
 
-- **Clean Architecture**: Separation of concerns with `seekclaw_runtime` as the core and `seekclaw_cli` as the default frontend
+- **Clean Architecture**: `seekclaw_runtime` provides the core runtime for both the CLI and Desktop
 - **Plugin System**: Extensible through Tools, Skills, and MCP (Model Context Protocol)
 - **Event-Driven**: Decoupled rendering and business logic via event bus
 
 ### 🤖 Multi-Provider Support
 
-- **OpenAI Compatible**: GPT-5.5, GPT-5.5-mini, and all OpenAI-compatible APIs
+- **OpenAI Compatible**: OpenAI API and compatible endpoints, using the model IDs exposed by each endpoint
 - **Anthropic**: Claude Opus, Claude Sonnet, Claude Haiku
-- **Google**: Gemini Pro, Gemini Flash
+- **Google Gemini**: Available through an OpenAI-compatible endpoint
 - **Local Models**: Ollama, LM Studio
-- **Routing**: Fast, Balanced, Quality, Cheap, Offline strategies
+- **Model Selection**: Search registered models by name, alias, or tag and configure the fallback order
 - **Failover**: Automatic retry with exponential backoff and circuit breaker
 
 ### 🛠️ Tool Ecosystem
 
-- **Built-in Tools**: File operations (read/write/edit), search (grep/glob), bash execution
-- **MCP Support**: stdio and SSE transports with automatic tool/prompt/resource discovery
-- **Skills**: Directory-based skill system with prompt injection and workflow support
+- **Built-in Tools**: File operations (read/write/edit), search (grep/glob), and shell commands (PowerShell 7 on Windows x64)
+- **MCP Support**: stdio, SSE, and Streamable HTTP, authentication via environment variables, OAuth PKCE with automatic refresh, and support for image, audio, resource, and structured results
+- **Skills**: `SKILL.md` and legacy formats, metadata discovery, and on-demand `load_skill` access to instructions, scripts, and references
+- **Persistent Command Sessions**: Read output and write to stdin across turns, with PTY support and process-tree cancellation
 
 ### 💻 Modern Terminal Experience
 
-- **Game-style Rendering**: 30-60 FPS refresh with double buffering
 - **Streaming Output**: Real-time token streaming with thinking/reasoning display
 - **Live UI**: Spinner, progress bars, tool status, and markdown rendering
-- **Incremental Updates**: No flickering, no scrolling, smooth animations
+- **Incremental Updates**: Update the terminal’s active region using frame diffs and retain completed output
 
 ### 📁 Workspace Management
 
 - **Project Detection**: Automatic recognition of Git, .NET, Node.js, Python, Rust, Go, Unity, Vue projects
 - **Isolated Config**: Per-workspace configuration, cache, and memory with workspace-scoped sessions
-- `seekclaw init` creates and prints the centralized workspace state directory.
+- **Workspace Initialization**: `seekclaw init` creates and prints the centralized workspace state directory.
+- **Task Isolation**: Create a Git worktree per conversation, with snapshot archival and restoration
 
 ### 🔧 Developer Experience
 
@@ -96,22 +97,40 @@ SeekClaw is a high-performance AI agent runtime built on .NET 10.0, featuring cl
 - **Memory System**: Workspace-specific memory with automatic context injection
 - **Cross-Conversation Memory**: Opt-in user-level memory that distills durable preferences/corrections from successful turns and recalls them in later sessions (Settings → Advanced, off by default)
 - **Verification**: Automatic build/check/repair cycle after code modifications
-- **Hot Reload**: Prompt files and configurations reload without restart
+- **Hot Reload**: Watches and reloads prompt files
+- **Subagents**: Run child agents asynchronously, check their status, wait, cancel, and resume with the same context
+- **Scheduled Tasks**: Continue existing conversations on a schedule and notify on changes or failures
+- **Scripting and CI**: `seekclaw exec` supports stdin, JSONL events, output schemas, exit codes, and atomic result files
+
+See the Daemon interface, usage, and recovery behavior in [Task Execution, Automation, and CI](docs/task-runtime.md).
+
+Desktop has one search dialog for task titles and text in the current conversation. Select a text result to jump to its message. When using the SeekClaw Runtime, the composer shows context-window usage and `/compact` can compact an idle conversation on demand.
+
+Desktop supports [conversation widgets](docs/conversation-widgets.md) for scheduled-task cards and inline previews of HTML and result files.
+
+Antigravity ACP is optional in Desktop settings. After you confirm the change and restart, Desktop sessions use the local Antigravity CLI while the SeekClaw Runtime continues to provide local services. `agy` handles Google sign-in.
 
 ## 📦 Installation & Getting Started
 
 ### Option 1: Use Desktop Client (Recommended)
 
-SeekClaw Desktop is a full-featured graphical client (built on Electron + Vue 3) that bundles a self-contained .NET Runtime — **no separate .NET SDK installation is required**.
+SeekClaw Desktop is a graphical client built on Electron + Vue 3. Release packages bundle a self-contained .NET Runtime and run **without a separate .NET SDK**. Download the package for your system from [GitHub Releases](https://github.com/umr-xiaomai/SeekClaw/releases).
 
-* **Using the pre-built release**: Extract the `SeekClaw-win-x64` folder and run `SeekClaw.exe`.
-* **Building from source**:
-  ```powershell
-  git clone https://github.com/umr-xiaomai/SeekClaw.git
-  cd SeekClaw
-  build.cmd
-  ```
-  `build.cmd` automatically installs frontend dependencies, publishes the self-contained Runtime, builds the Electron app, and places the final release at `publish\SeekClaw-win-x64\SeekClaw.exe`. Windows x64 bundles PowerShell 7. Source builds use the runtime files tracked in `seekclaw_third_party/powershell/win-x64/`.
+- **Windows x64**: Run the `.exe` installer or extract the portable `.zip` and run `SeekClaw.exe`. Both packages bundle [PowerShell 7](seekclaw_third_party/powershell/README.md).
+- **Linux x64**: Use the `.deb` or `.rpm` for your distribution, or extract the portable `.tar.gz` and run `seekclaw-desktop`.
+
+### Develop and Package Desktop from Source
+
+Install Git, the .NET 10.0 SDK, Node.js, and the pnpm version specified by `packageManager` in `seekclaw_desktop/package.json`. We recommend Node.js 24.x LTS. See `seekclaw_desktop/pnpm-lock.yaml` for the supported Node.js ranges of individual dependencies. Run the following from the repository root to start Desktop in development mode.
+
+```bash
+dotnet build seekclaw_cli
+cd seekclaw_desktop
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+Packaging also requires Python 3. From the repository root, run `./build.cmd` on Windows or `python3 build.py` on Linux and select the Windows or Linux x64 target and package type. The script increments the Desktop patch version, installs dependencies, runs tests, and writes the packages to `publish/`. Run `python build.py --help` (`python3` on Linux) to see the options.
 
 ### Option 2: Install CLI via npm
 
@@ -119,7 +138,7 @@ The `seekclaw-cli` package published to npm is a self-contained .NET binary pack
 
 Prerequisites:
 - Node.js 18 or later
-- Git (for workspace detection)
+- Git (for Git workspaces and worktree features)
 
 ```powershell
 npm install -g seekclaw-cli
@@ -160,9 +179,9 @@ dotnet run --project seekclaw_cli -- "Explain the architecture of this project"
 dotnet run --project seekclaw_cli -- --continue
 
 # Resume specific session
-dotnet run --project seekclaw_cli -- --resume <session-id>
+dotnet run --project seekclaw_cli -- --resume "SESSION_ID"
 
-# Override model
+# Override the model (use a configured provider/model)
 dotnet run --project seekclaw_cli -- --model "openai/gpt-5.5"
 ```
 
@@ -190,10 +209,10 @@ flowchart TD
             UT[UsageTracker]
         end
         subgraph Plugins[Plugins & Extensions]
-            TR[ToolRegistry<br/>12+ Built-in Tools / Computer Use]
+            TR[ToolRegistry<br/>Built-in Tools / Computer Use]
             PR[PromptRegistry]
             SK[SkillManager]
-            MCP[McpManager<br/>stdio / SSE]
+            MCP[McpManager<br/>stdio / SSE / Streamable HTTP]
         end
         PP[PromptProvider<br/>File-based·Hot-reload·Variables]
         WS[WorkspaceManager]
@@ -231,15 +250,16 @@ flowchart TD
 ```text
 SeekClaw/
 ├── seekclaw_desktop/       # Desktop client (Electron + Vue 3)
-│   ├── src/main/           # Electron main process, Daemon IPC client, Computer Use overlay
+│   ├── src/main/           # Electron main process and Daemon IPC client
 │   ├── src/renderer/       # Vue 3 renderer (chat, projects, task planner, settings)
 │   └── package.json
 ├── seekclaw_cli/           # CLI terminal frontend
 │   ├── Commands/           # CLI commands (provider, model, switch, doctor, skill, mcp, etc.)
-│   ├── Ui/                 # Terminal rendering engine & double-buffered ANSI region
+│   ├── Ui/                 # Terminal rendering engine and incremental ANSI updates
 │   └── Program.cs          # Entry point
 ├── seekclaw_runtime/       # Core runtime engine
-│   ├── Agents/             # Agent loop and context planning
+│   ├── Agents/             # Agent loop and context management
+│   ├── Acp/                # Optional ACP backend integration
 │   ├── ComputerUse/        # Computer Use extensions (screen capture & actions)
 │   ├── Configuration/      # Config management and migration
 │   ├── Coordination/       # File lock coordinator for concurrent tasks
@@ -254,11 +274,15 @@ SeekClaw/
 │   ├── Tools/              # Builtin tools (files, search, plan, bash, web, etc.)
 │   ├── Verification/       # Automated build verification & self-healing loop
 │   └── Workspaces/         # Workspace detection & project type analysis
-├── seekclaw_webserver/     # Official website, online docs & skills marketplace (Blazor)
+├── seekclaw_webserver/     # Blazor web service (docs, skills marketplace, and API)
+├── seekclaw_website/       # VitePress website and documentation source
+├── docs/                   # Architecture, interaction, and task runtime notes
+├── seekclaw_third_party/   # Bundled third-party runtime files
 ├── seekclaw_tests/         # Runtime unit tests
 ├── seekclaw_cli_tests/     # CLI unit tests
-├── packaging/              # npm & installer packaging configurations
-├── build.cmd / build.py    # Cross-platform one-click build script (Runtime + Desktop)
+├── packaging/npm/         # Generated staging directory for npm packaging
+├── build.cmd / build.py    # Desktop release packaging scripts
+├── publish_npm.cmd / publish_npm.py  # CLI npm packaging and publishing scripts
 └── SeekClaw.slnx           # .NET solution file
 ```
 
@@ -266,7 +290,7 @@ SeekClaw/
 
 ### Global Configuration
 
-Located at `~/.seekclaw/config.json`:
+Global configuration lives in `~/.seekclaw/config.json`. Replace the API keys and model IDs in this example with your own. SeekClaw can resolve model capacity automatically, or you can set `contextWindow` and `maxOutput` manually. Unknown models default to an estimated 128,000 context tokens and 8,192 output tokens.
 
 ```json
 {
@@ -284,9 +308,7 @@ Located at `~/.seekclaw/config.json`:
       "priority": 1,
       "models": [
         {
-          "id": "gpt-5.5",
-          "contextWindow": 128000,
-          "maxOutput": 8192
+          "id": "gpt-5.5"
         }
       ]
     },
@@ -297,7 +319,10 @@ Located at `~/.seekclaw/config.json`:
       "baseUrl": "https://api.anthropic.com",
       "apiKey": "sk-ant-...",
       "enabled": true,
-      "priority": 2
+      "priority": 2,
+      "models": [
+        { "id": "claude-opus-4-6", "alias": "claude-opus" }
+      ]
     }
   ],
   "routing": {
@@ -350,7 +375,7 @@ seekclaw "Fix the build errors in the project"
 # Interactively switch Provider and model
 seekclaw switch
 
-# Or activate directly
+# Or activate a configured model or provider directly
 seekclaw model use openai/gpt-5.5
 seekclaw provider use anthropic
 ```
@@ -380,7 +405,7 @@ seekclaw sessions
 
 # Continue recent session or resume by ID
 seekclaw --continue
-seekclaw --resume <session-id>
+seekclaw --resume "SESSION_ID"
 ```
 
 Sessions and the Desktop project list are stored in the global SQLite database at `~/.seekclaw/seekclaw.db`. Usage records are stored in `~/.seekclaw/usage.jsonl`. The Desktop app uses a dedicated profile at `~/.seekclaw/desktop/`.
@@ -390,9 +415,9 @@ Sessions and the Desktop project list are stored in the global SQLite database a
 SeekClaw loads project skills from `~/.seekclaw/workspaces/<workspace-key>/skills/` and also discovers externally supplied skills in `.agents/skills/` and `.claude/skills/`. The project's legacy `.seekclaw/skills/` and top-level `skills/` are no longer searched.
 
 ```bash
-# Manage skills (supports installing from official marketplace or URL)
+# Install a skill from a local .md or .zip file, or an HTTP(S) URL
 seekclaw skill list
-seekclaw skill install code-review
+seekclaw skill install ./code-review.zip
 seekclaw skill enable code-review
 
 # Manage MCP servers
@@ -415,37 +440,32 @@ seekclaw usage --days 7
 Implement the `ITool` interface:
 
 ```csharp
+using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Tools;
+
 public class MyTool : ITool
 {
     public string Name => "my_tool";
     public string Description => "Does something useful";
-    public JsonElement ParameterSchema => /* JSON schema */;
+    public JsonObject ParameterSchema => new() { ["type"] = "object" };
     public bool Mutating => false;
     public string StatusLabel => "Running my tool";
     
-    public async Task<ToolResult> ExecuteAsync(
+    public Task<ToolResult> ExecuteAsync(
         JsonObject args, ToolContext ctx, CancellationToken ct)
     {
-        // Implementation
+        return Task.FromResult(ToolResult.Ok("Operation complete"));
     }
 }
 ```
 
 ### Creating Skills
 
-Create a directory in `skills/`:
-
-```
-skills/
-  my-skill/
-    skill.yaml          # Metadata and configuration
-    prompt.txt          # Prompt template
-    tools/              # Optional tool implementations
-```
+Create `SKILL.md` under `~/.seekclaw/workspaces/<workspace-key>/skills/my-skill/`. Set `name` and `description` in YAML front matter and put the skill instructions in the Markdown body. Legacy `skill.yaml` and `prompt.txt` files still work.
 
 ### MCP Servers
 
-Configure in `mcp/servers.json`:
+Configure workspace servers in `mcp/servers.json` under `~/.seekclaw/workspaces/<workspace-key>/`. For global servers, use `mcp.servers` in `~/.seekclaw/config.json`. The example below shows the workspace `servers.json` format.
 
 ```json
 {
@@ -462,21 +482,23 @@ Configure in `mcp/servers.json`:
 ## 🧪 Testing
 
 ```bash
-# Run all tests
-dotnet test seekclaw_tests
+# Run Runtime and CLI tests
+dotnet test SeekClaw.slnx
 
-# Run specific test class
-dotnet test seekclaw_tests --filter "ClassName=ProviderTests"
+# Run a specific test class
+dotnet test seekclaw_tests --filter "FullyQualifiedName~SeekClaw.Tests.ProviderTests"
+
+# Run Desktop tests after installing frontend dependencies
+pnpm --dir seekclaw_desktop test
 ```
 
 ## 📊 Monitoring
 
 SeekClaw includes built-in monitoring:
 
-- **Usage Tracking**: Token counts, costs, response times
+- **Usage Tracking**: `seekclaw usage` reports input, cached, and output tokens and average latency. Desktop’s Diagnostics & Usage page shows a usage heatmap and detailed records.
 - **Health Checks**: Provider availability and latency
 - **Circuit Breaker**: Automatic failure detection and recovery
-- **Session Analytics**: Conversation history and patterns
 
 ## 🤝 Contributing
 
@@ -503,7 +525,6 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - Built with .NET 10.0 and System.CommandLine
 - Uses Spectre.Console for terminal rendering
 - Follows clean architecture and vertical slice patterns
-- Designed with Native AOT compatibility in mind
 
 ---
 

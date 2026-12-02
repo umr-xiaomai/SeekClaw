@@ -11,6 +11,7 @@ const props = withDefaults(defineProps<{
   state: ConversationBrowserState
   width?: number
   suspended?: boolean
+  searchOverlayOpen?: boolean
   expanded?: boolean
   conversationRunning?: boolean
   standalone?: boolean
@@ -226,13 +227,16 @@ function syncLayout(): void {
     return
   }
   const rect = viewport.value?.getBoundingClientRect()
-  const overlay = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .sidebar-scrim, .modal-backdrop, .artifact-preview-backdrop, .context-menu, .select-menu-popover')]
+  const overlay = props.searchOverlayOpen || [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .sidebar-scrim, .modal-backdrop, .artifact-preview-backdrop, .context-menu, .select-menu-popover')]
     .some(element => {
       if (!element.getClientRects().length || getComputedStyle(element).visibility === 'hidden') return false
-      if (!element.classList.contains('toolbar-more-menu')) return true
+      // Anchored popovers can share the window with a native view. Keep modal
+      // and unbounded overlays on the existing conservative path.
+      if (!element.matches('.toolbar-more-menu, .context-window-popover')) return true
       if (!rect) return false
-      const menu = element.getBoundingClientRect()
-      return menu.left < rect.right && menu.right > rect.left && menu.top < rect.bottom && menu.bottom > rect.top
+      const bounds = element.getBoundingClientRect()
+      return bounds.width > 0 && bounds.height > 0 && bounds.left < rect.right && bounds.right > rect.left &&
+        bounds.top < rect.bottom && bounds.bottom > rect.top
     })
   if (overlay !== overlayVisible) {
     overlayVisible = overlay
@@ -439,6 +443,10 @@ watch(() => props.suspended, (suspended) => {
   cancelResize()
   stopCurrentRemoteStream()
   hideNativeView()
+}, { flush: 'sync' })
+watch(() => props.searchOverlayOpen, (open) => {
+  if (open) hideNativeView()
+  updateLayout()
 }, { flush: 'sync' })
 onMounted(() => {
   resizeObserver = new ResizeObserver(() => {

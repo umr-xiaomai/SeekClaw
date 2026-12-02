@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { acpModeChoices, decodeAcpSession, decodeAcpStatus, decodeAcpUsage, isLocalAcpEvent, resolveAcpMode, stampClientSurface } from './acp.js'
+import { acpModeChoices, decodeAcpHistoryPreview, decodeAcpSession, decodeAcpStatus, decodeAcpUsage, isLocalAcpEvent, resolveAcpMode, stampClientSurface } from './acp.js'
 
 describe('ACP desktop contract', () => {
   it('keeps missing or disabled status separate from enabled with an empty probe cache', () => {
@@ -66,9 +66,23 @@ describe('ACP desktop contract', () => {
   })
 
   it('authenticates the surface independently of renderer claims', () => {
-    const params = { clientSurface: 'desktop', message: 'test', acpMode: 'plan', acpHistoryRevision: 'rev', acpModel: 'one', acpReasoning: 'high' }
+    const params = { clientSurface: 'desktop', message: 'test', acpMode: 'plan', acpHistoryMessageIds: [42], acpHistoryRevision: 'rev', acpModel: 'one', acpReasoning: 'high' }
     expect(stampClientSurface(params, 'lan')).toEqual({ clientSurface: 'lan', message: 'test' })
     expect(stampClientSurface({ ...params, clientSurface: 'lan' }, 'desktop')).toEqual(params)
+  })
+
+  it('decodes old and new history previews without changing the text or revision', () => {
+    const history = { required: true, text: '用户：旧消息\n  Antigravity：答复', revision: 'exact-revision' }
+    expect(decodeAcpHistoryPreview(history)).toEqual({ ...history, options: [] })
+    expect(decodeAcpHistoryPreview({ required: false, text: null, revision: null, options: [] })).toEqual({ required: false })
+    expect(decodeAcpHistoryPreview({ ...history, revision: null })).toBeUndefined()
+    expect(decodeAcpHistoryPreview({ ...history, options: [
+      { messageId: 42, preview: '旧轮次' }, { messageId: 42, preview: '重复轮次' },
+      { messageId: 1.5, preview: '小数' }, { messageId: 0, preview: '零' },
+      { messageId: -1, preview: '负数' }, { messageId: '43', preview: '非数字' },
+      { messageId: Number.MAX_SAFE_INTEGER + 1, preview: '不精确整数' },
+      { messageId: 44, preview: '  ' }, { messageId: 45, preview: '另一个旧轮次' }
+    ] })).toEqual({ ...history, options: [{ messageId: 42, preview: '旧轮次' }, { messageId: 45, preview: '另一个旧轮次' }] })
   })
 
   it('only displays measured context usage', () => {

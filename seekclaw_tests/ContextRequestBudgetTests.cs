@@ -188,7 +188,7 @@ public sealed class ContextRequestBudgetTests
     }
 
     [Fact]
-    public void SummaryBatch_HardClipsAnOversizedRoundBeforeSendingAndUsesWholeRoundBoundary()
+    public void SummaryBatch_LeavesAnOversizedRoundIntactAndStopsAtItsBoundary()
     {
         var request = Request([]) with
         {
@@ -203,11 +203,14 @@ public sealed class ContextRequestBudgetTests
             ChatMessage.User("Protected question"),
         };
         var result = Agent.BuildHardBudgetedSummaryBatch(request, transcript, 0, 3, null, ChatMessage.User("Summarize."));
-        Assert.Equal(3, result.End);
-        Assert.Contains("Headline", result.Input[0].Text);
-        Assert.Contains("Tail", result.Input[0].Text);
-        Assert.DoesNotContain(result.Input, message => message.ToolCallId is not null);
-        Assert.False(ContextRequestBudget.Estimate(request with { Messages = result.Input }).ExceedsSafeBudget);
+        Assert.Equal(0, result.End);
+        Assert.Empty(result.Input);
+        var prefixed = new[] { ChatMessage.User("Complete earlier round"), ChatMessage.Assistant("Reply") }
+            .Concat(transcript).ToArray();
+        var beforeOversized = Agent.BuildHardBudgetedSummaryBatch(request, prefixed, 0, 5, null, ChatMessage.User("Summarize."));
+        Assert.Equal(2, beforeOversized.End);
+        Assert.Equal("Complete earlier round", beforeOversized.Input[0].Text);
+        Assert.DoesNotContain(beforeOversized.Input, message => message.Text.Contains("Headline"));
         Assert.Equal(0, Agent.BuildHardBudgetedSummaryBatch(request with { System = new string('x', 10_000) },
             transcript, 0, 3, null, ChatMessage.User("Summarize.")).End);
     }

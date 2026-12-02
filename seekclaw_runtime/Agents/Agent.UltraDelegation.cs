@@ -99,7 +99,7 @@ public sealed partial class Agent
             {
                 ct.ThrowIfCancellationRequested();
                 var result = await ExecuteToolAsync(call, workspace, sessionWorkspace, invokedModel, ReasoningLevel.Ultra,
-                    session.Header.Id, networkEnabled, turnRequestId, askUser: null, ct, goal, localTools, batchId,
+                    session, networkEnabled, turnRequestId, askUser: null, ct, goal, localTools, batchId,
                     approvals).ConfigureAwait(false);
                 return result.Message;
             }

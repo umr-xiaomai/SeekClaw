@@ -74,6 +74,7 @@ public static class ContextRequestBudget
         reported?.TotalInputTokens is null || reported.OutputTokens is null, EstimateToolContext(request))
         {
             BoundModelRef = boundModelRef,
+            History = request.HistoryUsage,
         };
 
     private static ToolContextUsage? EstimateToolContext(LlmRequest request)
@@ -190,7 +191,7 @@ public static class ContextRequestBudget
             || message.AssistantHistoryText().Length > 0
             || DeepSeekOptimizationPolicy.ShouldPassBackAnthropicThinking(request, message));
 
-    private static bool IsAnthropic(LlmRequest request) =>
+    internal static bool IsAnthropic(LlmRequest request) =>
         string.Equals(request.Provider.Kind, "anthropic", StringComparison.OrdinalIgnoreCase);
 
     private static string ShapeDigest(LlmRequest request, string? projectionKey)

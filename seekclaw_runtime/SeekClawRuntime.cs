@@ -289,6 +289,14 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
     private void RegisterBuiltinTools()
     {
         var prompts = Prompts;
+        if (Sessions is ISessionHistoryReader reader)
+        {
+            // Transient specialists use memory for their own turns. A delegated
+            // read still targets persisted sessions in the parent's database.
+            var central = Sessions is InMemorySessionStore && _services.GetRequiredService<SubAgentScope>().Depth > 0
+                ? new SessionStore(Database) : null;
+            Tools.Register(new ReadSessionTool(prompts, reader, central));
+        }
         if (_services.GetService<Browser.IBrowserBridge>() is { } browser)
             Tools.Register(new Browser.BrowserTool(prompts, browser));
         foreach (var tool in new ITool[]

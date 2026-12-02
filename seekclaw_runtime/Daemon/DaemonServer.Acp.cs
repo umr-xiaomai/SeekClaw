@@ -159,29 +159,112 @@ public sealed partial class DaemonServer
 
     private Task PublishAcpStatusAsync() => BroadcastAsync(0, "acp.changed", "", _shutdown.Token, AcpStatusJson());
 
-    private string PreviewAcpHistory(JsonObject parameters)
+    private const string AcpHistoryConfirmation = "Antigravity history changed or requires confirmation. Review the current history preview and send again.";
+    private const string AcpHistoryConfirmationCode = "acp_history_confirmation_required";
+
+    private async Task<string> PreviewAcpHistoryAsync(JsonObject parameters, CancellationToken ct)
     {
         var id = TryGetString(parameters, "sessionId");
         if (string.IsNullOrWhiteSpace(id)) throw new DaemonRequestException("params.sessionId is required.");
+        using var lease = await BackendGate.EnterAcpAsync(ct).ConfigureAwait(false);
         var workspace = ResolveWorkspace(parameters);
-        var session = _runtime.Sessions.Load(workspace, id) ?? throw new DaemonRequestException("Conversation not found.");
+        var session = AcpSessions.Load(workspace, id) ?? throw new DaemonRequestException("Conversation not found.");
+        using var sessionLease = await TryAcquireAcpSessionAsync(session, ct).ConfigureAwait(false);
+        using var worktreeLease = await AcquireAcpWorktreeAsync(workspace, session, ct).ConfigureAwait(false);
+        session = AcpSessions.Load(workspace, id) ?? throw new DaemonRequestException("Conversation not found.");
         var cwd = ResolveAcpDirectory(workspace, session);
-        var binding = ReadAcpBinding(session, cwd);
-        var preview = AcpHistoryPreview.Build(session, binding, cwd);
-        return new JsonObject { ["required"] = preview.Required, ["text"] = preview.Text, ["revision"] = preview.Revision }.ToJsonString();
+        var state = AcpSessions.ReadAcpResumeState(session);
+        var selected = ReadAcpHistorySelection(parameters);
+        var preview = BuildAcpHistory(session, cwd, state, selected);
+        if (GetAcpReplayExpectation(session, cwd, state) is { } expected)
+        {
+            var replay = new AcpReplayBoundary();
+            await using var client = (AcpClientOverride ?? AcpClient.Start)(ResolveAcpExecutable(lease.Settings), cwd,
+                (update, _) => { replay.Observe(update); return Task.CompletedTask; }, (_, _) => Task.FromResult<string?>(null));
+            await client.InitializeAsync(ct).ConfigureAwait(false);
+            var restored = await VerifyInterruptedAcpTurnAsync(client, state.Interrupted!, replay, expected, ct).ConfigureAwait(false);
+            if (restored is not null) preview = new(null, null);
+        }
+        var options = new JsonArray();
+        if (preview.Required)
+        {
+            var throughId = CanUseAcpBinding(session, cwd, state) ? state.Binding!.ThroughMessageId : (long?)null;
+            foreach (var option in AcpHistoryPreview.Options(session, throughId))
+                options.Add((JsonNode)new JsonObject { ["messageId"] = option.MessageId, ["preview"] = option.Preview });
+        }
+        return new JsonObject
+        {
+            ["required"] = preview.Required, ["text"] = preview.Text, ["revision"] = preview.Revision, ["options"] = options,
+        }.ToJsonString();
     }
 
     private SessionStore AcpSessions => _runtime.Sessions as SessionStore
         ?? throw new DaemonRequestException("Antigravity ACP requires persistent conversations.");
 
-    private AcpSessionBinding? ReadAcpBinding(AgentSession session, string cwd)
+    private async Task<IDisposable> TryAcquireAcpSessionAsync(AgentSession session, CancellationToken ct) =>
+        await _runtime.Turns.TryAcquireAsync(session.FilePath + "|" + session.Scope + "|" + session.Header.Id, ct).ConfigureAwait(false)
+        ?? throw new DaemonRequestException("This conversation already has an active turn.");
+
+    private async Task<IDisposable?> AcquireAcpWorktreeAsync(WorkspaceInfo workspace, AgentSession session, CancellationToken ct) =>
+        workspace.IsGlobal || workspace.IsSsh ? null :
+            await _runtime.Worktrees.AcquireExecutionAsync(workspace.Root, session.Header.Id, ct).ConfigureAwait(false);
+
+    private static bool SameAcpDirectory(string left, string right) => string.Equals(left, right,
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    private static bool CanUseAcpBinding(AgentSession session, string cwd, AcpResumeState state) =>
+        state is { Interrupted: null, BindingUnavailable: false, Binding: { } binding }
+        && SameAcpDirectory(binding.WorkingDirectory, cwd) && session.MessageIds.Contains(binding.ThroughMessageId);
+
+    private static AcpHistoryPreview BuildAcpHistory(AgentSession session, string cwd, AcpResumeState state, IReadOnlyList<long> selected)
     {
-        if (AcpSessions.ReadAcpBinding(session) is not { } binding) return null;
-        if (!string.Equals(binding.WorkingDirectory, cwd, OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            throw new DaemonRequestException("The Antigravity conversation is bound to a different folder. Restore the original workspace or start a new conversation.");
-        return binding;
+        var useBinding = CanUseAcpBinding(session, cwd, state);
+        var reason = state.Interrupted is not null ? "The previous Antigravity turn was interrupted. Its remote history could not be verified."
+            : state.Binding is not null && !useBinding ? "The previous Antigravity session is unavailable in this workspace."
+            : null;
+        return AcpHistoryPreview.Build(session, useBinding ? state.Binding!.ThroughMessageId : null, cwd, selected, reason, state.Interrupted);
     }
+
+    private static IReadOnlyList<long> ReadAcpHistorySelection(JsonObject parameters)
+    {
+        if (parameters["acpHistoryMessageIds"] is null) return [];
+        if (parameters["acpHistoryMessageIds"] is not JsonArray ids || ids.Count > 8)
+            throw new DaemonRequestException("Select up to eight local history message IDs.");
+        var result = new SortedSet<long>();
+        foreach (var node in ids)
+        {
+            if (node is not JsonValue value || !value.TryGetValue<long>(out var id) || id <= 0)
+                throw new DaemonRequestException("Selected history message IDs must be positive integers.");
+            result.Add(id);
+        }
+        return result.ToArray();
+    }
+
+    private static string? GetAcpReplayExpectation(AgentSession session, string cwd, AcpResumeState state)
+    {
+        if (state.Interrupted is not { PartialMessageId: { } partialId, PromptDigest: { } promptDigest } interrupted
+            || !SameAcpDirectory(interrupted.WorkingDirectory, cwd)
+            || (state.BindingUnavailable && state.Binding?.RemoteId == interrupted.RemoteId)
+            || session.MessageIds.Count < 2 || session.MessageIds[^1] != partialId
+            || session.MessageIds[^2] != interrupted.UserMessageId || session.Messages[^1].Role != ChatRole.Assistant)
+            return null;
+        return AcpReplayBoundary.Add(promptDigest, "assistant", session.Messages[^1].Text);
+    }
+
+    private static async Task<JsonElement?> VerifyInterruptedAcpTurnAsync(AcpClient client, AcpInterruptedTurn interrupted,
+        AcpReplayBoundary replay, string expected, CancellationToken ct)
+    {
+        if (!client.CanLoad) return null;
+        try
+        {
+            var metadata = await client.LoadSessionAsync(interrupted.RemoteId, ct).ConfigureAwait(false);
+            return replay.Finish() == expected ? metadata : null;
+        }
+        catch (AcpException ex) when (IsAcpRestoreRejected(ex)) { return null; }
+    }
+
+    private static bool IsAcpRestoreRejected(AcpException exception) => exception.Kind == AcpError.SessionNotFound
+        || exception is { Kind: AcpError.Protocol, RpcCode: null or -32601 };
 
     private string ResolveAcpDirectory(WorkspaceInfo workspace, AgentSession session) =>
         ResolveAcpDirectory(workspace, session.Header.Id);
@@ -215,6 +298,8 @@ public sealed partial class DaemonServer
         return !string.IsNullOrEmpty(executable) ? executable
             : throw new DaemonRequestException("Antigravity CLI is unavailable. Check its path in Desktop Settings.");
     }
+
+    internal TimeSpan AcpPromptTimeout { get; set; } = TimeSpan.FromMinutes(30);
 
     private async Task<string> DiscoverAcpOptionsAsync(JsonObject parameters, CancellationToken ct)
     {
@@ -308,7 +393,7 @@ public sealed partial class DaemonServer
             "acp.probe" => ct => ExplicitProbeAcpAsync(Params(request), ct),
             "acp.update" => ct => UpdateAcpAsync(Params(request), ct),
             "acp.options" => ct => DiscoverAcpOptionsAsync(Params(request), ct),
-            "acp.historyPreview" => _ => Task.FromResult(PreviewAcpHistory(Params(request))),
+            "acp.historyPreview" => ct => PreviewAcpHistoryAsync(Params(request), ct),
             _ => null
         };
         if (handler is null) ResolveAcpRoute(method, request, ref handler);
@@ -349,7 +434,12 @@ public sealed partial class DaemonServer
         var mode = "plan";
         var showingUpdates = false;
         var thinking = false;
-        var began = false;
+        long? pendingUserId = null;
+        IDisposable? sessionLease = null;
+        IDisposable? worktreeLease = null;
+        var historyConfirmationRequired = false;
+        var timedOut = false;
+        var replay = new AcpReplayBoundary();
         string? failure = null;
         var cancelled = false;
 
@@ -366,6 +456,7 @@ public sealed partial class DaemonServer
         {
             var update = AcpClient.Get(parameters, "update");
             var updateType = AcpClient.String(update, "sessionUpdate");
+            if (!showingUpdates) { replay.Observe(parameters); return; }
             if (updateType == "usage_update")
             {
                 await Emit("acp.usage", "", new JsonObject
@@ -375,7 +466,6 @@ public sealed partial class DaemonServer
                 }).ConfigureAwait(false);
                 return;
             }
-            if (!showingUpdates) return;
             switch (updateType)
             {
                 case "agent_message_chunk":
@@ -429,23 +519,27 @@ public sealed partial class DaemonServer
             return decision.Approved ? allowId : denyId;
         }
 
-        try
+        async Task ExecuteAsync()
         {
             if (parameters["acpMode"] is not null && !AcpMetadata.IsSupportedMode(requestedMode))
                 throw new DaemonRequestException("Unsupported Antigravity execution mode.");
-            using var sessionLease = await _runtime.Turns.TryAcquireAsync(session.FilePath + "|" + session.Scope + "|" + session.Header.Id, ct).ConfigureAwait(false)
-                ?? throw new DaemonRequestException("This conversation already has an active turn.");
-            using var worktreeLease = workspace.IsGlobal || workspace.IsSsh ? null :
-                await _runtime.Worktrees.AcquireExecutionAsync(workspace.Root, session.Header.Id, ct).ConfigureAwait(false);
+            sessionLease = await TryAcquireAcpSessionAsync(session, ct).ConfigureAwait(false);
+            worktreeLease = await AcquireAcpWorktreeAsync(workspace, session, ct).ConfigureAwait(false);
             session = AcpSessions.Load(workspace, session.Header.Id) ?? throw new DaemonRequestException("Conversation not found.");
             if (session.Header.Archived) throw new DaemonRequestException("Restore this conversation before sending a message.");
             if (session.Header.ParentSessionId is not null) throw new DaemonRequestException("Antigravity ACP only accepts direct user conversations.");
             var cwd = ResolveAcpDirectory(workspace, session);
-            var binding = ReadAcpBinding(session, cwd);
-            var preview = AcpHistoryPreview.Build(session, binding, cwd);
+            var state = AcpSessions.ReadAcpResumeState(session);
+            var selected = ReadAcpHistorySelection(parameters);
+            var preview = BuildAcpHistory(session, cwd, state, selected);
             var revision = TryGetString(parameters, "acpHistoryRevision");
-            if (!string.Equals(revision, preview.Revision, StringComparison.Ordinal))
-                throw new DaemonRequestException("Review the current Antigravity history preview and confirm it before sending.");
+            // An approved migration is deterministic. With no consent, only matching replay can bypass it.
+            var expected = preview.Required && revision is null ? GetAcpReplayExpectation(session, cwd, state) : null;
+            if (expected is null && !string.Equals(revision, preview.Revision, StringComparison.Ordinal))
+            {
+                historyConfirmationRequired = true;
+                throw new DaemonRequestException(AcpHistoryConfirmation);
+            }
 
             var executable = ResolveAcpExecutable(settings);
             if (workspace.IsGlobal) Directory.CreateDirectory(cwd);
@@ -456,20 +550,45 @@ public sealed partial class DaemonServer
             if (images.Count != 0 && AcpClient.Get(promptCapabilities, "image").ValueKind != JsonValueKind.True)
                 throw new DaemonRequestException("This Antigravity session does not accept image attachments.");
             JsonElement sessionState;
+            JsonElement initialState = default;
+            string? replayPrefix;
             await Emit("acp.usage", "", new JsonObject { ["used"] = null, ["size"] = null }).ConfigureAwait(false);
-            try
+            if (expected is not null)
             {
-                sessionState = binding is null ? await client.NewSessionAsync(ct, selectInitialMode: false).ConfigureAwait(false)
-                    : await client.LoadSessionAsync(binding.RemoteId, ct).ConfigureAwait(false);
+                var restored = await VerifyInterruptedAcpTurnAsync(client, state.Interrupted!, replay, expected, ct).ConfigureAwait(false);
+                if (restored is null)
+                {
+                    historyConfirmationRequired = true;
+                    throw new DaemonRequestException(AcpHistoryConfirmation);
+                }
+                sessionState = restored.Value;
+                preview = new(null, null);
+                replayPrefix = expected;
             }
-            catch (AcpException ex) when (ex.Kind == AcpError.SessionNotFound)
+            else if (CanUseAcpBinding(session, cwd, state))
             {
-                throw new DaemonRequestException("Antigravity can no longer restore this conversation. Start a new conversation or fork the local history to reconnect it.");
+                var binding = state.Binding!;
+                try
+                {
+                    sessionState = client.CanResume ? await client.ResumeSessionAsync(binding.RemoteId, ct).ConfigureAwait(false)
+                        : await client.LoadSessionAsync(binding.RemoteId, ct).ConfigureAwait(false);
+                }
+                catch (AcpException ex) when (IsAcpRestoreRejected(ex))
+                {
+                    AcpSessions.MarkAcpBindingUnavailable(session, binding);
+                    historyConfirmationRequired = true;
+                    throw new DaemonRequestException(AcpHistoryConfirmation);
+                }
+                replayPrefix = binding.ReplayDigest;
+            }
+            else
+            {
+                sessionState = await client.NewSessionAsync(ct, selectInitialMode: false).ConfigureAwait(false);
+                initialState = sessionState;
+                replayPrefix = AcpReplayBoundary.Empty;
             }
             var remoteId = AcpClient.String(sessionState, "sessionId")
                 ?? throw new DaemonRequestException("Antigravity did not return a session ID.");
-            // Loaded sessions may already contain overrides. Only session/new provides defaults.
-            var initialState = binding is null ? sessionState : default;
             Task EmitCapabilities() => Emit("acp.session", "", AcpOptionsJson(sessionState, initialState, promptCapabilities));
             var currentMode = AcpMetadata.CurrentMode(sessionState);
             var resolvedMode = requestedMode is null
@@ -504,56 +623,76 @@ public sealed partial class DaemonServer
             foreach (var image in images)
                 prompt.Add((JsonNode)new JsonObject { ["type"] = "image", ["data"] = image.Data, ["mimeType"] = image.MediaType });
             ct.ThrowIfCancellationRequested();
-            AcpSessions.BeginAcpTurn(session, ChatMessage.User(message, images, startsTurn: true));
-            began = true;
+            var promptDigest = images.Count == 0 ? AcpReplayBoundary.Add(replayPrefix, "user",
+                (preview.Text ?? "") + (string.IsNullOrWhiteSpace(message) ? "" : message)) : null;
+            AcpSessions.BeginAcpTurn(session, ChatMessage.User(message, images, startsTurn: true), remoteId, cwd, promptDigest);
+            pendingUserId = session.MessageIds[^1];
             await PublishAcpTitleAsync(workspace, session, context.ConnectionCt).ConfigureAwait(false);
             showingUpdates = true;
             using var promptTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            promptTimeout.CancelAfter(TimeSpan.FromMinutes(30));
+            promptTimeout.CancelAfter(AcpPromptTimeout);
             JsonElement outcome;
             try { outcome = await client.PromptAsync(remoteId, ToElement(prompt), promptTimeout.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
+                timedOut = true;
                 throw new DaemonRequestException("Antigravity did not finish within 30 minutes. The worker was stopped.");
             }
             showingUpdates = false;
             cancelled = AcpClient.String(outcome, "stopReason") == "cancelled";
             if (!cancelled)
             {
-                AcpSessions.CompleteAcpTurn(session, ChatMessage.Assistant(text.ToString()), remoteId, cwd);
-                began = false;
+                var reply = text.ToString();
+                AcpSessions.CompleteAcpTurn(session, ChatMessage.Assistant(reply), remoteId, cwd,
+                    AcpReplayBoundary.Add(promptDigest, "assistant", reply));
+                pendingUserId = null;
                 await PublishAcpTitleAsync(workspace, session, context.ConnectionCt).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled = true; }
-        catch (AcpException ex)
-        {
-            failure = ex.Kind == AcpError.AuthenticationRequired
-                ? "Antigravity needs you to sign in. Open the official agy CLI, complete sign-in, and try again."
-                : ex.Message;
-        }
-        catch (DaemonRequestException ex) { failure = ex.Message; }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
-        {
-            failure = "Antigravity could not continue this conversation. Check the workspace, CLI and its sign-in status.";
-        }
 
-        CancelPendingApprovals(context.PendingApprovals, id);
-        if (began && text.Length != 0)
+        try
         {
-            var interrupted = ChatMessage.Assistant(text.ToString());
-            interrupted.FinishReason = cancelled ? "cancelled" : "error";
-            try { _runtime.Sessions.Append(session, interrupted, suggestInputTitle: false); }
-            catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
+            try { await ExecuteAsync().ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled = true; }
+            catch (AcpException ex)
+            {
+                failure = ex.Kind == AcpError.AuthenticationRequired
+                    ? "Antigravity needs you to sign in. Open the official agy CLI, complete sign-in, and try again."
+                    : ex.Message;
+            }
+            catch (DaemonRequestException ex) { failure = ex.Message; }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                failure = "Antigravity could not continue this conversation. Check the workspace, CLI and its sign-in status.";
+            }
+
+            CancelPendingApprovals(context.PendingApprovals, id);
+            try
+            {
+                if (pendingUserId is { } userId)
+                {
+                    var status = cancelled ? "cancelled" : timedOut ? "timeout" : "error";
+                    var interrupted = text.Length == 0 ? null : ChatMessage.Assistant(text.ToString());
+                    if (interrupted is not null) interrupted.FinishReason = cancelled ? "cancelled" : "error";
+                    AcpSessions.InterruptAcpTurn(session, userId, interrupted, status);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
             {
                 failure ??= "The partial Antigravity response could not be saved.";
             }
+        }
+        finally
+        {
+            worktreeLease?.Dispose();
+            sessionLease?.Dispose();
         }
         if (context.ConnectionCt.IsCancellationRequested) return;
         if (thinking) await Emit("thinking_done", "").ConfigureAwait(false);
         foreach (var (call, title) in activeTools)
             await Emit("tool_done", title, new JsonObject { ["callId"] = call, ["success"] = false }).ConfigureAwait(false);
-        await Emit(cancelled ? "cancelled" : failure is null ? "done" : "error", failure ?? text.ToString()).ConfigureAwait(false);
+        await Emit(cancelled ? "cancelled" : failure is null ? "done" : "error", failure ?? text.ToString(),
+            historyConfirmationRequired ? new JsonObject { ["code"] = AcpHistoryConfirmationCode } : null).ConfigureAwait(false);
     }
 
     private async Task PublishAcpTitleAsync(WorkspaceInfo workspace, AgentSession session, CancellationToken connectionCt)

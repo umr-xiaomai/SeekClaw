@@ -32,7 +32,7 @@ public sealed class SubAgentRegistry : ISubAgentRegistry
             PromptKey: "subagent/researcher",
             AllowedTools: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                "read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "load_skill"
+                "read_file", "read_session", "list_dir", "glob", "grep", "web_search", "web_fetch", "load_skill"
             },
             AllowMutating: false,
             MaxSteps: 10));
@@ -42,7 +42,7 @@ public sealed class SubAgentRegistry : ISubAgentRegistry
             Description: "Focused implementation specialist. Performs surgical code edits and creates new files within its assigned task scope, adhering to file locks and style.",
             PromptKey: "subagent/coder",
             AllowedTools: new HashSet<string>(
-                ["read_file", "write_file", "edit_file", "list_dir", "glob", "grep", "load_skill", .. shellTools],
+                ["read_file", "read_session", "write_file", "edit_file", "list_dir", "glob", "grep", "load_skill", .. shellTools],
                 StringComparer.OrdinalIgnoreCase),
             AllowMutating: true,
             MaxSteps: 12));
@@ -52,7 +52,7 @@ public sealed class SubAgentRegistry : ISubAgentRegistry
             Description: "Test and diagnostics specialist. Runs tests or build tools, examines error logs and stack traces, and reports diagnostic findings.",
             PromptKey: "subagent/tester",
             AllowedTools: new HashSet<string>(
-                ["read_file", "list_dir", "glob", "grep", "load_skill", .. shellTools],
+                ["read_file", "read_session", "list_dir", "glob", "grep", "load_skill", .. shellTools],
                 StringComparer.OrdinalIgnoreCase),
             AllowMutating: true,
             MaxSteps: 10));

@@ -183,6 +183,18 @@ export interface ThreadStats {
   outputElapsedMs?: number
 }
 
+export type ContextImageOmissionReason = 'model' | 'recency' | 'budget' | 'checkpoint' | 'other'
+
+/** Counts from the messages actually sent in one native model request. */
+export interface ContextRequestHistory {
+  originalMessages?: number
+  summaries?: number
+  toolResults?: number
+  images?: number
+  omittedImages?: number
+  imageOmissions?: { reason: ContextImageOmissionReason; count: number }[]
+}
+
 /** Input window for the latest individual model request. */
 export interface ContextUsageSnapshot {
   modelRef: string
@@ -191,6 +203,7 @@ export interface ContextUsageSnapshot {
   contextWindow?: number
   usedTokens: number
   estimated: boolean
+  history?: ContextRequestHistory
   toolContext?: {
     toolCount?: number
     callCount?: number
