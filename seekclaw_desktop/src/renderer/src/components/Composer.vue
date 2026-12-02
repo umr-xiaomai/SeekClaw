@@ -1043,7 +1043,7 @@ watch(() => props.supportsImages, async (supported) => {
           </div>
         </div>
 
-        <div class="composer-toolbar-right" :class="{ 'composer-toolbar-right-acp': acp }">
+        <div class="composer-toolbar-right">
           <button
             v-if="optimizePrompt"
             type="button"
@@ -1264,31 +1264,3 @@ watch(() => props.supportsImages, async (supported) => {
   </Teleport>
 
 </template>
-
-<style scoped>
-.composer-toolbar .composer-toolbar-right-acp {
-  max-width: max(185px, calc(100cqi - 150px));
-}
-
-.acp-mode-menu {
-  flex-shrink: 0;
-}
-
-.acp-model-menu {
-  max-width: 10rem;
-}
-
-.acp-reasoning-menu {
-  max-width: 6.5rem;
-}
-
-@container chat-composer (max-width: 335px) {
-  .composer-region .composer-toolbar-acp {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .composer-toolbar .composer-toolbar-right-acp {
-    max-width: 100%;
-  }
-}
-</style>

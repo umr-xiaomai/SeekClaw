@@ -31,13 +31,18 @@ public sealed partial class Agent
         CancellationToken ct,
         GoalExecution? goal,
         IReadOnlyList<ITool> advertisedTools,
-        string? toolBatchId)
+        string? toolBatchId,
+        SemaphoreSlim? serializedApprovals = null)
     {
         var parsedArguments = ToolArguments.Parse(call.ArgumentsJson);
         var effectiveArgumentsJson = parsedArguments.Obj is not null ? parsedArguments.Json : call.ArgumentsJson;
         var tool = toolRegistry.Resolve(call.Name);
         var argsSummary = SummarizeArguments(effectiveArgumentsJson);
-        events.Publish(new ToolCallStartedEvent(call.Id, call.Name, argsSummary) { ArgumentsJson = effectiveArgumentsJson });
+        events.Publish(new ToolCallStartedEvent(call.Id, call.Name, argsSummary)
+        {
+            ArgumentsJson = effectiveArgumentsJson,
+            ToolBatchId = toolBatchId,
+        });
 
         if (tool is null)
         {
@@ -48,7 +53,11 @@ public sealed partial class Agent
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
 
-        if (!model.Capabilities.ToolCalling)
+        // Only the runtime's policy-filtered invoke_subagent batch may run without provider tool support.
+        var runtimeDelegation = toolBatchId?.StartsWith(UltraToolBatchPrefix, StringComparison.Ordinal) == true
+            && tool.Name == UltraDelegationToolName
+            && advertisedTools.Contains(tool);
+        if (!model.Capabilities.ToolCalling && !runtimeDelegation)
         {
             const string message = "Tool execution denied: the active model does not support tool calling.";
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
@@ -107,17 +116,26 @@ public sealed partial class Agent
             ToolApprovalDecision decision;
             try
             {
-                decision = await approvalGate.RequestAsync(new ToolApprovalRequest(
-                    sessionId,
-                    turnRequestId,
-                    call.Id,
-                    tool.Name,
-                    effectiveArgumentsJson,
-                    argsSummary,
-                    mode,
-                    tool.Mutating,
-                    tool.RequiresNetwork,
-                    tool.Name.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
+                if (serializedApprovals is not null)
+                    await serializedApprovals.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    decision = await approvalGate.RequestAsync(new ToolApprovalRequest(
+                        sessionId,
+                        turnRequestId,
+                        call.Id,
+                        tool.Name,
+                        effectiveArgumentsJson,
+                        argsSummary,
+                        mode,
+                        tool.Mutating,
+                        tool.RequiresNetwork,
+                        tool.Name.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    serializedApprovals?.Release();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -163,6 +181,7 @@ public sealed partial class Agent
         ToolResult result;
         try
         {
+            if (runtimeDelegation) ct.ThrowIfCancellationRequested();
             result = await tool.ExecuteAsync(arguments, context, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)

@@ -1,10 +1,11 @@
+using System.Buffers;
 using System.Collections.Concurrent;
+using System.IO.Pipelines;
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Browser;
@@ -56,7 +57,6 @@ public sealed partial class DaemonServer : IAsyncDisposable
     private readonly CircuitBreaker _sharedBreaker;
     private readonly IProviderManager _projectContextRoutes;
     private readonly ScheduleService _scheduler;
-    private readonly IEventSubscription _runtimeEvents;
     private readonly Task _scheduleEventsTask;
     private readonly ConcurrentDictionary<string, byte> _titlesInFlight = new();
 
@@ -65,9 +65,9 @@ public sealed partial class DaemonServer : IAsyncDisposable
     private readonly SemaphoreSlim _adminGate = new(1, 1);
 
     // Connected clients that receive unsolicited daemon events (such as scheduled-task
-    // completion). Each connection owns a writer and a gate so broadcasts stay ordered.
+    // completion). Each connection has its own bounded output queue.
     private readonly Lock _clientsGate = new();
-    private readonly Dictionary<long, ClientSink> _clients = [];
+    private readonly Dictionary<long, ConnectionOutput> _clients = [];
     private long _nextClientId;
 
     private sealed class SessionUsageAccumulator
@@ -135,8 +135,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         _scheduler = new ScheduleService(
             runtime.Schedules, runtime, _fileLocks, _sharedHttp, _sharedBreaker,
             runTurn is null ? null : (workspace, session, prompt, ct) => runTurn(session, workspace, prompt, ct));
-        _runtimeEvents = _runtime.Events.Subscribe();
-        _scheduleEventsTask = BroadcastScheduleEventsAsync(_runtimeEvents.Reader, _shutdown.Token);
+        _scheduleEventsTask = BroadcastScheduleEventsAsync((EventBus)_runtime.Events, _shutdown.Token);
         _admin = new DaemonAdminApi(runtime, globalWorkspace, _fileLocks, _scheduler, _shutdown.Token);
         _admin.McpStatusChanged += OnMcpStatusChanged;
     }
@@ -153,7 +152,6 @@ public sealed partial class DaemonServer : IAsyncDisposable
         catch (OperationCanceledException)
         {
         }
-        _runtimeEvents.Dispose();
         await _scheduler.DisposeAsync().ConfigureAwait(false);
         _sharedHttp.Dispose();
         _shutdown.Dispose();
@@ -221,7 +219,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
     {
         var pipe = new NamedPipeServerStream(
             PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
-            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
         await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
         _ = Task.Run(() => RunPipeConnectionAsync(pipe, ct));
     }
@@ -280,8 +278,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
     private async Task RunSocketConnectionAsync(Socket socket, CancellationToken ct)
     {
-        using (socket)
-        await using (var stream = new NetworkStream(socket, ownsSocket: false))
+        await using (var stream = new NetworkStream(socket, ownsSocket: true))
         {
             try { await HandleConnectionAsync(stream, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -290,122 +287,188 @@ public sealed partial class DaemonServer : IAsyncDisposable
     }
 
     private sealed class ConnectionContext(
-        StreamWriter writer,
-        SemaphoreSlim writerGate,
+        ConnectionOutput writer,
         CancellationToken connectionCt)
     {
-        public StreamWriter Writer { get; } = writer;
-        public SemaphoreSlim WriterGate { get; } = writerGate;
+        public ConnectionOutput Writer { get; } = writer;
         public CancellationToken ConnectionCt { get; } = connectionCt;
         public ConcurrentDictionary<long, ActiveTurn> ActiveTurns { get; } = new();
         public ConcurrentDictionary<(string Scope, string Id), CancellationTokenSource> ActiveCompactions { get; } = new();
-        public ConcurrentDictionary<long, Task> ActiveDispatches { get; } = new();
         public ConcurrentDictionary<string, PendingApproval> PendingApprovals { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, TaskCompletionSource<string>> PendingQuestions { get; } = new(StringComparer.Ordinal);
         public Lock LegacyGate { get; } = new();
         public AgentSession? LegacySession;
         public DesktopBrowserBridge Browser { get; } = new((name, details) =>
-            WriteAsync(writer, writerGate, 0, name, "", connectionCt, details: details));
+            WriteAsync(writer, 0, name, "", connectionCt, details: details));
     }
 
     internal async Task HandleConnectionAsync(Stream stream, CancellationToken ct)
     {
         using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
-        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), bufferSize: 64 * 1024, leaveOpen: true)
-        {
-            AutoFlush = true,
-        };
-        using var writerGate = new SemaphoreSlim(1, 1);
-        var clientId = RegisterClient(writer, writerGate);
-        var context = new ConnectionContext(writer, writerGate, connectionCts.Token);
-        long nextDispatchId = 0;
+        var reader = PipeReader.Create(stream, new StreamPipeReaderOptions(
+            bufferSize: 64 * 1024, minimumReadSize: 16 * 1024, leaveOpen: true));
+        var writer = new ConnectionOutput(stream, connectionCts);
+        var writePump = writer.RunAsync();
+        var clientId = RegisterClient(writer);
+        var context = new ConnectionContext(writer, connectionCts.Token);
+        using var ordinarySlots = new SemaphoreSlim(ConnectionRequestLimit, ConnectionRequestLimit);
+        using var controlSlots = new SemaphoreSlim(ConnectionControlLimit, ConnectionControlLimit);
+        var dispatches = new HashSet<Task>(); // Owned by the input loop.
+        long scanned = 0;
+        var firstFrame = true;
 
         try
         {
-            while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+            while (!context.ConnectionCt.IsCancellationRequested)
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-
-                JsonObject? request;
-                try { request = JsonNode.Parse(line) as JsonObject; }
-                catch (JsonException) { request = null; }
-
-                if (request is null)
+                var read = await reader.ReadAsync(context.ConnectionCt).ConfigureAwait(false);
+                var buffer = read.Buffer;
+                if (read.IsCompleted && stream is NamedPipeServerStream)
                 {
-                    await WriteAsync(writer, writerGate, 0, "error", "Invalid JSON request", ct).ConfigureAwait(false);
-                    continue;
+                    // A desktop pipe peer is fully disconnected at EOF.
+                    reader.AdvanceTo(buffer.End);
+                    break;
                 }
 
-                long id;
-                string method;
+                var remaining = buffer;
+                var frameTooLarge = false;
                 try
                 {
-                    id = request["id"]?.GetValue<long>() ?? 0;
-                    method = request["method"]?.GetValue<string>() ?? "";
-                }
-                catch (InvalidOperationException)
-                {
-                    await WriteAsync(writer, writerGate, 0, "error", "Request id and method have invalid types", ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                // Periodically clean up completed turns
-                foreach (var (turnId, turn) in context.ActiveTurns)
-                {
-                    if (turn.Task?.IsCompleted == true)
+                    while (!remaining.IsEmpty && !context.ConnectionCt.IsCancellationRequested)
                     {
-                        if (turn.Task is not null) await ObserveAsync(turn.Task).ConfigureAwait(false);
-                        if (context.ActiveTurns.TryRemove(turnId, out var removed))
-                            removed.Cancellation.Dispose();
+                        var newline = remaining.Slice(scanned).PositionOf((byte)'\n');
+                        if (newline is null && !read.IsCompleted && remaining.Length <= MaxIpcFrameBytes)
+                        {
+                            scanned = remaining.Length;
+                            break;
+                        }
+
+                        var frame = newline is { } end ? remaining.Slice(0, end) : remaining;
+                        remaining = newline is { } delimiter ? remaining.Slice(remaining.GetPosition(1, delimiter))
+                            : remaining.Slice(remaining.End);
+                        scanned = 0;
+                        if (frame.Length > MaxIpcFrameBytes)
+                        {
+                            writer.Post(CreateResponse(0, "error", "IPC request frame is too large",
+                                details: new JsonObject { ["code"] = "frame_too_large" }));
+                            frameTooLarge = true;
+                            break;
+                        }
+                        if (firstFrame)
+                        {
+                            frame = StripUtf8Bom(frame);
+                            firstFrame = false;
+                        }
+                        if (IsBlankFrame(frame)) continue;
+
+                        var request = await DeserializeFrameAsync(frame, context.ConnectionCt).ConfigureAwait(false);
+                        TryDispatch(request);
                     }
                 }
+                finally { reader.AdvanceTo(remaining.Start, buffer.End); }
 
-                // Non-blocking concurrent dispatch: reader immediately loops back to read the next line!
-                var dispatchId = Interlocked.Increment(ref nextDispatchId);
-                context.ActiveDispatches[dispatchId] = Task.Run(async () =>
+                if (frameTooLarge || read.IsCompleted)
+                {
+                    UnregisterClient(clientId);
+                    // EOF can be a socket half-close. Drain replies for both newline-terminated
+                    // and unterminated final requests, with a deadline for disconnected peers.
+                    using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(context.ConnectionCt);
+                    drainCts.CancelAfter(EofDrainTimeout);
+                    try
+                    {
+                        if (!frameTooLarge)
+                            await Task.WhenAll(dispatches).WaitAsync(drainCts.Token).ConfigureAwait(false);
+                        writer.Complete();
+                        await writePump.WaitAsync(drainCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!context.ConnectionCt.IsCancellationRequested && drainCts.IsCancellationRequested)
+                    {
+                        _ = writer.AbortAsync("EOF reply drain timed out");
+                    }
+                    break;
+                }
+                if (read.IsCanceled) break;
+            }
+        }
+        catch (OperationCanceledException) when (context.ConnectionCt.IsCancellationRequested) { }
+        finally
+        {
+            UnregisterClient(clientId);
+            var aborted = writer.AbortAsync();
+            if (writer.Failure is { } reason)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                Console.Error.WriteLine($"Daemon disconnected IPC client: {reason}.");
+            }
+            await aborted.ConfigureAwait(false);
+            await reader.CompleteAsync().ConfigureAwait(false);
+            context.Browser.Dispose();
+            await Task.WhenAll(dispatches).ConfigureAwait(false);
+            await writePump.ConfigureAwait(false);
+        }
+
+        void TryDispatch(JsonObject? request)
+        {
+            if (request is null)
+            {
+                writer.Post(CreateResponse(0, "error", "Invalid JSON request"));
+                return;
+            }
+
+            long id;
+            string method;
+            try
+            {
+                id = request["id"]?.GetValue<long>() ?? 0;
+                method = request["method"]?.GetValue<string>() ?? "";
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or FormatException)
+            {
+                writer.Post(CreateResponse(0, "error", "Request id and method have invalid types"));
+                return;
+            }
+
+            var control = IsControlRequest(method, request);
+            var localSlots = control ? controlSlots : ordinarySlots;
+            if (!localSlots.Wait(0))
+            {
+                Busy();
+                return;
+            }
+            if (!control && !_requestSlots.Wait(0))
+            {
+                localSlots.Release();
+                Busy();
+                return;
+            }
+
+            dispatches.RemoveWhere(task => task.IsCompleted);
+            var dispatch = Task.Run(async () =>
+            {
+                try
+                {
+                    context.ConnectionCt.ThrowIfCancellationRequested();
+                    await DispatchMethodAsync(request, id, method, context).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException
+                                           && context.ConnectionCt.IsCancellationRequested) { }
+                catch (Exception ex)
                 {
                     try
                     {
-                        await DispatchMethodAsync(request, id, method, context).ConfigureAwait(false);
+                        await WriteAsync(writer, id, "error", $"Server error: {ex.Message}", context.ConnectionCt).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException
-                                               && context.ConnectionCt.IsCancellationRequested)
-                    {
-                    }
-                    catch (Exception ex)
-                    {
-                        try
-                        {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Server error: {ex.Message}", context.ConnectionCt).ConfigureAwait(false);
-                        }
-                        catch (Exception writeEx) when (writeEx is OperationCanceledException or IOException or ObjectDisposedException)
-                        {
-                        }
-                    }
-                    finally
-                    {
-                        context.ActiveDispatches.TryRemove(dispatchId, out _);
-                    }
-                }, ct);
-            }
-        }
-        finally
-        {
-            connectionCts.Cancel();
-            context.Browser.Dispose();
-            UnregisterClient(clientId);
-            foreach (var turn in context.ActiveTurns.Values) turn.TryCancel();
-            foreach (var turn in context.ActiveTurns.Values)
-                if (turn.Task is not null) await ObserveAsync(turn.Task).ConfigureAwait(false);
-            foreach (var turn in context.ActiveTurns.Values) turn.Cancellation.Dispose();
-            context.ActiveTurns.Clear();
-            foreach (var pending in context.PendingApprovals.Values)
-                pending.Completion.TrySetResult(ToolApprovalDecision.Deny("The approval client disconnected."));
-            context.PendingApprovals.Clear();
-            foreach (var dispatch in context.ActiveDispatches.Values.ToArray())
-                await ObserveAsync(dispatch).ConfigureAwait(false);
-            context.ActiveDispatches.Clear();
+                    catch (Exception writeEx) when (writeEx is OperationCanceledException or IOException or ObjectDisposedException) { }
+                }
+                finally
+                {
+                    if (!control) _requestSlots.Release();
+                    localSlots.Release();
+                }
+            });
+            dispatches.Add(dispatch);
+
+            void Busy() => writer.Post(CreateBusyResponse(id));
         }
     }
 
@@ -415,45 +478,45 @@ public sealed partial class DaemonServer : IAsyncDisposable
         {
                     case "browser.attach":
                         context.Browser.Enabled = true;
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", "attached", context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", "attached", context.ConnectionCt).ConfigureAwait(false);
                         break;
                     case "browser.reply":
                         var reply = Params(request);
                         var accepted = context.Browser.Complete(reply["requestId"]?.GetValue<string>() ?? "",
                             reply["result"] as JsonObject ?? new JsonObject { ["error"] = "Invalid browser reply." });
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", accepted ? "accepted" : "expired", context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", accepted ? "accepted" : "expired", context.ConnectionCt).ConfigureAwait(false);
                         break;
                     case "worktree.list": case "worktree.create": case "worktree.archive": case "worktree.restore":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.ManageWorktreeAsync(method[9..], Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "command.list": case "command.read": case "command.write": case "command.terminate": case "command.close":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.ManageCommandAsync(method[8..], Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "subagent.list": case "subagent.status": case "subagent.wait": case "subagent.cancel":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.ManageSubAgentAsync(method[9..], Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "mcp.auth.login": case "mcp.auth.status": case "mcp.auth.logout":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.ManageMcpAuthenticationAsync(method[9..], Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ping":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "pong", "", context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "pong", "", context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "protocol.info":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", ProtocolInfoJson(), context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", ProtocolInfoJson(), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "factory.reset":
                     {
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => WithNativeBackendAsync(async ct =>
                             {
                                 foreach (var turn in context.ActiveTurns.Values) turn.TryCancel();
@@ -468,7 +531,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
                     case "goal.get":
                     case "goal.pause":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(HandleGoalRequest(Params(request), method == "goal.pause", context)),
                             context.ConnectionCt).ConfigureAwait(false);
                         break;
@@ -485,7 +548,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         try { images = ParseImages(parameters["images"]); }
                         catch (DaemonRequestException ex)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         var resumeGoal = parameters["resumeGoal"]?.GetValue<bool>() == true;
@@ -493,14 +556,14 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         if (resumeGoal && (string.IsNullOrWhiteSpace(requestedSessionId)
                             || !string.IsNullOrWhiteSpace(message) || images.Count != 0))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "Goal resume requires an existing session and no new message or images.",
                                 context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
                             break;
                         }
                         if (!resumeGoal && string.IsNullOrWhiteSpace(message) && images.Count == 0)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.message or params.images is required", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "params.message or params.images is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         ExecutionBackendLease? lease = null;
@@ -546,11 +609,6 @@ public sealed partial class DaemonServer : IAsyncDisposable
                                     _admin.ObserveBoundModels(turnSession.Header.ModelRef);
                                 }
                             }
-                            catch (DaemonRequestException ex)
-                            {
-                                await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
-                                break;
-                            }
                             finally { _adminGate.Release(); }
                             if (context.ActiveTurns.ContainsKey(id))
                                 throw new DaemonRequestException("A conversation request with this ID is already running.");
@@ -561,13 +619,21 @@ public sealed partial class DaemonServer : IAsyncDisposable
                                 turnCancellation.Dispose();
                                 throw new DaemonRequestException("A conversation request with this ID is already running.");
                             }
-                            turn.Task = RunAdmittedTurnAsync(lease, turn, parameters, message, images, reasoningLevel, id, context, resumeGoal);
-                            lease = null; // The turn owns the lease through process teardown and post-turn effects.
-                            await ObserveAsync(turn.Task).ConfigureAwait(false);
+                            try
+                            {
+                                turn.Task = RunAdmittedTurnAsync(lease, turn, parameters, message, images, reasoningLevel, id, context, resumeGoal);
+                                lease = null; // The turn owns the lease through process teardown and post-turn effects.
+                                await ObserveAsync(turn.Task).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                context.ActiveTurns.TryRemove(id, out _);
+                                turnCancellation.Dispose();
+                            }
                         }
                         catch (Exception ex) when (ex is DaemonRequestException or ExecutionBackendUnavailableException)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", ex.Message, context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
                         }
                         finally { lease?.Dispose(); }
                         break;
@@ -583,12 +649,12 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         try { images = ParseImages(parameters["images"]); }
                         catch (DaemonRequestException ex)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         if (string.IsNullOrWhiteSpace(message) && images.Count == 0)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.message or params.images is required", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "params.message or params.images is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
 
@@ -602,22 +668,22 @@ public sealed partial class DaemonServer : IAsyncDisposable
                                 .FirstOrDefault();
                         if (target is null)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "No active turn found for this session", context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "No active turn found for this session", context.ConnectionCt, requestedSessionId).ConfigureAwait(false);
                             break;
                         }
 
                         if (target.Backend == ExecutionBackend.Acp)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "Stop or finish the Antigravity turn before sending another message.",
+                            await WriteAsync(context.Writer, id, "error", "Stop or finish the Antigravity turn before sending another message.",
                                 context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
                             break;
                         }
                         if (!target.Steering.TryEnqueue(ChatMessage.User(message, images)))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "The active turn is already finishing", context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "The active turn is already finishing", context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
                             break;
                         }
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", "guidance queued", context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", "guidance queued", context.ConnectionCt, target.Session.Header.Id).ConfigureAwait(false);
                         break;
                     }
 
@@ -628,12 +694,12 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         var answer = TryGetString(parameters, "answer")?.Trim();
                         if (questionId is null || answer is null || answer.Length is 0 or > 4000)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "A question ID and an answer of 1–4000 characters are required.", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "A question ID and an answer of 1–4000 characters are required.", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         var answerAccepted = context.PendingQuestions.TryRemove(questionId, out var pendingQuestion)
                             && pendingQuestion.TrySetResult(answer);
-                        await WriteAsync(context.Writer, context.WriterGate, id, answerAccepted ? "result" : "error",
+                        await WriteAsync(context.Writer, id, answerAccepted ? "result" : "error",
                             answerAccepted ? "Answer accepted" : "This question is no longer pending.", context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
@@ -648,7 +714,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         try { approved = parameters["approved"]?.GetValue<bool?>(); }
                         catch (InvalidOperationException)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "params.approved must be a boolean", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
@@ -663,7 +729,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         }
                         if (approved is null)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "params.approved is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
@@ -677,21 +743,21 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
                         if (pending?.Backend == "acp" && TryGetString(parameters, "clientSurface") != "desktop")
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "Antigravity approvals require the local Desktop.", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         if (pending is null
                             || !context.PendingApprovals.TryRemove(pending.ApprovalId, out pending))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "approval request is no longer pending", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
 
                         var reason = TryGetString(parameters, "reason");
                         pending.Completion.TrySetResult(new ToolApprovalDecision(approved.Value, reason));
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result",
+                        await WriteAsync(context.Writer, id, "result",
                             approved.Value ? "approved" : "denied", context.ConnectionCt,
                             pending.SessionId).ConfigureAwait(false);
                         break;
@@ -703,7 +769,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         var requestedSessionId = request["params"]?["sessionId"]?.GetValue<string>();
                         if (requestedId is null && string.IsNullOrWhiteSpace(requestedSessionId))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "params.requestId or params.sessionId is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
@@ -715,13 +781,13 @@ public sealed partial class DaemonServer : IAsyncDisposable
                                 .ToList();
                         if (targets.Count == 0)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "result", "no active turn", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "result", "no active turn", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         if (targets.Any(target => target.Backend == ExecutionBackend.Acp)
                             && TryGetString(Params(request), "clientSurface") != "desktop")
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error",
+                            await WriteAsync(context.Writer, id, "error",
                                 "Stop Antigravity from the local Desktop.", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
@@ -729,12 +795,12 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         var detail = requestedId is { } one
                             ? $"cancellation requested for {one}"
                             : $"cancellation requested for session {requestedSessionId}";
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", detail, context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", detail, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
                     case "workspace.get":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", WorkspaceJson(_runtime.Workspace), context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", WorkspaceJson(_runtime.Workspace), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "workspace.open":
@@ -742,7 +808,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         var path = request["params"]?["path"]?.GetValue<string>();
                         if (string.IsNullOrWhiteSpace(path))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.path is required", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "params.path is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
 
@@ -750,33 +816,26 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         try { fullPath = Path.GetFullPath(path); }
                         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Invalid workspace path: {ex.Message}", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", $"Invalid workspace path: {ex.Message}", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
 
                         if (!Directory.Exists(fullPath))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Workspace directory not found: {fullPath}", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", $"Workspace directory not found: {fullPath}", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
-                        await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
-
-                        try
+                        await RunAdminAsync(context.Writer, id, true, _ =>
                         {
                             _runtime.RefreshWorkspace(fullPath);
                             context.LegacySession = null;
-                            await WriteAsync(context.Writer, context.WriterGate, id, "result", WorkspaceJson(_runtime.Workspace), context.ConnectionCt).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            _adminGate.Release();
-                        }
-
+                            return Task.FromResult(WorkspaceJson(_runtime.Workspace));
+                        }, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
                     case "agent.mode.get":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", CurrentMode(), context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", CurrentMode(), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "agent.mode.switch":
@@ -784,304 +843,299 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         var rawMode = request["params"]?["mode"]?.GetValue<string>();
                         if (!TryNormalizeMode(rawMode, out var mode))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.mode must be one of: manual, guardrail, full, edit, plan, readonly, auto", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "params.mode must be one of: manual, guardrail, full, edit, plan, readonly, auto", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
-                        await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
-
-                        try
+                        await RunAdminAsync(context.Writer, id, true, _ =>
                         {
                             SaveMode(mode);
-                            await WriteAsync(context.Writer, context.WriterGate, id, "result", mode, context.ConnectionCt).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            _adminGate.Release();
-                        }
+                            return Task.FromResult(mode);
+                        }, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
                     case "config.status":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", _admin.GetConfigStatus(), context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", _admin.GetConfigStatus(), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "config.rebuild":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             token => WithNativeBackendAsync(_ => Task.FromResult(_admin.RebuildConfigAndDatabase()), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "routing.get":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", _admin.GetRoutingConfig(), context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", _admin.GetRoutingConfig(), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "routing.set":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.SetRoutingConfig(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "advanced.get":
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", _admin.GetAdvancedConfig(), context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", _admin.GetAdvancedConfig(), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "advanced.set":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.SetAdvancedConfig(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "memory.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListMemories()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "memory.delete":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.DeleteMemory(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "memory.clear":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ClearMemories()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "memory.deleteByWorkspace":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.DeleteMemoriesByWorkspace(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "prompt.optimize":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => WithNativeBackendAsync(ct => _admin.OptimizePromptAsync(Params(request), ct), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListSchedules()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.get":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.GetSchedule(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "artifact.read":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.ReadArtifactAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.create":
                     case "schedule.update":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UpsertSchedule(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.toggle":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ToggleSchedule(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.delete":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.DeleteSchedule(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "schedule.run":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.RunSchedule(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ListProviders()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.upsert":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UpsertProvider(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.use":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UseProvider(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.remove":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.RemoveProvider(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.test":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => WithNativeBackendAsync(ct => _admin.TestProvidersAsync(Params(request), ct), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.models.preview":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.PreviewProviderModelsAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "browser.scope":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.BrowserScope(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "provider.models.fetch":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             token => _admin.FetchProviderModelsAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "model.catalog":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ModelCatalog()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "model.test":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => WithNativeBackendAsync(ct => _admin.TestModelAsync(Params(request), ct), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "model.update":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UpdateModel(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "mcp.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListMcpServers()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "mcp.upsert":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             token => _admin.UpsertMcpServerAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "mcp.remove":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             token => _admin.RemoveMcpServerAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "mcp.reload":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _admin.ReloadMcpAsync, context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "skill.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListSkills()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "skill.import":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
-                            _ => Task.FromResult(_admin.ImportSkill(Params(request))), context.ConnectionCt).ConfigureAwait(false);
+                        // Downloads and staging are cancellable. SkillManager serializes the commit.
+                        await RunAdminAsync(context.Writer, id, false,
+                            ct => _admin.ImportSkillAsync(Params(request), ct), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "skill.toggle":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ToggleSkill(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "usage.get":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.Usage(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "usage.timeline":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.UsageTimeline(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "doctor.run":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _admin.DoctorAsync, context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "lock.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListLocks()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "project.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListProjects()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "project.contextUsage":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.GetProjectContextUsageAsync(Params(request), _projectContextRoutes, token),
                             context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "project.upsert":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UpsertProject(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "project.remove":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.RemoveProject(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListSshConnections()), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.upsert":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UpsertSshConnection(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.remove":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.RemoveSshConnection(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.test":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.TestSshConnectionAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.config.hosts":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListSshConfigHosts(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.fs.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.ListSshDirectoryAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "ssh.fs.mkdir":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             token => _admin.CreateSshDirectoryAsync(Params(request), token), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.list":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.ListSessions(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.get":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             _ => Task.FromResult(_admin.GetSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.compact":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, false,
+                        await RunAdminAsync(context.Writer, id, false,
                             ct => CompactSessionAsync(Params(request), context, ct), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.truncate":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.TruncateSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.fork":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ForkSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "session.update":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.UpdateSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
@@ -1092,7 +1146,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         {
                             context.LegacySession = null;
                         }
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ArchiveSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
@@ -1104,7 +1158,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         {
                             context.LegacySession = null;
                         }
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.DeleteSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
@@ -1114,23 +1168,23 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         var sessionId = request["params"]?["id"]?.GetValue<string>();
                         if (string.IsNullOrEmpty(sessionId))
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", "params.id is required", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", "params.id is required", context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         WorkspaceInfo workspace;
                         try { workspace = ResolveWorkspace(Params(request)); }
                         catch (DaemonRequestException ex)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         var loaded = _runtime.Sessions.Load(workspace, sessionId);
                         if (loaded is null)
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Session {sessionId} not found", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", $"Session {sessionId} not found", context.ConnectionCt).ConfigureAwait(false);
                         else
                         {
                             context.LegacySession = loaded;
-                            await WriteAsync(context.Writer, context.WriterGate, id, "result", $"resumed {loaded.Header.Id}", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "result", $"resumed {loaded.Header.Id}", context.ConnectionCt).ConfigureAwait(false);
                         }
                         break;
                     }
@@ -1141,11 +1195,12 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         try { workspace = ResolveWorkspace(Params(request)); }
                         catch (DaemonRequestException ex)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
                         var parameters = Params(request);
-                        AgentSession created;
+                        AgentSession? created = null;
+                        string? creationError = null;
                         await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
                         try
                         {
@@ -1158,16 +1213,17 @@ public sealed partial class DaemonServer : IAsyncDisposable
                             created = _runtime.Sessions.Create(workspace, reasoningLevel, networkEnabled, modelRef: modelRef);
                             context.LegacySession = created;
                         }
-                        catch (DaemonRequestException ex)
+                        catch (DaemonRequestException ex) { creationError = ex.Message; }
+                        finally { _adminGate.Release(); }
+                        if (created is null)
                         {
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", ex.Message, context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", creationError!, context.ConnectionCt).ConfigureAwait(false);
                             break;
                         }
-                        finally { _adminGate.Release(); }
                         if (parameters["worktree"]?.GetValue<bool>() == true)
                             await _runtime.Worktrees.CreateAsync(workspace.Root, created.Header.Id,
                                 parameters["baseRef"]?.GetValue<string>() ?? "HEAD", context.ConnectionCt).ConfigureAwait(false);
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", created.Header.Id, context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", created.Header.Id, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
@@ -1175,17 +1231,17 @@ public sealed partial class DaemonServer : IAsyncDisposable
                     {
                         var models = _runtime.Models.All().Select(m => m.Ref).ToList();
                         var json = JsonSerializer.Serialize(models, SeekClawJsonContext.Default.ListString);
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", json, context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", json, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
                     case "model.switch":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.SwitchDefaultModel(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
                     case "model.defaults.import":
-                        await RunAdminAsync(context.Writer, context.WriterGate, id, true,
+                        await RunAdminAsync(context.Writer, id, true,
                             _ => Task.FromResult(_admin.ImportReasoningPreferences(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
@@ -1193,7 +1249,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                     {
                         var checks = _runtime.Health.RunChecks(_runtime.Workspace);
                         var summary = string.Join("\n", checks.Select(c => $"{(c.Ok ? "[OK]" : "[FAIL]")} {c.Name}: {c.Detail}"));
-                        await WriteAsync(context.Writer, context.WriterGate, id, "result", summary, context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "result", summary, context.ConnectionCt).ConfigureAwait(false);
                         break;
                     }
 
@@ -1201,7 +1257,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         foreach (var turn in context.ActiveTurns.Values) turn.TryCancel();
                         foreach (var turn in context.ActiveTurns.Values)
                             if (turn.Task is not null) await ObserveAsync(turn.Task).ConfigureAwait(false);
-                        await WriteAsync(context.Writer, context.WriterGate, id, "bye", "", context.ConnectionCt).ConfigureAwait(false);
+                        await WriteAsync(context.Writer, id, "bye", "", context.ConnectionCt).ConfigureAwait(false);
                         _shutdown.Cancel();
                         break;
 
@@ -1209,9 +1265,9 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         Func<CancellationToken, Task<string>>? optionalHandler = null;
                         ResolveOptionalRoute(method, request, ref optionalHandler);
                         if (optionalHandler is not null)
-                            await RunAdminAsync(context.Writer, context.WriterGate, id, false, optionalHandler, context.ConnectionCt).ConfigureAwait(false);
+                            await RunAdminAsync(context.Writer, id, false, optionalHandler, context.ConnectionCt).ConfigureAwait(false);
                         else
-                            await WriteAsync(context.Writer, context.WriterGate, id, "error", $"Unknown method: {method}", context.ConnectionCt).ConfigureAwait(false);
+                            await WriteAsync(context.Writer, id, "error", $"Unknown method: {method}", context.ConnectionCt).ConfigureAwait(false);
                         break;
                         }
     }
@@ -1254,7 +1310,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 await externalTurn.ConfigureAwait(false);
                 return;
             }
-            await RunTurnAsync(turn.Session, turn.Workspace, message, images, reasoning, id, context.Writer, context.WriterGate,
+            await RunTurnAsync(turn.Session, turn.Workspace, message, images, reasoning, id, context.Writer,
                 turn.Cancellation.Token, context.ConnectionCt, turn.Steering, context.PendingApprovals, context.Browser,
                 parameters["supportsUserQuestions"] is JsonValue support && support.TryGetValue<bool>(out var enabled) && enabled
                     ? (question, options, ct) => RequestUserAnswerAsync(context, id, turn.Session.Header.Id, question, options, ct)
@@ -1281,9 +1337,34 @@ public sealed partial class DaemonServer : IAsyncDisposable
         }
     }
 
-    private async Task BroadcastScheduleEventsAsync(ChannelReader<RuntimeEvent> reader, CancellationToken ct)
+    private async Task BroadcastScheduleEventsAsync(EventBus events, CancellationToken ct)
     {
-        await foreach (var evt in reader.ReadAllAsync(ct).ConfigureAwait(false))
+        var subscription = Subscribe();
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await ForwardScheduleEventsAsync(subscription, ct).ConfigureAwait(false);
+                if (!await subscription.Overflowed.ConfigureAwait(false)) return;
+
+                // Reopen the subscription before taking the snapshot so any client that
+                // registers after the snapshot can receive new broadcasts immediately.
+                subscription.Dispose();
+                subscription = Subscribe();
+                foreach (var client in SnapshotClients())
+                    _ = client.AbortAsync("daemon broadcast event backlog exceeded its limit");
+            }
+        }
+        finally { subscription.Dispose(); }
+
+        DaemonEventSubscription Subscribe() => events.SubscribeDaemon(BroadcastEventLimit, static evt => evt is
+            DetachedSubAgentEvent or SubAgentTaskChangedEvent or ScheduledTaskUpdatedEvent
+            or ScheduledTaskUpcomingEvent or ScheduledTaskCompletedEvent);
+    }
+
+    private async Task ForwardScheduleEventsAsync(DaemonEventSubscription subscription, CancellationToken ct)
+    {
+        await foreach (var evt in subscription.ReadAllAsync(ct).ConfigureAwait(false))
         {
             if (evt is DetachedSubAgentEvent detached)
             {
@@ -1338,7 +1419,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         }
     }
 
-    private async Task BroadcastAsync(
+    private Task BroadcastAsync(
         long id,
         string eventName,
         string data,
@@ -1346,30 +1427,23 @@ public sealed partial class DaemonServer : IAsyncDisposable
         JsonObject? details = null,
         string? sessionId = null)
     {
-        List<ClientSink> clients;
-        lock (_clientsGate) clients = _clients.Values.ToList();
-        if (clients.Count == 0) return;
-
-        await Task.WhenAll(clients.Select(async client =>
-        {
-            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            sendCts.CancelAfter(TimeSpan.FromSeconds(2));
-            try
-            {
-                await WriteAsync(client.Writer, client.WriterGate, id, eventName, data, sendCts.Token, sessionId, details)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException or TimeoutException)
-            {
-                // The client disconnected or stalled while the broadcast was in flight.
-            }
-        })).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var clients = SnapshotClients();
+        if (clients.Length == 0) return Task.CompletedTask;
+        var frame = CreateResponse(id, eventName, data, sessionId, details);
+        foreach (var client in clients) client.Post(frame);
+        return Task.CompletedTask;
     }
 
-    private long RegisterClient(StreamWriter writer, SemaphoreSlim writerGate)
+    private ConnectionOutput[] SnapshotClients()
+    {
+        lock (_clientsGate) return _clients.Values.ToArray();
+    }
+
+    private long RegisterClient(ConnectionOutput writer)
     {
         var clientId = Interlocked.Increment(ref _nextClientId);
-        lock (_clientsGate) _clients[clientId] = new ClientSink(writer, writerGate);
+        lock (_clientsGate) _clients[clientId] = writer;
         return clientId;
     }
 
@@ -1393,7 +1467,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 ["question"] = question,
                 ["options"] = new JsonArray(options.Select(option => (JsonNode?)JsonValue.Create(option)).ToArray()),
             };
-            await WriteAsync(context.Writer, context.WriterGate, turnId, "question_request",
+            await WriteAsync(context.Writer, turnId, "question_request",
                 payload.ToJsonString(), ct, sessionId).ConfigureAwait(false);
             return await pending.Task.WaitAsync(ct).ConfigureAwait(false);
         }
@@ -1404,7 +1478,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
             {
                 try
                 {
-                    await WriteAsync(context.Writer, context.WriterGate, turnId, "question_resolved",
+                    await WriteAsync(context.Writer, turnId, "question_resolved",
                         new JsonObject { ["questionId"] = questionId }.ToJsonString(), context.ConnectionCt, sessionId).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException) { }
@@ -1419,8 +1493,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         IReadOnlyList<ChatImageAttachment> images,
         ReasoningLevel reasoningLevel,
         long id,
-        StreamWriter writer,
-        SemaphoreSlim writerGate,
+        ConnectionOutput writer,
         CancellationToken turnCt,
         CancellationToken connectionCt,
         AgentSteeringQueue steering,
@@ -1433,7 +1506,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
         // turn ends even if a tool was interrupted before its own finally ran.
         var owner = $"{session.Header.Id}/{Guid.NewGuid().ToString("N")[..8]}";
         SeekClawRuntime? turnRuntime = null;
-        IEventSubscription? subscription = null;
+        DaemonEventSubscription? subscription = null;
+        var overflowWatcher = Task.CompletedTask;
         var sessionUsage = new SessionUsageAccumulator();
         var forwarder = Task.CompletedTask;
         Task? titleTask = null;
@@ -1460,9 +1534,10 @@ public sealed partial class DaemonServer : IAsyncDisposable
                       })
                     : null;
                 var runtime = turnRuntime ?? _runtime;
-                subscription = runtime.Events.Subscribe();
+                subscription = ((EventBus)runtime.Events).SubscribeDaemon(TurnEventLimit);
+                overflowWatcher = AbortOnTurnEventOverflowAsync(subscription, writer);
                 forwarder = ForwardEventsAsync(
-                    subscription, writer, writerGate, id, session.Header.Id, connectionCt, sessionUsage,
+                    subscription, writer, id, session.Header.Id, connectionCt, sessionUsage,
                     _useIsolatedTurnRuntime ? _runtime.Events : null);
 
                 runtime.Prompts.SetWorkspaceRoot(workspace.IsGlobal ? null : workspace.PromptsDir);
@@ -1471,7 +1546,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 if (_runTurn is null)
                 {
                     runtime.Approvals.SetHandler((request, approvalCt) => RequestToolApprovalAsync(
-                        request, id, session.Header.Id, writer, writerGate, pendingApprovals, connectionCt, approvalCt));
+                        request, id, session.Header.Id, writer, pendingApprovals, connectionCt, approvalCt));
                 }
 
                 result = _runTurn is null
@@ -1505,6 +1580,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
             {
                 CancelPendingApprovals(pendingApprovals, id);
                 subscription?.Dispose();
+                await overflowWatcher.ConfigureAwait(false);
                 try { await forwarder.ConfigureAwait(false); }
                 catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
                 if (sessionUsage.HasActivity)
@@ -1532,11 +1608,11 @@ public sealed partial class DaemonServer : IAsyncDisposable
             try
             {
                 if (failure is not null)
-                    await WriteAsync(writer, writerGate, id, "error", failure.Message, connectionCt, session.Header.Id).ConfigureAwait(false);
+                    await WriteAsync(writer, id, "error", failure.Message, connectionCt, session.Header.Id).ConfigureAwait(false);
                 else if (result!.Cancelled)
-                    await WriteAsync(writer, writerGate, id, "cancelled", result.Text, connectionCt, session.Header.Id).ConfigureAwait(false);
+                    await WriteAsync(writer, id, "cancelled", result.Text, connectionCt, session.Header.Id).ConfigureAwait(false);
                 else
-                    await WriteAsync(writer, writerGate, id,
+                    await WriteAsync(writer, id,
                         result.Error is null ? "done" : "error",
                         result.Error ?? result.Text, connectionCt, session.Header.Id).ConfigureAwait(false);
             }
@@ -1623,8 +1699,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         ToolApprovalRequest request,
         long turnId,
         string sessionId,
-        StreamWriter writer,
-        SemaphoreSlim writerGate,
+        ConnectionOutput writer,
         ConcurrentDictionary<string, PendingApproval> pendingApprovals,
         CancellationToken connectionCt,
         CancellationToken approvalCt,
@@ -1662,7 +1737,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 ["childSessionId"] = background ? request.SessionId : null,
             };
             if (backend is not null) details["backend"] = backend;
-            await WriteAsync(writer, writerGate, background ? 0 : turnId, "approval_request", request.ToolName,
+            await WriteAsync(writer, background ? 0 : turnId, "approval_request", request.ToolName,
                 connectionCt, sessionId, details).ConfigureAwait(false);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(approvalCt, connectionCt);
@@ -1712,16 +1787,15 @@ public sealed partial class DaemonServer : IAsyncDisposable
     }
 
     private static async Task ForwardEventsAsync(
-        IEventSubscription subscription,
-        StreamWriter writer,
-        SemaphoreSlim writerGate,
+        DaemonEventSubscription subscription,
+        ConnectionOutput writer,
         long id,
         string sessionId,
         CancellationToken ct,
         SessionUsageAccumulator usage,
         IEventBus? sharedEvents = null)
     {
-        await foreach (var evt in subscription.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+        await foreach (var evt in subscription.ReadAllAsync(ct).ConfigureAwait(false))
         {
             // Turn runtimes have their own event bus; invalidate cards in every
             // connected client through the daemon's shared broadcast subscription.
@@ -1757,14 +1831,6 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 ThinkingDeltaEvent thinking => (Name: (string?)"thinking", Data: thinking.Delta, Details: (JsonObject?)null),
                 ThinkingCompletedEvent => (Name: (string?)"thinking_done", Data: "", Details: (JsonObject?)null),
                 UserSteerEvent steer => (Name: (string?)"steer", Data: steer.Instruction, Details: (JsonObject?)null),
-                ImageViewedEvent image => (
-                    Name: (string?)"image_view",
-                    Data: image.Name,
-                    Details: new JsonObject
-                    {
-                        ["imageId"] = image.ImageId,
-                        ["mediaType"] = image.MediaType,
-                    }),
                 StatusEvent status => (
                     Name: (string?)"status",
                     Data: status.Status,
@@ -1779,6 +1845,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         ["callId"] = tool.CallId,
                         ["summary"] = tool.ArgumentSummary,
                         ["argumentsJson"] = tool.ArgumentsJson,
+                        ["batchId"] = tool.ToolBatchId,
                     }),
                 ToolCallCompletedEvent tool => (
                     Name: (string?)"tool_done",
@@ -1844,7 +1911,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 _ => (Name: (string?)null, Data: "", Details: (JsonObject?)null),
             };
             if (payload.Name is not null)
-                await WriteAsync(writer, writerGate, id, payload.Name, payload.Data, ct, sessionId, payload.Details).ConfigureAwait(false);
+                await WriteAsync(writer, id, payload.Name, payload.Data, ct, sessionId, payload.Details).ConfigureAwait(false);
         }
     }
 
@@ -2245,8 +2312,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
     }.ToJsonString();
 
     private async Task RunAdminAsync(
-        StreamWriter writer,
-        SemaphoreSlim writerGate,
+        ConnectionOutput writer,
         long id,
         bool exclusive,
         Func<CancellationToken, Task<string>> action,
@@ -2254,27 +2320,31 @@ public sealed partial class DaemonServer : IAsyncDisposable
     {
         if (exclusive) await _adminGate.WaitAsync(ct).ConfigureAwait(false);
 
+        var eventName = "error";
+        string data;
         try
         {
-            var data = await action(ct).ConfigureAwait(false);
-            await WriteAsync(writer, writerGate, id, "result", data, ct).ConfigureAwait(false);
+            data = await action(ct).ConfigureAwait(false);
+            eventName = "result";
         }
-        catch (DaemonRequestException ex)
-        {
-            await WriteAsync(writer, writerGate, id, "error", ex.Message, ct).ConfigureAwait(false);
-        }
+        catch (DaemonRequestException ex) { data = ex.Message; }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
         {
-            await WriteAsync(writer, writerGate, id, "error", $"Invalid request: {ex.Message}", ct).ConfigureAwait(false);
+            data = $"Invalid request: {ex.Message}";
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            await WriteAsync(writer, writerGate, id, "error", ex.Message, ct).ConfigureAwait(false);
+            data = ex.Message;
         }
         finally
         {
             if (exclusive) _adminGate.Release();
         }
+
+        ct.ThrowIfCancellationRequested();
+        var response = CreateResponse(id, eventName, data);
+        if (eventName == "result") await writer.SendReplyAsync(response, id, ct).ConfigureAwait(false);
+        else await writer.SendAsync(response, ct).ConfigureAwait(false);
     }
 
     private static string? TryGetString(JsonObject obj, string key) =>
@@ -2283,30 +2353,26 @@ public sealed partial class DaemonServer : IAsyncDisposable
     private static JsonObject Params(JsonObject request) =>
         request["params"] as JsonObject ?? new JsonObject();
 
-    private static async Task WriteAsync(
-        StreamWriter writer,
-        SemaphoreSlim writerGate,
+    private static Task WriteAsync(
+        ConnectionOutput writer,
         long id,
         string eventName,
         string data,
         CancellationToken ct,
         string? sessionId = null,
-        JsonObject? details = null)
+        JsonObject? details = null) =>
+        writer.SendAsync(CreateResponse(id, eventName, data, sessionId, details), ct);
+
+    private static byte[] CreateBusyResponse(long id) => CreateResponse(id, "error", "Daemon is busy. Retry shortly.",
+        details: new JsonObject { ["code"] = "busy", ["retryable"] = true });
+
+    private static byte[] CreateResponse(long id, string eventName, string data,
+        string? sessionId = null, JsonObject? details = null)
     {
         var payload = new JsonObject { ["id"] = id, ["event"] = eventName, ["data"] = data };
         if (!string.IsNullOrWhiteSpace(sessionId)) payload["sessionId"] = sessionId;
-        // A broadcast can reuse details across clients and subsequent state updates.
-        // Each payload must own its own copy of the JSON nodes.
         if (details is not null) payload["details"] = details.DeepClone();
-        await writerGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await writer.WriteLineAsync(payload.ToJsonString().AsMemory(), ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            writerGate.Release();
-        }
+        return Encoding.UTF8.GetBytes(payload.ToJsonString() + "\n");
     }
 
     private static async Task ObserveAsync(Task task)
@@ -2314,8 +2380,6 @@ public sealed partial class DaemonServer : IAsyncDisposable
         try { await task.ConfigureAwait(false); }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
     }
-
-    private sealed record ClientSink(StreamWriter Writer, SemaphoreSlim WriterGate);
 
     private static bool SessionBelongsTo(AgentSession session, WorkspaceInfo workspace) =>
         workspace.IsGlobal

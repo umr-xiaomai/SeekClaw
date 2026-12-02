@@ -51,7 +51,10 @@ function positionMoreMenu(): void {
   const rect = moreTrigger.value.getBoundingClientRect()
   const edge = 8
   const gap = 6
-  const width = Math.min(232, window.innerWidth - edge * 2)
+  const chat = props.browserOpen ? toolbar.value?.closest('.workspace-main')?.getBoundingClientRect() : undefined
+  const leftEdge = Math.max(edge, chat ? chat.left + edge : edge)
+  const rightEdge = Math.min(window.innerWidth - edge, chat ? chat.right - edge : window.innerWidth - edge)
+  const width = Math.min(232, Math.max(0, rightEdge - leftEdge))
   const height = Math.min(popup.value.scrollHeight, window.innerHeight - edge * 2)
   const below = window.innerHeight - rect.bottom - gap - edge
   const above = rect.top - gap - edge
@@ -59,7 +62,7 @@ function positionMoreMenu(): void {
   const top = placeAbove ? rect.top - gap - height : rect.bottom + gap
   moreMenuStyle.value = {
     width: `${width}px`,
-    left: `${Math.max(edge, Math.min(rect.right - width, window.innerWidth - width - edge))}px`,
+    left: `${Math.max(leftEdge, Math.min(rect.right - width, rightEdge - width))}px`,
     top: `${Math.max(edge, Math.min(top, window.innerHeight - height - edge))}px`,
     maxHeight: `${window.innerHeight - edge * 2}px`
   }
@@ -76,12 +79,15 @@ function hidePopup(restoreFocus = false): void {
 }
 
 async function showPopup(kind: Popup, focusLast = false): Promise<void> {
+  if (kind === 'more') moreMenuStyle.value = { visibility: 'hidden' }
   openPopup.value = kind
   await nextTick()
   if (openPopup.value !== kind) return
   if (kind === 'search') searchInput.value?.focus({ preventScroll: true })
   else {
     positionMoreMenu()
+    await nextTick()
+    if (openPopup.value !== kind) return
     const items = menuItems()
     items[focusLast ? items.length - 1 : 0]?.focus({ preventScroll: true })
   }

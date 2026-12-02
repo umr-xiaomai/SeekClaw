@@ -69,7 +69,10 @@ vi.mock('./daemon-client.js', async () => {
     disconnect = fixture.disconnect
   } }
 })
-vi.mock('./conversation-browser.js', () => ({ ConversationBrowser: class { dispose() {} } }))
+vi.mock('./conversation-browser.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./conversation-browser.js')>(),
+  ConversationBrowser: class { dispose() {} }
+}))
 vi.mock('./web-server.js', () => ({
   isMutatingDaemonMethod: () => false,
   LanWebServer: class {

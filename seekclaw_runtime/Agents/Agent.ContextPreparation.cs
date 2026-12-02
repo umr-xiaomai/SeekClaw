@@ -33,7 +33,8 @@ public sealed partial class Agent
         IReadOnlySet<ChatMessage>? turnInstructions = null, ContextCompactionTurn? turn = null)
     {
         var covered = session.ContextCheckpoint?.CoveredMessageCount ?? 0;
-        var protectedStart = FindProtectedTranscriptStart(session.Messages, turn?.LiveStartIndex, turn?.RecentStartIndex);
+        var liveStart = turn?.LiveStartIndex;
+        var protectedStart = FindProtectedTranscriptStart(session.Messages, liveStart, turn?.RecentStartIndex);
         var messages = new List<ChatMessage>();
         var indices = new List<int?>();
         if (session.ContextCheckpoint is { } checkpoint)
@@ -44,11 +45,16 @@ public sealed partial class Agent
         for (var index = 0; index < session.Messages.Count; index++)
         {
             var message = session.Messages[index];
+            // The synthetic assistant and its orphaned results are transcript-only.
+            if (message.ToolBatchId?.StartsWith(UltraToolBatchPrefix, StringComparison.Ordinal) == true) continue;
+            if (message.Role == ChatRole.User && !message.StartsTurn
+                && message.Text.StartsWith(UltraFindingsPrefix, StringComparison.Ordinal)
+                && turnInstructions?.Contains(message) != true) continue;
             if (index < covered && index < protectedStart && turnInstructions?.Contains(message) != true) continue;
-            messages.Add(message);
+            messages.Add(includeImages && index >= (liveStart ?? 0) ? message : StripMessageImages(message));
             indices.Add(index);
         }
-        return RepairProjectedToolExchanges(includeImages ? messages : WithoutImages(messages), indices);
+        return RepairProjectedToolExchanges(messages, indices);
     }
 
     /// <summary>

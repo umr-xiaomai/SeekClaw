@@ -168,8 +168,8 @@
 }
 
 .composer-region .composer-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  display: flex;
+  flex-wrap: nowrap;
   gap: 4px;
   margin-top: 0;
 }
@@ -179,9 +179,27 @@
   gap: 3px;
 }
 
+.composer-region .composer-toolbar-left {
+  max-width: 100%;
+}
+
 .composer-region .composer-toolbar-right {
-  width: max-content;
-  max-width: min(100%, calc(27cqi + 76px));
+  justify-content: flex-end;
+}
+
+.composer-toolbar-acp .composer-toolbar-right {
+  flex-wrap: wrap;
+}
+
+.composer-toolbar .acp-mode-menu,
+.composer-toolbar .acp-reasoning-menu {
+  flex: none;
+}
+
+.composer-toolbar .acp-model-menu {
+  /* Fit the model label into the available space before wrapping fixed controls. */
+  flex: 1 1 0;
+  min-width: 42px;
 }
 
 .composer-region .composer-toolbar-context {
@@ -351,13 +369,25 @@
   }
 }
 
+@container chat-composer (max-width: 335px) {
+  .composer-region .composer-toolbar-acp {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
 @container chat-composer (max-width: 235px) {
   .composer-region .composer-toolbar {
-    grid-template-columns: minmax(0, 1fr);
+    flex-direction: column;
+    align-items: flex-start;
   }
 
   .composer-region .composer-toolbar-right {
-    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .composer-region .composer-toolbar-right .model-reasoning-wrap {
+    flex: 1 1 78px;
   }
 }
 

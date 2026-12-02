@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowUpRight, Check, ChevronRight, Circle, CircleAlert, CircleDot, FileOutput, FileText, Image, ListChecks, PanelTop, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
+import { ArrowUpRight, Camera, Check, ChevronRight, Circle, CircleAlert, CircleDot, FileOutput, FileText, Image, ListChecks, PanelTop, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { createToolDiffPreview, type ToolDiffPreview } from '../conversation-diffs'
 import { subAgentsFromTool } from '../subagent-activity'
@@ -26,7 +26,7 @@ const isExpanded = computed(() => props.expanded ?? localExpanded.value)
 const state = computed(() => toolDisplayState(props.tool))
 const kind = computed(() => toolKind(props.tool))
 const subAgents = computed(() => subAgentsFromTool(props.tool))
-const icons = { shell: SquareTerminal, edit: Pencil, read: FileText, search: Search, image: Image, browser: PanelTop, plan: ListChecks, mcp: Plug, artifact: FileOutput, other: Wrench }
+const icons = { shell: SquareTerminal, edit: Pencil, read: FileText, search: Search, image: Image, capture: Camera, browser: PanelTop, plan: ListChecks, mcp: Plug, artifact: FileOutput, other: Wrench }
 const isWaiting = computed(() => props.awaitingApproval && state.value === 'running')
 const icon = computed(() => {
   if (isWaiting.value) return ShieldAlert

@@ -1,10 +1,16 @@
 /// <reference types="node" />
-import { createSSRApp, h } from 'vue'
+import { createSSRApp, h, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import type { DaemonMessage } from '../../../shared/ipc'
+import { hydrateMessages } from '../app-helpers'
+import { createDaemonEventHandler } from '../daemon-event-handler'
+import { conversationSubAgentEmblemIndices, groupSubAgentRuns, SUBAGENT_PARALLEL_WINDOW_MS } from '../subagent-groups'
+import { subAgentEmblem } from '../subagent-emblems'
+import { attachSubAgentHistory } from '../subagent-history'
 import { applySubAgentEvent } from '../subagent-activity'
 import { collectTurnDiff } from '../conversation-diffs'
-import type { ChatMessage, SubAgentActivity, SubAgentLifecycleEvent } from '../types'
+import type { ChatMessage, SubAgentActivity, SubAgentLifecycleEvent, ThreadItem } from '../types'
 import { buildConversationProjection, projectConversationTurns, type ConversationProcessItem } from '../conversation-process'
 import ConversationProcess from './ConversationProcess.vue'
 
@@ -17,6 +23,262 @@ function items(): ConversationProcessItem[] {
     { message: { id: 'answer-1', role: 'assistant', content: '项目检查结果已准备好', state: 'streaming', createdAt: 0 }, widgets: [], showFooter: true }
   ]
 }
+
+const diagram = { id: 'diagram', name: 'diagram.png', mediaType: 'image/png', data: 'aGVsbG8=', sizeBytes: 5 }
+
+const waveTime = 1_700_000_000_000
+const wavePrompt: ChatMessage = { id: 'wave-user', role: 'user', content: '检查项目', createdAt: waveTime }
+
+function dispatch(id: string, startedAt?: number, batchId?: string, finishedAt?: number): ChatMessage {
+  return {
+    id: `step-${id}`, role: 'assistant', content: '', createdAt: startedAt ?? 0,
+    tools: [{ id, name: 'invoke_subagent', startedAt, finishedAt, batchId,
+      input: JSON.stringify({ task: id }), state: finishedAt === undefined ? 'running' : 'done' }]
+  }
+}
+
+function executionGroups(html: string): number {
+  return [...html.matchAll(/class="subagent-execution-group"/g)].length
+}
+
+function renderWave(messages: ChatMessage[], running = false, subAgentDisclosures?: ReadonlyMap<string, boolean>): Promise<string> {
+  const { turns: [turn] } = buildConversationProjection([wavePrompt, ...messages], { running, assistantId: messages.at(-1)?.id })
+  return renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+    turn: turn!, expanded: true, assistantId: messages.at(-1)?.id, subAgentDisclosures,
+    emblemIndices: conversationSubAgentEmblemIndices(messages)
+  }) }))
+}
+
+describe('parallel delegation timeline', () => {
+  it('merges adjacent dispatches across messages and ids inside the timing window', async () => {
+    const first = dispatch('first', waveTime, 'first-batch')
+    const second = dispatch('second', waveTime + SUBAGENT_PARALLEL_WINDOW_MS, 'second-batch')
+    expect(executionGroups(await renderWave([first, second]))).toBe(1)
+    expect(groupSubAgentRuns([first, second])[0]).toMatchObject({ id: 'tool:first', messageId: first.id, toolId: 'first' })
+    second.tools![0]!.startedAt!++
+    expect(executionGroups(await renderWave([first, second]))).toBe(2)
+    first.tools![0]!.state = 'done'
+    first.tools![0]!.finishedAt = waveTime + 8_000
+    expect(executionGroups(await renderWave([first, second]))).toBe(1)
+  })
+
+  it('keeps explicit provider batches together even when starts wait for separate approval', async () => {
+    const first = dispatch('fast', waveTime, 'same-provider-batch', waveTime + 5)
+    const second = dispatch('approved-later', waveTime + 10_000, 'same-provider-batch')
+    expect(executionGroups(await renderWave([first, second]))).toBe(1)
+    second.tools![0]!.batchId = 'new-provider-batch'
+    second.tools![0]!.startedAt = waveTime + 10
+    expect(executionGroups(await renderWave([first, second]))).toBe(2)
+  })
+
+  it('keeps calls dispatched together when the second child waits for approval', async () => {
+    const batchId = 'approval-batch'
+    const message = dispatch('first-approved', waveTime, batchId, waveTime + 125)
+    message.tools!.push(dispatch('second-approved', waveTime + 20, batchId).tools![0]!)
+    applySubAgentEvent([message], { id: 1, event: 'subagent_start', data: 'First task', details: {
+      subAgentId: 'first-task', sourceToolId: 'first-approved', batchId, startedAt: waveTime + 10
+    } }, message)
+    applySubAgentEvent([message], { id: 1, event: 'subagent_done', data: 'Done', details: {
+      subAgentId: 'first-task', sourceToolId: 'first-approved', batchId, success: true, finishedAt: waveTime + 120
+    } }, message)
+    applySubAgentEvent([message], { id: 1, event: 'subagent_start', data: 'Second task', details: {
+      subAgentId: 'second-task', sourceToolId: 'second-approved', batchId, startedAt: waveTime + 10_000
+    } }, message)
+
+    expect(executionGroups(await renderWave([message], true))).toBe(1)
+    expect(groupSubAgentRuns([message])).toMatchObject([{ agents: [{ id: 'first-task' }, { id: 'second-task' }] }])
+  })
+
+  it.each([
+    { content: '开始下一阶段' },
+    { thinking: '核对主任务' },
+    { tools: [{ id: 'read-between', name: 'read_file', state: 'done' as const }] }
+  ])('splits at main-agent work within a turn even with one provider id (%j)', async (phase) => {
+    const first = dispatch('parallel-a', waveTime, 'provider-batch')
+    const main: ChatMessage = { id: 'phase', role: 'assistant', content: '', createdAt: waveTime + 1, ...phase }
+    const second = dispatch('parallel-b', waveTime + 2, 'provider-batch')
+    expect(executionGroups(await renderWave([first, main, second]))).toBe(2)
+  })
+
+  it('groups overlapping invokes around a main read and starts a new group after both settle', async () => {
+    const batchId = 'interleaved-batch'
+    const message = dispatch('first-child', waveTime, batchId)
+    const first = message.tools![0]!
+    const second = dispatch('second-child', waveTime + 20, batchId).tools![0]!
+    message.tools!.push({ id: 'main-read', name: 'read_file', filePath: '/src/main-only.ts', state: 'done',
+      batchId, startedAt: waveTime + 5, finishedAt: waveTime + 10 }, second)
+
+    const html = await renderWave([message], true)
+    expect(executionGroups(html)).toBe(1)
+    expect(groupSubAgentRuns([message])).toMatchObject([{ toolId: first.id, agents: [
+      { task: 'first-child' }, { task: 'second-child' }
+    ] }])
+    const steps = html.split(/<div class="process-step"[^>]*>/).slice(1)
+    expect(steps).toHaveLength(2)
+    expect(steps[0]).toContain('2 个智能体')
+    expect(steps[0]).not.toContain('/src/main-only.ts')
+    expect(steps[1]).toContain('/src/main-only.ts')
+
+    Object.assign(first, { state: 'done', finishedAt: waveTime + 40 })
+    Object.assign(second, { state: 'done', finishedAt: waveTime + 60 })
+    expect(executionGroups(await renderWave([message]))).toBe(1)
+    const later = dispatch('later-child', waveTime + 90, batchId).tools![0]!
+    message.tools!.push(later)
+    expect(groupSubAgentRuns([message])).toMatchObject([
+      { toolId: first.id, agents: [{ task: 'first-child' }, { task: 'second-child' }] },
+      { toolId: later.id, agents: [{ task: 'later-child' }] }
+    ])
+  })
+
+  it('keeps an ordered command between two groups in the same assistant tool batch', async () => {
+    const batchId = 'serial-batch'
+    const message = dispatch('before-command', waveTime, batchId, waveTime + 10)
+    message.tools!.push({ id: 'serial-command', name: 'exec_command', input: '{"cmd":"pnpm serial-step"}', state: 'done',
+      batchId, startedAt: waveTime + 10, finishedAt: waveTime + 10 },
+      dispatch('after-command', waveTime + 10, batchId).tools![0]!)
+
+    const html = await renderWave([message], true)
+    expect(executionGroups(html)).toBe(2)
+    const steps = html.split(/<div class="process-step"[^>]*>/).slice(1)
+    expect(steps).toHaveLength(3)
+    expect(steps[0]).toContain('class="subagent-execution-group"')
+    expect(steps[1]).toContain('pnpm serial-step')
+    expect(steps[2]).toContain('class="subagent-execution-group"')
+  })
+
+  it.each([
+    { tool: 'read_file', firstSaved: 100, mainSaved: 101, secondStarted: 20, groups: 1 },
+    { tool: 'exec_command', firstSaved: 40, mainSaved: 50, secondStarted: 60, groups: 2 }
+  ])('groups restored children across $tool only when their runs overlapped', async ({ tool, firstSaved, mainSaved, secondStarted, groups }) => {
+    const saved: Parameters<typeof attachSubAgentHistory>[1] = {
+      id: 'saved-interleaved', createdAt: '2025-01-01', updatedAt: '2025-01-01', messages: [
+        { role: 'assistant', text: '', timestamp: waveTime, toolBatchId: 'saved-batch', toolCalls: [
+          { id: 'first', name: 'invoke_subagent' }, { id: 'main', name: tool }, { id: 'second', name: 'invoke_subagent' }
+        ] },
+        { role: 'tool', text: 'first completed', toolCallId: 'first', timestamp: waveTime + firstSaved },
+        { role: 'tool', text: 'main completed', toolCallId: 'main', timestamp: waveTime + mainSaved },
+        { role: 'tool', text: 'second completed', toolCallId: 'second', timestamp: waveTime + 102 }
+      ],
+      subAgentTasks: [
+        { id: 'first-task', sourceToolId: 'first', status: 'completed', startedAt: waveTime + 5, updatedAt: waveTime + 38 },
+        { id: 'second-task', sourceToolId: 'second', status: 'completed', startedAt: waveTime + secondStarted, updatedAt: waveTime + 98 }
+      ]
+    }
+    const messages = hydrateMessages(saved)
+    expect(executionGroups(await renderWave(messages))).toBe(2)
+    const thread: ThreadItem = { id: 'thread', title: 'Restored batch', updatedAt: waveTime, sessionId: saved.id, messages }
+    attachSubAgentHistory(thread, saved, {}, async () => ({ data: '[]' }))
+
+    expect(executionGroups(await renderWave(messages))).toBe(groups)
+    if (groups === 1) {
+      expect(groupSubAgentRuns(messages)).toMatchObject([{ toolId: 'first', agents: [
+        { id: 'first-task' }, { id: 'second-task' }
+      ] }])
+    }
+  })
+
+  it('uses lifecycle chronology when legacy timestamps are missing or invalid', async () => {
+    const a: SubAgentActivity = { id: 'legacy-a', role: 'researcher', status: 'running' }
+    const b: SubAgentActivity = { id: 'legacy-b', role: 'tester', status: 'running' }
+    const first: ChatMessage = { id: 'legacy-first', role: 'assistant', content: '', createdAt: NaN,
+      subAgentEvents: [{ id: 'a-start', kind: 'started', agentId: a.id, agent: a, contentOffset: 0, createdAt: NaN }] }
+    const second: ChatMessage = { id: 'legacy-second', role: 'assistant', content: '', createdAt: 0,
+      subAgentEvents: [{ id: 'b-start', kind: 'started', agentId: b.id, agent: b, contentOffset: 0, createdAt: 0 }] }
+    expect(executionGroups(await renderWave([first, second]))).toBe(1)
+    first.subAgentEvents!.push({ id: 'a-done', kind: 'completed', agentId: a.id,
+      agent: { ...a, status: 'completed' }, contentOffset: 0, createdAt: NaN })
+    expect(executionGroups(await renderWave([first, second]))).toBe(2)
+  })
+
+  it('renders main tools below a running group and keeps nested child tool rows inside it', async () => {
+    const authored = dispatch('authored', waveTime, 'provider')
+    const synthetic = dispatch('top-up', waveTime + 30, 'internal:ultra:provider')
+    const transcript = [wavePrompt, authored, synthetic]
+    applySubAgentEvent(transcript, { id: 1, event: 'subagent_start', data: 'Authored task', details: {
+      subAgentId: 'author-child', sourceToolId: 'authored', batchId: 'provider', startedAt: waveTime
+    } }, authored)
+    applySubAgentEvent(transcript, { id: 1, event: 'subagent_start', data: 'Synthetic task', details: {
+      subAgentId: 'top-up-child', sourceToolId: 'top-up', batchId: 'internal:ultra:provider', startedAt: waveTime + 30
+    } }, synthetic)
+    authored.subAgents![0]!.steps = [{ id: 'child-read', name: 'read_file', filePath: '/nested/child-only.ts', state: 'done' }]
+    const main: ChatMessage = { id: 'main-tools', role: 'assistant', content: '', createdAt: waveTime + 40,
+      tools: [{ id: 'main-shell', name: 'exec_command', input: '{"cmd":"pnpm main-only"}', state: 'running' }] }
+    const messages = [authored, synthetic, main]
+    const collapsed = await renderWave(messages, true)
+    expect(executionGroups(collapsed)).toBe(1)
+    expect(collapsed).toContain('正在工作')
+    expect(collapsed).toContain('pnpm main-only')
+    expect(collapsed).not.toContain('/nested/child-only.ts')
+
+    const groupId = groupSubAgentRuns(messages)[0]!.id
+    const html = await renderWave(messages, true, new Map([[groupId, true], [`${groupId}:agent:author-child:authored`, true]]))
+    const steps = html.split(/<div class="process-step"[^>]*>/).slice(1)
+    expect(steps).toHaveLength(2)
+    expect(steps[0]).toContain('class="subagent-execution-group"')
+    expect(steps[0]).toContain('/nested/child-only.ts')
+    expect(steps[1]).toContain('pnpm main-only')
+    expect(html).not.toContain('data-subagent-event-id=')
+  })
+
+  it('pairs the exact Ultra suffix across main tools in hydration and preserves the live anchor', async () => {
+    const authored = dispatch('provider-call', waveTime)
+    const initial = groupSubAgentRuns([authored])[0]!
+    const topUp = dispatch('ultra-call', waveTime + 100, 'internal:ultra:provider')
+    authored.tools![0]!.batchId = 'provider'
+    const live = [wavePrompt, authored, topUp]
+    applySubAgentEvent(live, { id: 1, event: 'subagent_start', data: 'Authored task', details: {
+      subAgentId: 'author-child', sourceToolId: 'provider-call', batchId: 'provider', startedAt: waveTime
+    } }, authored)
+    applySubAgentEvent(live, { id: 1, event: 'subagent_start', data: 'Synthetic task', details: {
+      subAgentId: 'ultra-child', sourceToolId: 'ultra-call', batchId: 'internal:ultra:provider', startedAt: waveTime + 100
+    } }, topUp)
+    expect(groupSubAgentRuns([authored, topUp])[0]?.id).toBe(initial.id)
+    for (const [message, id, toolId] of [[authored, 'author-child', 'provider-call'], [topUp, 'ultra-child', 'ultra-call']] as const) {
+      applySubAgentEvent(live, { id: 1, event: 'subagent_done', data: 'Done', details: {
+        subAgentId: id, sourceToolId: toolId, success: true, elapsedMs: 100
+      } }, message)
+    }
+    const saved: Parameters<typeof hydrateMessages>[0] = {
+      id: 'saved', createdAt: '2025-01-01', updatedAt: '2025-01-01', messages: [
+        { role: 'user', text: wavePrompt.content },
+        { role: 'assistant', text: '', timestamp: waveTime, toolBatchId: 'provider', toolCalls: [
+          { id: 'provider-call', name: 'invoke_subagent' }, { id: 'main-command', name: 'exec_command' }
+        ] },
+        { role: 'tool', text: 'author done', toolCallId: 'provider-call', timestamp: waveTime + 100 },
+        { role: 'tool', text: 'command done', toolCallId: 'main-command', timestamp: waveTime + 8_000 },
+        { role: 'assistant', text: '', timestamp: waveTime + 8_001, toolBatchId: 'internal:ultra:provider',
+          toolCalls: [{ id: 'ultra-call', name: 'invoke_subagent' }] },
+        { role: 'tool', text: 'top-up done', toolCallId: 'ultra-call', timestamp: waveTime + 200 }
+      ]
+    }
+    expect(executionGroups(await renderWave(hydrateMessages(saved).slice(1)))).toBe(1)
+    const restored = hydrateMessages(saved, live).slice(1)
+    expect(groupSubAgentRuns(restored)).toMatchObject([{ id: initial.id, messageId: authored.id, agents: [
+      { id: 'author-child', sourceToolId: 'provider-call', status: 'completed' },
+      { id: 'ultra-child', sourceToolId: 'ultra-call', status: 'completed' }
+    ] }])
+    const html = await renderWave(restored)
+    expect(executionGroups(html)).toBe(1)
+    expect(html.indexOf('2 个智能体 已完成')).toBeLessThan(html.indexOf('运行了 1 条命令'))
+    saved.messages[4]!.toolBatchId = 'internal:ultra:fresh-direct-batch'
+    expect(executionGroups(await renderWave(hydrateMessages(saved).slice(1)))).toBe(2)
+  })
+
+  it('keeps persistent children across turns and aliases a resolved placeholder without moving a later emblem', () => {
+    const first = dispatch('provisional', waveTime)
+    const second = dispatch('later-call', waveTime + 20)
+    second.subAgents = [{ id: 'later-child', role: 'tester', status: 'running', live: true, sourceToolId: 'later-call' }]
+    const initial = conversationSubAgentEmblemIndices([first, second])
+    first.subAgents = [{ id: 'resolved-child', role: 'researcher', status: 'completed', sourceToolId: 'provisional' }]
+    const resumed = dispatch('resume-call', waveTime + 5_000)
+    resumed.subAgents = [{ ...first.subAgents[0]!, runId: 'resumed-run', sourceToolId: 'resume-call' }]
+    const updated = conversationSubAgentEmblemIndices([first, second, wavePrompt, resumed])
+    expect(updated.get('resolved-child')).toBe(initial.get('tool:provisional'))
+    expect(updated.get('tool:provisional')).toBe(updated.get('resolved-child'))
+    expect(updated.get('tool:resume-call')).toBe(updated.get('resolved-child'))
+    expect(subAgentEmblem('later-child', updated)).toEqual(subAgentEmblem('later-child', initial))
+  })
+})
 
 describe('conversation process presentation', () => {
   it('shows intermediate work live while running and collapses into 已完成工作 用时 after completion', async () => {
@@ -60,6 +322,7 @@ describe('conversation process presentation', () => {
     expect(collapsedHtml).not.toContain('个步骤')
     expect(collapsedHtml).not.toContain('只在展开时挂载的详细工作记录')
     expect(collapsedHtml).not.toContain('process-history')
+    expect(executionGroups(collapsedHtml)).toBe(0)
     expect(collapsedHtml).toContain('项目检查结果已准备好')
     // Finished reasoning remains inspectable inside the existing disclosure.
     expect(collapsedHtml).not.toContain('已完成思考')
@@ -67,12 +330,80 @@ describe('conversation process presentation', () => {
     const expandedHtml = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn, expanded: true }) }))
     expect(expandedHtml).toContain('process-history')
     expect(expandedHtml).toContain('只在展开时挂载的详细工作记录')
-    expect(expandedHtml.match(/<details class="tool-group"/g)).toHaveLength(1)
+    expect(expandedHtml.match(/<details class="tool-group"/g)).toHaveLength(2)
+    expect(expandedHtml).toContain('思考记录')
     expect(expandedHtml).not.toContain('已完成思考')
     expect(expandedHtml).not.toContain('先排查入口文件')
     expect(expandedHtml).not.toContain('汇总检查结果')
     expect(expandedHtml).not.toContain('/src/app.ts')
   })
+
+  it('nests a subagent-only batch after the main turn finishes and preserves its drill-down', async () => {
+    const child: SubAgentActivity = { id: 'child-only', role: 'tester', status: 'running', live: true,
+      steps: [{ id: 'child-read', name: 'read_file', filePath: '/nested/child-only.ts', state: 'done' }] }
+    const work: ChatMessage = { id: 'delegation-only', role: 'assistant', content: '', createdAt: waveTime + 1000,
+      subAgents: [child] }
+    const answer: ChatMessage = { id: 'answer', role: 'assistant', content: '检查结果已整理。', createdAt: waveTime + 2000 }
+    const render = (running: boolean, expanded?: boolean, subAgentDisclosures?: ReadonlyMap<string, boolean>) => {
+      const { turns: [turn] } = buildConversationProjection([wavePrompt, work, answer], { running, assistantId: answer.id })
+      return renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+        turn: turn!, assistantId: answer.id, expanded, subAgentDisclosures
+      }) }))
+    }
+
+    const live = await render(true)
+    expect(executionGroups(live)).toBe(1)
+    expect(live).toContain('正在工作')
+    child.status = 'completed'
+    child.live = false
+    const childFinished = await render(true)
+    expect(executionGroups(childFinished)).toBe(1)
+    expect(childFinished).toContain('1 个智能体 已完成')
+    expect(childFinished).not.toContain('process-title')
+
+    const collapsed = await render(false)
+    expect(collapsed).toMatch(/class="process-title"[^>]*>已完成工作/)
+    expect(executionGroups(collapsed)).toBe(0)
+    expect(collapsed.indexOf('检查结果已整理。')).toBeGreaterThan(collapsed.indexOf('</details>'))
+
+    const expanded = await render(false, true)
+    expect(executionGroups(expanded)).toBe(1)
+    expect(expanded).toContain('1 个智能体 已完成')
+    expect(expanded).not.toContain('data-agent-id="child-only"')
+    const batchPosition = expanded.indexOf('class="subagent-execution-group"')
+    expect(batchPosition).toBeGreaterThan(expanded.indexOf('process-history'))
+    expect(batchPosition).toBeLessThan(expanded.indexOf('</details>'))
+
+    const groupId = groupSubAgentRuns([work])[0]!.id
+    const inspected = await render(false, true, new Map([[groupId, true], [`${groupId}:agent:${child.id}`, true]]))
+    const workDetails = inspected.split('<div class="turn-response-host"')[0]!
+    expect(workDetails).toContain('data-agent-id="child-only"')
+    expect(workDetails).toContain('/nested/child-only.ts')
+  })
+
+  it.each([['failed', '失败'], ['cancelled', '取消'], ['interrupted', '中断']] as const)(
+    'nests %s subagent results from saved history and preserves their status', async (status, label) => {
+      const final = status === 'failed' ? '检查未能完成。' : ''
+      const messages = hydrateMessages({ id: 'saved', createdAt: '2025-01-01', updatedAt: '2025-01-01', messages: [
+        { role: 'user', text: wavePrompt.content },
+        { role: 'assistant', text: '', toolCalls: [{ id: 'delegation', name: 'invoke_subagent' }] },
+        { role: 'tool', text: JSON.stringify({ id: 'saved-child', role: 'tester', status }), toolCallId: 'delegation' },
+        ...(final ? [{ role: 'assistant' as const, text: final }] : [])
+      ] })
+      const { turns: [turn] } = buildConversationProjection(messages)
+      const render = (expanded: boolean) => renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: turn!, expanded }) }))
+      const collapsed = await render(false)
+      expect(collapsed).toMatch(/class="process-title"[^>]*>已完成工作/)
+      expect(executionGroups(collapsed)).toBe(0)
+      if (final) expect(collapsed.indexOf(final)).toBeGreaterThan(collapsed.indexOf('class="turn-response-host"'))
+      else expect(collapsed).not.toContain('turn-response-host')
+
+      const expanded = await render(true)
+      expect(executionGroups(expanded)).toBe(1)
+      expect(expanded).toContain(`1 个智能体 已完成（1 个${label}）`)
+      expect(expanded).not.toContain('正在工作')
+    }
+  )
 
   it('restores progress and one collapsed action summary per work segment when reopening a saved turn', async () => {
     const { turns: [turn] } = buildConversationProjection([
@@ -144,33 +475,116 @@ describe('conversation process presentation', () => {
     expect(preview?.files[0]?.edits[1]?.hunks[0]?.lines.map((line) => line.content)).toEqual(['first', 'second'])
   })
 
-  it('keeps repeat edits to the same file in separate rows around commentary', async () => {
-    const source = items()
-    const first = source[1]!
-    first.message.tools = [{
-      id: 'first-edit', name: 'edit_file', state: 'done', filePath: 'src\\app.ts',
-      diff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-oldContent\n+intermediateContent\n'
-    }]
-    source.splice(2, 0, {
-      ...first,
-      message: {
-        ...first.message, id: 'step-2', content: '继续完善实现',
-        tools: [{
-          id: 'second-edit', name: 'edit_file', state: 'done', filePath: 'src/app.ts',
-          diff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-intermediateContent\n+finalContent\n'
-        }]
-      }
-    })
-    const turn = projectConversationTurns(source, { running: true, assistantId: 'answer-1' })[0]!
-    const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, {
-      turn, assistantId: 'answer-1', activityDisclosures: new Set(['tool:first-edit', 'tool:second-edit'])
+  it('merges live repeat edits at the first edit across commentary and preserves exploration on either side', async () => {
+    const firstDiff = '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-originalVersion\n+intermediateVersion\n'
+    const lastDiff = '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-intermediateVersion\n+finalVersion\n'
+    const first: ChatMessage = {
+      id: 'first-step', role: 'assistant', content: '', createdAt: 1,
+      tools: [{ id: 'first-edit', name: 'edit_file', state: 'done', filePath: 'src\\app.ts', diff: firstDiff }]
+    }
+    const commentary: ChatMessage = {
+      id: 'commentary', role: 'assistant', content: '继续完善实现', createdAt: 2,
+      tools: [
+        { id: 'before', name: 'read_file', state: 'done', filePath: 'src/app.ts', output: 'beforeEditRead' },
+        { id: 'search', name: 'grep', state: 'done', input: '{"pattern":"SearchBetweenEdits"}' },
+        { id: 'repeat-edit', name: 'edit_file', state: 'running', filePath: 'e:/EXECUTION/src/./app.ts', diff: lastDiff },
+        { id: 'after', name: 'read_file', state: 'done', filePath: 'src/app.ts', output: 'afterEditRead' }
+      ]
+    }
+    const render = (approval = false) => {
+      const { turns: [turn] } = buildConversationProjection([wavePrompt, first, commentary], { running: true, assistantId: commentary.id })
+      return renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+        turn: turn!, assistantId: commentary.id, executionWorkspace: 'E:\\execution', workspace: 'E:\\project',
+        activityDisclosures: new Set(['tool:first-edit', 'tool:before', 'tool:after', 'activity:message:commentary']),
+        awaitingUser: approval, approvalCallIds: approval ? new Set(['repeat-edit']) : undefined
+      }) }))
+    }
+
+    const pending = await render(true)
+    expect(pending).toContain('等待批准')
+    expect(pending).toContain('is-waiting')
+    expect(pending).not.toContain('2 次编辑')
+    expect(pending).not.toContain('finalVersion')
+    expect(await render()).toContain('正在编辑')
+
+    commentary.tools![2]!.state = 'done'
+    const html = await render()
+    expect(html).not.toContain('等待批准')
+    expect(html).not.toContain('正在编辑')
+    expect(html.match(/新增 2 行，删除 2 行/g)).toHaveLength(1)
+    expect(html.match(/<details class="tool-call/g)).toHaveLength(4)
+    expect(html.match(/class="tool-exploration-attempt"/g)).toBeNull()
+    expect(html).toContain('2 次编辑')
+    expect(html).toContain('在右侧查看差异')
+    const order = ['originalVersion', 'finalVersion', '继续完善实现', 'beforeEditRead', 'SearchBetweenEdits', 'afterEditRead']
+    const positions = order.map(text => html.indexOf(text))
+    expect(positions[0]).toBeGreaterThan(-1)
+    expect(positions).toEqual([...new Set(positions)].sort((left, right) => left - right))
+  })
+
+  it('keeps a single expanded history edit with both diffs and retains failed, interrupted and different-file rows', async () => {
+    const messages: ChatMessage[] = [wavePrompt,
+      { id: 'initial', role: 'assistant', content: '', createdAt: 1, tools: [
+        { id: 'first', name: 'edit_file', state: 'done', input: '{"path":"./src/app.ts"}', diff: '@@ -1 +1 @@\n-beforeSavedEdit\n+firstSavedEdit\n' }
+      ] },
+      { id: 'followup', role: 'assistant', content: '继续更新和检查', createdAt: 2, tools: [
+        { id: 'second', name: 'edit_file', state: 'done', input: '{"path":"src/features/../app.ts"}', diff: '@@ -1 +1 @@\n-firstSavedEdit\n+lastSavedEdit\n' }
+      ] },
+      { id: 'checks', role: 'assistant', content: '检查其他文件', createdAt: 3, tools: [
+        { id: 'other', name: 'edit_file', state: 'done', filePath: 'tests/app.ts' },
+        { id: 'error', name: 'edit_file', state: 'error', filePath: 'src/app.ts', output: 'Permission denied' },
+        { id: 'stopped', name: 'edit_file', state: 'running', filePath: 'src/app.ts' }
+      ] },
+      { id: 'result', role: 'assistant', content: '检查结束。', createdAt: 4 }
+    ]
+    const { turns: [turn] } = buildConversationProjection(messages)
+    const render = (expanded: boolean) => renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+      turn: turn!, expanded, activityDisclosures: new Set([
+        `activity:${turn!.id}`, 'activity:message:followup', 'activity:message:checks', 'tool:first', 'tool:error'
+      ])
     }) }))
 
-    expect(html.match(/<details class="tool-call/g)).toHaveLength(2)
-    expect(html.match(/新增 1 行，删除 1 行/g)).toHaveLength(2)
-    const commentary = html.indexOf('继续完善实现')
-    expect(html.indexOf('oldContent')).toBeLessThan(commentary)
-    expect(html.indexOf('finalContent')).toBeGreaterThan(commentary)
+    const collapsed = await render(false)
+    expect(collapsed).toContain('已完成工作')
+    expect(collapsed).not.toContain('lastSavedEdit')
+    const expanded = await render(true)
+    expect(expanded).toContain('process-history')
+    expect(expanded.match(/<details class="tool-group"/g)).toHaveLength(2)
+    expect(expanded.match(/<details class="tool-call/g)).toHaveLength(4)
+    expect(expanded).toContain('2 次编辑')
+    expect(expanded).toContain('在右侧查看差异')
+    expect(expanded).toContain('beforeSavedEdit')
+    expect(expanded.indexOf('lastSavedEdit')).toBeLessThan(expanded.indexOf('继续更新和检查'))
+    expect(expanded).toContain('tests/app.ts')
+    expect(expanded).toContain('编辑失败')
+    expect(expanded).toContain('Permission denied')
+    expect(expanded).toContain('is-interrupted')
+    expect(messages[3]!.tools![2]!.state).toBe('running')
+  })
+
+  it('keeps child edits and edits to the same path in another turn in their own rows', async () => {
+    const mainEdit = (id: string) => ({ id, name: 'edit_file', state: 'done' as const, filePath: 'src/app.ts' })
+    const child: SubAgentActivity = { id: 'child-edit', role: 'tester', status: 'completed', live: false,
+      steps: [{ ...mainEdit('child-1'), addedLines: 3 }, { ...mainEdit('child-2'), addedLines: 4 }] }
+    const first: ChatMessage = { id: 'first', role: 'assistant', content: '', createdAt: 1, tools: [mainEdit('main-1')] }
+    const delegation: ChatMessage = { id: 'delegation', role: 'assistant', content: '', createdAt: 2, subAgents: [child] }
+    const repeat: ChatMessage = { id: 'repeat', role: 'assistant', content: '', createdAt: 3, tools: [mainEdit('main-2')] }
+    const nextPrompt: ChatMessage = { ...wavePrompt, id: 'next-user' }
+    const next: ChatMessage = { id: 'next', role: 'assistant', content: '', createdAt: 4, tools: [mainEdit('next-edit')] }
+    const { turns } = buildConversationProjection([wavePrompt, first, delegation, repeat, nextPrompt, next])
+    const groupId = groupSubAgentRuns([delegation])[0]!.id
+    const html = await renderToString(createSSRApp({ render: () => h('div', turns.map(turn => h(ConversationProcess, {
+      turn, expanded: true, activityDisclosures: new Set([`activity:${turn.id}`, 'tool:main-1', 'tool:next-edit']),
+      subAgentDisclosures: new Map([[groupId, true], [`${groupId}:agent:${child.id}`, true]])
+    }))) }))
+
+    const [firstTurn, secondTurn] = html.split('data-turn-id="turn:next-user"')
+    expect(firstTurn!.match(/<details class="tool-call/g)).toHaveLength(2)
+    expect(firstTurn).toContain('2 次编辑')
+    expect(firstTurn).toContain('新增 7 行，删除 0 行')
+    expect(secondTurn!.match(/<details class="tool-call/g)).toHaveLength(1)
+    expect(secondTurn).toContain('src/app.ts')
+    expect(secondTurn).not.toContain('次编辑')
   })
 
   it('restores the disclosure state supplied by the virtualized conversation', async () => {
@@ -209,7 +623,7 @@ describe('conversation process presentation', () => {
     const collapsed = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn }) }))
     expect(collapsed).not.toContain('data-subagent-event-id=')
     expect(collapsed).toContain('项目检查结果已准备好')
-    const expanded = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn, expanded: true, subAgentDisclosures: new Map([['message:step-1', true]]) }) }))
+    const expanded = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: finishedTurn, expanded: true, subAgentDisclosures: new Map([['message:step-1:child-1', true]]) }) }))
     expect(expanded.match(/data-agent-id="child-1"/g)).toHaveLength(1)
     expect(expanded).not.toContain('开始工作')
     expect(expanded).toContain('测试工程师')
@@ -248,7 +662,7 @@ describe('conversation process presentation', () => {
     expect(html).toContain('我来做个简单演示')
     expect(html).toContain('Demo explainer')
     expect(html).toContain('Demo scenario')
-    expect(html).toContain('2 个智能体 · 1 个运行中')
+    expect(html).toContain('正在工作（已完成 1/2）')
     expect(html).toContain('thinking-shimmer')
     expect(html).toContain('正在思考')
     expect(html.match(/thinking-shimmer/g)).toHaveLength(1)
@@ -290,6 +704,81 @@ describe('conversation process presentation', () => {
     expect(html).not.toContain('lucide-loader-circle')
     expect(html).not.toContain('response-placeholder')
     expect(html).not.toContain('process-live-timeline')
+  })
+
+  it.each(['thinking', 'text', 'tool'] as const)('waits on image uploads until the first %s output', async (output) => {
+    const thread: ThreadItem = {
+      id: 'thread', title: '核对原图', updatedAt: 0, running: true, sessionId: 'session', assistantId: 'a1',
+      messages: [
+        { id: 'u1', role: 'user', content: '', images: [diagram], createdAt: 0 },
+        { id: 'a1', role: 'assistant', content: '', thinking: '', thinkingActive: false, state: 'thinking', createdAt: 1 }
+      ]
+    }
+    const scrollToBottom = vi.fn().mockResolvedValue(undefined)
+    const handle = createDaemonEventHandler({
+      threads: ref([thread]), activeThreadId: ref(thread.id), projects: ref([]),
+      handleScheduleUpdated: vi.fn(), scrollToBottom, reloadThreadSession: vi.fn(),
+      rememberFinishedRequest: vi.fn(), isFinishedRequest: () => false, scheduleQueuedDrain: vi.fn(),
+      reloadBackgroundThreadIfIdle: vi.fn()
+    })
+    const emit = (event: DaemonMessage['event'], data = '', details?: DaemonMessage['details']) =>
+      handle({ id: 10, event, data, details, requestMethod: 'chat', sessionId: 'session' })
+    const render = () => {
+      const { turns: [turn], imageSources } = buildConversationProjection(thread.messages, thread)
+      return renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+        turn: turn!, assistantId: thread.assistantId, phase: thread.phase, imageSources
+      }) }))
+    }
+
+    const beforeEvents = await render()
+    expect(beforeEvents).toMatch(/class="thinking-shimmer"[^>]*>等待模型响应…/)
+    expect(beforeEvents).toContain('aria-label="预览 diagram.png"')
+    expect(beforeEvents).toContain('src="data:image/png;base64,aGVsbG8="')
+    emit('image_view', diagram.name, { imageId: diagram.id })
+    expect(thread.messages[1]).not.toHaveProperty('viewedImages')
+    expect(thread.requestId).toBeUndefined()
+    expect(scrollToBottom).not.toHaveBeenCalled()
+    emit('status', 'Thinking')
+    emit('model_start', 'test/model', { step: 2 })
+    emit('pong')
+    expect(thread.messages).toHaveLength(2)
+    expect(await render()).toBe(beforeEvents)
+
+    if (output === 'thinking') {
+      emit('thinking', '  ')
+      expect(await render()).toMatch(/class="thinking-shimmer"[^>]*>等待模型响应…/)
+      emit('thinking', '分析原图')
+      const thinking = await render()
+      expect(thinking).toMatch(/class="thinking-shimmer"[^>]*>正在思考/)
+      expect(thinking).not.toContain('等待模型响应…')
+      emit('thinking_done')
+      expect(await render()).not.toContain('process-tail-status')
+    }
+    if (output !== 'tool') {
+      emit('delta', '原图与项目一致。')
+      const response = await render()
+      expect(response).toContain('原图与项目一致。')
+      expect(response).not.toContain('process-tail-status')
+    } else {
+      emit('tool_start', 'capture_screen', { callId: 'capture' })
+      const running = await render()
+      expect(running).toContain('正在截图')
+      expect(running).not.toContain('process-tail-status')
+      emit('tool_done', 'capture_screen', { callId: 'capture', success: true })
+      const done = await render()
+      expect(done).toContain('已截图')
+      expect(done).not.toContain('process-tail-status')
+      emit('status', 'Thinking')
+      emit('model_start', 'test/model', { step: 3 })
+      const nextRequest = await render()
+      expect(thread.assistantId).not.toBe('a1')
+      expect(nextRequest).toContain('已截图')
+      expect(nextRequest).toMatch(/class="thinking-shimmer"[^>]*>等待模型响应…/)
+      emit('thinking', '## 核对截图\n分析截图内容')
+      const nextThinking = await render()
+      expect(nextThinking).toMatch(/class="thinking-shimmer"[^>]*>核对截图/)
+      expect(nextThinking).not.toContain('等待模型响应…')
+    }
   })
 
   it('keeps a single titled thinking status after progress while coalescing live tool steps across hidden reasoning', async () => {
@@ -563,21 +1052,49 @@ describe('conversation process presentation', () => {
     expect(html).toContain('正在准备编辑文件…')
   })
 
-  it('keeps context compaction and viewed images between the preceding tools and the next reply', async () => {
+  it('keeps context compaction between the preceding tools and the next reply', async () => {
     const messages: ChatMessage[] = [
       { id: 'user', role: 'user', content: '核对原图。', createdAt: 0 },
       { id: 'earlier', role: 'assistant', content: '先检查项目。', createdAt: 1,
         tools: [{ id: 'command', state: 'done', name: 'exec_command', input: '{"cmd":"Get-Location"}' }] },
       { id: 'reply', role: 'assistant', content: '原图与项目一致。', createdAt: 2, state: 'streaming',
-        contextCompacted: true, viewedImages: [{ id: 'one', name: 'one.png' }, { id: 'two', name: 'two.png' }] }
+        contextCompacted: true }
     ]
     const { turns: [turn] } = buildConversationProjection(messages, { running: true, assistantId: 'reply' })
     const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: turn! }) }))
-    const timeline = ['先检查项目。', 'Get-Location', '上下文已自动压缩', '已查看 2 张图像', '原图与项目一致。']
+    const timeline = ['先检查项目。', 'Get-Location', '上下文已自动压缩', '原图与项目一致。']
     const positions = timeline.map((text) => html.indexOf(text))
     expect(positions[0]).toBeGreaterThanOrEqual(0)
     positions.slice(1).forEach((position, index) => expect(position).toBeGreaterThan(positions[index]!))
-    expect(html.match(/已查看 2 张图像/g)).toHaveLength(1)
+  })
+
+  it('reopens uploads as attachments and keeps actual inspection and screenshot tool history', async () => {
+    const timestamp = new Date(waveTime).toISOString()
+    const messages = hydrateMessages({ id: 'saved', createdAt: timestamp, updatedAt: timestamp, messages: [
+      { role: 'user', text: '核对原图。', images: [diagram] },
+      { role: 'assistant', text: '', viewedImages: [{ id: diagram.id, name: diagram.name }] },
+      { role: 'assistant', text: '', toolCalls: [
+        { id: 'view', name: 'view_image', input: '{"path":"diagram.png"}' },
+        { id: 'capture', name: 'capture_screen' }
+      ] },
+      { role: 'tool', text: 'Inspection result', toolCallId: 'view', toolName: 'view_image', toolSuccess: true },
+      { role: 'tool', text: 'Screenshot result', toolCallId: 'capture', toolName: 'capture_screen', toolSuccess: true },
+      { role: 'assistant', text: '核对完成。' }
+    ] })
+    const { turns: [turn], imageSources } = buildConversationProjection(messages)
+    const activityDisclosures = new Set([`activity:${turn!.id}`, 'tool:view', 'tool:capture'])
+    const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+      turn: turn!, imageSources, expanded: true, activityDisclosures
+    }) }))
+    expect(messages[1]).not.toHaveProperty('viewedImages')
+    expect(html.match(/class="image-attachment"/g)).toHaveLength(1)
+    expect(html).toContain('aria-label="预览 diagram.png"')
+    expect(html).toContain('src="data:image/png;base64,aGVsbG8="')
+    expect(html).not.toMatch(/已查看\s+\d+\s+张图像/)
+    expect(html).not.toContain('等待模型响应…')
+    expect(html).toContain('已查看图像，已截图')
+    expect(html).toContain('Inspection result')
+    expect(html).toContain('Screenshot result')
   })
 
   it('renders context compaction as neutral system card and coalesces consecutive sub-agent launch steps', async () => {

@@ -13,35 +13,34 @@ public sealed partial class Agent
     {
         if (messages.All(message => message.Images is not { Count: > 0 }))
             return messages;
-        return messages
-            .Select(message => message.Images is not { Count: > 0 }
-                ? message
-                : new ChatMessage
-                {
-                    Role = message.Role,
-                    StartsTurn = message.StartsTurn,
-                    Text = message.Text,
-                    ModelRef = message.ModelRef,
-                    FinishReason = message.FinishReason,
-                    ErrorMessage = message.ErrorMessage,
-                    Thinking = message.Thinking,
-                    ThinkingSignature = message.ThinkingSignature,
-                    ViewedImages = message.ViewedImages,
-                    ContextCompacted = message.ContextCompacted,
-                    ToolCalls = message.ToolCalls,
-                    ToolBatchId = message.ToolBatchId,
-                    SubAgentRunId = message.SubAgentRunId,
-                    ToolCallId = message.ToolCallId,
-                    ToolName = message.ToolName,
-                    ToolSuccess = message.ToolSuccess,
-                    ToolDiff = message.ToolDiff,
-                    ToolFilePath = message.ToolFilePath,
-                    ToolContent = message.ToolContent, ToolStructuredContent = message.ToolStructuredContent, ToolMetadata = message.ToolMetadata,
-                    ToolWidgets = message.ToolWidgets,
-                    Timestamp = message.Timestamp,
-                })
-            .ToList();
+        return messages.Select(StripMessageImages).ToList();
     }
+
+    private static ChatMessage StripMessageImages(ChatMessage message) =>
+        message.Images is not { Count: > 0 } ? message : new ChatMessage
+        {
+            Role = message.Role,
+            StartsTurn = message.StartsTurn,
+            Text = message.Text,
+            ModelRef = message.ModelRef,
+            FinishReason = message.FinishReason,
+            ErrorMessage = message.ErrorMessage,
+            Thinking = message.Thinking,
+            ThinkingSignature = message.ThinkingSignature,
+            ViewedImages = message.ViewedImages,
+            ContextCompacted = message.ContextCompacted,
+            ToolCalls = message.ToolCalls,
+            ToolBatchId = message.ToolBatchId,
+            SubAgentRunId = message.SubAgentRunId,
+            ToolCallId = message.ToolCallId,
+            ToolName = message.ToolName,
+            ToolSuccess = message.ToolSuccess,
+            ToolDiff = message.ToolDiff,
+            ToolFilePath = message.ToolFilePath,
+            ToolContent = message.ToolContent, ToolStructuredContent = message.ToolStructuredContent, ToolMetadata = message.ToolMetadata,
+            ToolWidgets = message.ToolWidgets,
+            Timestamp = message.Timestamp,
+        };
 
     private static ContextCompactionSource RepairProjectedToolExchanges(IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<int?> transcriptIndices)

@@ -27,7 +27,7 @@ import ContextMenu from './ContextMenu.vue'
 import type { ContextMenuAnchor, ContextMenuEntry } from './context-menu'
 import logoUrl from '../../../../resources/logo.png?url'
 import type { ProjectItem, ThreadItem } from '../types'
-import { displaySessionTitle } from '../session-title'
+import { showsSessionTitleSkeleton as showsTitleSkeleton } from '../session-title'
 import { isSshWorkspacePath } from '../../../shared/ssh'
 import { useSidebarExpansion } from '../sidebar-expansion'
 import { DESKTOP_SIDEBAR_WIDTH } from '../three-pane-layout'
@@ -37,7 +37,6 @@ const props = withDefaults(defineProps<{
   projectsReady: boolean
   threads: ThreadItem[]
   activeThreadId: string
-  showProvisionalTitles?: boolean
   isManuallyCompacting?: (threadId: string) => boolean
   width?: number
 }>(), {
@@ -223,11 +222,7 @@ function visibleThreads(projectId: string): ThreadItem[] {
 }
 
 function displayTitle(thread: ThreadItem): string {
-  return displaySessionTitle(thread, props.showProvisionalTitles === true)
-}
-
-function showsTitleSkeleton(thread: ThreadItem): boolean {
-  return !props.showProvisionalTitles && thread.titleGenerating === true
+  return thread.title
 }
 
 function showsTaskRunningIndicator(thread: ThreadItem): boolean {

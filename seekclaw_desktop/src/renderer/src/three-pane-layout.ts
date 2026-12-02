@@ -20,6 +20,7 @@ export interface ThreePaneLayoutInput {
   preferredSidebarWidth: number
   rightPanelOpen: boolean
   preferredRightWidth: number
+  widenRightPanel?: boolean
   minSidebarWidth?: number
   minRightWidth?: number
 }
@@ -36,6 +37,20 @@ export const DEFAULT_MIN_RIGHT_WIDTH = 300
 export const DEFAULT_MIN_MAIN_WIDTH = 360
 
 export function computeThreePaneLayout(input: ThreePaneLayoutInput): ThreePaneLayoutResult {
+  const layout = computeStandardThreePaneLayout(input)
+  if (!input.rightPanelOpen || !input.widenRightPanel) return layout
+
+  // An explicit file-preview expansion can use more of the chat column.
+  // Preserve the sidebar decision made for the regular split.
+  const workspaceWidth = layout.mainWidth + layout.rightPanelWidth
+  const minChatWidth = 220
+  const target = Math.max(layout.rightPanelWidth + 64, Math.round(input.availableWidth * 0.68))
+  const width = Math.min(1400, workspaceWidth - minChatWidth, target)
+  if (width <= layout.rightPanelWidth) return layout
+  return { ...layout, rightPanelWidth: width, mainWidth: workspaceWidth - width }
+}
+
+function computeStandardThreePaneLayout(input: ThreePaneLayoutInput): ThreePaneLayoutResult {
   const availableWidth = Math.max(320, Math.round(input.availableWidth || 0))
   const minSidebar = Math.max(120, Math.round(input.minSidebarWidth ?? DEFAULT_MIN_SIDEBAR_WIDTH))
   const minRight = Math.max(160, Math.round(input.minRightWidth ?? DEFAULT_MIN_RIGHT_WIDTH))

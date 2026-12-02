@@ -207,16 +207,14 @@
   display: none;
 }
 
-.workspace-content:has(> .workspace-dock:not(.side-panel-leave-active)) > .workspace-dock.side-panel-leave-active {
+/* A closing dock can fade in place when alone. A replacement owns the split immediately. */
+.workspace-content:has(> .workspace-dock:not(.side-panel-leave-active, .is-suspended)) > .workspace-dock.side-panel-leave-active {
+  position: absolute;
+  inset-inline-end: 0;
   visibility: hidden;
 }
 
-/* When opening the live browser, a fading dock must release its split space
-   immediately so the native viewport is measured at its final position. */
-.workspace-content:has(> .conversation-browser-panel:not(.is-suspended)) > .workspace-dock.side-panel-leave-active {
-  position: absolute;
-  inset-inline-end: 0;
-}
+body.is-resizing-git-panel .app-body { transition: none; }
 
 /* Keep dock headers in their reserved caption space throughout the fade. */
 .workspace-content > :is(.side-panel-enter-active, .side-panel-leave-active) {

@@ -71,23 +71,114 @@ vi.mock('./browser-window.js', () => ({
   }))
 }))
 import type { ConversationBrowserState } from '../shared/browser.js'
+import type { DaemonMessage } from '../shared/ipc.js'
 import { browserCursorMoveScript } from './browser-cursor.js'
 import { createBrowserWindow } from './browser-window.js'
-import { ConversationBrowser, formatPermissionLabel } from './conversation-browser.js'
+import { BrowserConversationActivity, ConversationBrowser, formatPermissionLabel } from './conversation-browser.js'
 
 function host(
   approvalHandler?: ConstructorParameters<typeof ConversationBrowser>[2],
   changed = vi.fn<(state: ConversationBrowserState) => void>(),
-  windowOptions?: ConstructorParameters<typeof ConversationBrowser>[3]
+  windowOptions?: ConstructorParameters<typeof ConversationBrowser>[3],
+  activity?: BrowserConversationActivity
 ) {
   const window = Object.assign(new EventEmitter(), {
     isDestroyed: () => false, webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1 }),
     getContentBounds: () => ({ width: 1200, height: 800 }), contentView: { addChildView: vi.fn(), removeChildView: vi.fn() }
   })
-  return new ConversationBrowser(window as unknown as BrowserWindow, changed, approvalHandler, windowOptions)
+  return new ConversationBrowser(window as unknown as BrowserWindow, changed, approvalHandler, windowOptions, activity)
 }
 const a = 'a'.repeat(64), b = 'b'.repeat(64)
 beforeEach(() => { mocks.views.length = 0; mocks.sessions.clear(); vi.mocked(createBrowserWindow).mockClear() })
+
+describe('conversation browser running state', () => {
+  it('publishes transitions to both presentations while keeping the tab cursor state', async () => {
+    const activity = new BrowserConversationActivity()
+    const changed = vi.fn<(state: ConversationBrowserState) => void>()
+    const browser = host(undefined, changed, { preload: 'preload', rendererFile: 'renderer' }, activity)
+    const dispatch = (id: number, event: DaemonMessage['event'], sessionId?: string, requestMethod?: string) => {
+      const session = activity.observe({ id, event, data: '', sessionId, requestMethod })
+      if (session) browser.publishConversationActivity([session])
+    }
+
+    dispatch(1, 'status', 'first', 'chat')
+    expect(changed).not.toHaveBeenCalled()
+    expect(await browser.openPanel(a, 'first')).toMatchObject({
+      conversationRunning: true,
+      tabs: [expect.objectContaining({ agentControlled: false })]
+    })
+    expect(await browser.openPanel(b, 'second')).toMatchObject({ conversationRunning: false })
+    const panelTabId = browser.state(a, 'panel').activeTabId!
+    await browser.execute(a, 'first', { action: 'hover', tab_id: panelTabId, x: 20, y: 20 }, 'panel-hover')
+    const { tab_id: windowTabId } = await browser.execute(a, 'first', { action: 'open', presentation: 'window' }, 'window-open')
+    const { window } = vi.mocked(createBrowserWindow).mock.results[0]!.value
+    const [, handlers] = vi.mocked(createBrowserWindow).mock.calls[0]!
+    const send = vi.mocked(window.webContents.send)
+    expect(handlers.state()).toMatchObject({ conversationRunning: true })
+    changed.mockClear()
+    send.mockClear()
+
+    dispatch(1, 'delta', 'second', 'chat')
+    dispatch(2, 'thinking', 'first', 'agent/runTurn')
+    dispatch(1, 'done', undefined, 'chat')
+    dispatch(1, 'usage', 'first')
+    expect(changed).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(browser.state(b).conversationRunning).toBe(false)
+
+    dispatch(2, 'result', undefined, 'agent/runTurn')
+    dispatch(2, 'status', 'first')
+    expect(changed.mock.calls).toEqual([[expect.objectContaining({
+      scope: a, conversationRunning: false, busy: false,
+      tabs: [expect.objectContaining({ id: panelTabId, agentControlled: true })]
+    })]])
+    expect(send.mock.calls).toEqual([['browser-window:changed', expect.objectContaining({
+      scope: a, conversationRunning: false, busy: false,
+      tabs: [expect.objectContaining({ id: windowTabId, agentControlled: true })]
+    })]])
+    expect(handlers.state()).toMatchObject({ conversationRunning: false })
+    browser.dispose()
+  })
+
+  it('clears every active session on disconnect and ignores unrelated events', () => {
+    const activity = new BrowserConversationActivity()
+    const changed = vi.fn<(state: ConversationBrowserState) => void>()
+    const browser = host(undefined, changed, undefined, activity)
+    const dispatch = (id: number, event: DaemonMessage['event'], sessionId: string, requestMethod?: string) => {
+      const session = activity.observe({ id, event, data: '', sessionId, requestMethod })
+      if (session) browser.publishConversationActivity([session])
+    }
+    browser.ensure(a, 'first')
+    browser.ensure(b, 'second')
+    dispatch(0, 'status', 'first', 'chat')
+    dispatch(1, 'model_start', 'first', 'session.compact')
+    dispatch(2, 'status', 'first')
+    expect(changed).not.toHaveBeenCalled()
+
+    dispatch(3, 'status', 'first', 'agent.runTurn')
+    dispatch(4, 'status', 'second', 'chat')
+    dispatch(5, 'status', 'no-owner', 'chat')
+    expect(changed.mock.calls.map(([state]) => [state.scope, state.conversationRunning])).toEqual([[a, true], [b, true]])
+    changed.mockClear()
+    browser.publishConversationActivity(activity.clear())
+    dispatch(4, 'delta', 'second')
+    expect(changed.mock.calls.map(([state]) => [state.scope, state.conversationRunning])).toEqual([[a, false], [b, false]])
+    expect(browser.ensure('c'.repeat(64), 'no-owner').conversationRunning).toBe(false)
+    browser.dispose()
+  })
+
+  it.each(['done', 'error', 'cancelled', 'result'] as const)('ends only the request matching %s', (event) => {
+    const activity = new BrowserConversationActivity()
+    activity.observe({ id: 1, event: 'status', data: '', sessionId: 'first', requestMethod: 'chat' })
+    activity.observe({ id: 2, event: 'status', data: '', sessionId: 'second', requestMethod: 'chat' })
+    expect(activity.observe({ id: 3, event, data: '', sessionId: 'first', requestMethod: 'chat' })).toBeUndefined()
+    expect(activity.isRunning('first')).toBe(true)
+    expect(activity.observe({ id: 1, event, data: '', requestMethod: 'chat' })).toBe('first')
+    expect(activity.isRunning('first')).toBe(false)
+    expect(activity.isRunning('second')).toBe(true)
+  })
+})
+
 describe('conversation browser lifecycle', () => {
   it('marks only the start push of an agent invocation and keeps query snapshots clean while busy', async () => {
     const changed = vi.fn<(state: ConversationBrowserState) => void>()

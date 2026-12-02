@@ -3,7 +3,7 @@ import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it } from 'vitest'
 import ToolActivityList from './ToolActivityList.vue'
 import ToolCallRow from './ToolCallRow.vue'
-import { toolKind, toolTarget } from './tool-presentation'
+import { preparingToolLabel, toolKind, toolTarget } from './tool-presentation'
 import type { ToolActivity } from '../types'
 
 describe('conversation activities', () => {
@@ -27,6 +27,30 @@ describe('conversation activities', () => {
     expect(toolKind({ id: 'x', name: 'command_session', state: 'done' })).toBe('shell')
     expect(toolKind({ id: 'x', name: 'grep', state: 'done' })).toBe('search')
     expect(toolTarget({ id: 'x', name: 'bash', state: 'done', detail: '{"command":"first\\nsecond"}' })).toBe('first\nsecond')
+  })
+
+  it.each([
+    ['view_image', '正在准备查看图像…', '正在查看图像', '已查看图像', '查看图像失败'],
+    ['capture_screen', '正在准备截图…', '正在截图', '已截图', '截图失败']
+  ])('labels %s when preparing, running, done, or failed', async (name, preparing, running, done, error) => {
+    const render = (state: ToolActivity['state']) => renderToString(createSSRApp({
+      render: () => h(ToolCallRow, { tool: { id: name, name, state } })
+    }))
+    expect(preparingToolLabel(name)).toBe(preparing)
+    expect(await render('running')).toContain(running)
+    expect(await render('done')).toContain(done)
+    expect(await render('error')).toContain(error)
+  })
+
+  it('counts successful captures separately from inspections and capture failures', async () => {
+    const tools: ToolActivity[] = [
+      { id: 'view', name: 'view_image', state: 'done' },
+      { id: 'capture-a', name: 'capture_screen', state: 'done' },
+      { id: 'capture-b', name: 'capture_screen', state: 'done' },
+      { id: 'capture-c', name: 'capture_screen', state: 'error' }
+    ]
+    const html = await renderToString(createSSRApp({ render: () => h(ToolActivityList, { tools }) }))
+    expect(html).toContain('已查看图像，截取了 2 张截图，截图失败')
   })
 
   it('shows +N/-M diff counts on edit rows and group headers without command durations or exit badges', async () => {

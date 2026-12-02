@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import {
   ArrowLeft,
@@ -66,7 +67,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   close: []
   openTerminal: []
-  resize: [width: number]
+  resize: [width: number, phase?: DockResizePhase]
   selectTab: [tab: PanelTab]
 }>()
 
@@ -75,12 +76,7 @@ const overview = ref<GitOverview | null>(null)
 const history = ref<GitHistory | null>(null)
 const loading = ref(false)
 const requestId = ref(0)
-const resizing = ref(false)
-let resizeStartX = 0
-let resizeStartWidth = 0
-
 const MIN_PANEL_WIDTH = 180
-const MAX_PANEL_WIDTH = 1400
 
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panelRef = computed(() => panelShell.value?.element)
@@ -481,62 +477,13 @@ function selectTab(value: PanelTab): void {
   }
 }
 
-let pendingMainWidth = props.width
-
-function stopResize(): void {
-  if (!resizing.value) return
-  resizing.value = false
-  emit('resize', pendingMainWidth)
-  window.removeEventListener('pointermove', handleResize)
-  window.removeEventListener('pointerup', stopResize)
-  window.removeEventListener('pointercancel', stopResize)
-  document.body.classList.remove('is-resizing-git-panel')
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--git-panel-width', `${props.width}px`)
-    }
-  })
-}
-
-function handleResize(event: PointerEvent): void {
-  if (!resizing.value) return
-  const viewportWidth = window.innerWidth
-  const maxWidth = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(viewportWidth * 0.9)))
-  const nextWidth = Math.round(resizeStartWidth + resizeStartX - event.clientX)
-  if (nextWidth <= MIN_PANEL_WIDTH - 40) {
-    stopResize()
-    emit('close')
-    return
-  }
-  const clampedWidth = Math.min(maxWidth, Math.max(MIN_PANEL_WIDTH, nextWidth))
-  pendingMainWidth = clampedWidth
-  if (panelRef.value) {
-    panelRef.value.style.setProperty('--git-panel-width', `${clampedWidth}px`)
-  }
-}
-
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0) return
-  event.preventDefault()
-  resizing.value = true
-  resizeStartX = event.clientX
-  resizeStartWidth = panelRef.value?.getBoundingClientRect().width || props.width
-  pendingMainWidth = resizeStartWidth
-  document.body.classList.add('is-resizing-git-panel')
-  window.addEventListener('pointermove', handleResize)
-  window.addEventListener('pointerup', stopResize)
-  window.addEventListener('pointercancel', stopResize)
-}
-
-function resetPanelWidth(): void {
-  pendingMainWidth = DEFAULT_PANEL_WIDTH
-  emit('resize', DEFAULT_PANEL_WIDTH)
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--git-panel-width', `${props.width}px`)
-    }
-  })
-}
+const { resizing, startResize, resetPanelWidth, cancel: cancelResize } = useWorkspaceDockResize({
+  element: () => panelRef.value,
+  defaultWidth: DEFAULT_PANEL_WIDTH,
+  closeBelow: MIN_PANEL_WIDTH - 40,
+  close: () => emit('close'),
+  resize: (width, phase) => emit('resize', width, phase)
+})
 
 function handleTreeResize(event: PointerEvent): void {
   if (!treeResizing.value) return
@@ -597,7 +544,7 @@ watch(() => [props.open, props.project?.path, props.initialTab, props.diffOverri
 
 watch(() => props.open, (open) => {
   if (!open) {
-    stopResize()
+    cancelResize()
     stopTreeResize()
     closeBranchMenu()
     closeMenu()
@@ -605,7 +552,6 @@ watch(() => props.open, (open) => {
 })
 
 onBeforeUnmount(() => {
-  stopResize()
   stopTreeResize()
 })
 </script>

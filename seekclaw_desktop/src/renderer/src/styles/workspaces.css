@@ -381,7 +381,6 @@ aside.workspace-dock :is(.git-panel-tabs button, .file-viewer-tab).active {
 aside.workspace-dock .file-viewer-tab { padding: 3px 6px 3px 8px; }
 aside.workspace-dock .browser-viewport:has(.browser-empty, .browser-error-page) { background: var(--workspace-dock); }
 /* The shell's caption clearance follows the live width during a Git resize. */
-.workspace-dock.git-panel.is-resizing { --active-dock-width: var(--git-panel-width); }
 
 /* Keep the branch selector readable when diff controls need their own row. */
 .workspace-dock .git-toolbar-row-top {
@@ -447,12 +446,3 @@ aside.workspace-dock .file-viewer-tab-strip::-webkit-scrollbar { display: block;
 
 :root :is(.ssh-dialog-card, .create-project-dialog-card) { overflow: hidden; }
 :root :is(.ssh-dialog-body, .create-project-body) { overflow: auto; }
-
-/* Anchor help to its field column so an off-screen tooltip cannot widen the form. */
-.provider-editor-dialog .provider-form-grid .bilingual-field-label { position: relative; }
-.provider-editor-dialog .provider-form-grid .field-tooltip { position: static; }
-.provider-editor-dialog .provider-form-grid .field-tooltip-bubble {
-  inset-inline: 0 auto;
-  max-width: min(100%, 280px);
-  overflow-wrap: anywhere;
-}

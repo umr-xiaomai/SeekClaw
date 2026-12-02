@@ -7,7 +7,7 @@ Environment:
 - OS: {{os}} ({{platform}})
 - Model: {{provider}}/{{model}}
 
-Available tools: {{tool}}
+Use the tools declared for this request.
 
 # How you work
 

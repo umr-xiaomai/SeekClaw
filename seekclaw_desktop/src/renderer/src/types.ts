@@ -1,3 +1,6 @@
+export type SettingsWorkspacePage = 'customization' | 'scheduled' | 'archived'
+export type SettingsSection = 'general' | 'appearance' | 'models' | 'mcp' | 'skills' | 'diagnostics' | 'connections' | 'remote' | 'advanced' | SettingsWorkspacePage
+
 export interface ProjectItem {
   id: string
   name: string
@@ -20,6 +23,9 @@ export enum ReasoningLevel {
 export interface ToolActivity {
   id: string
   callId?: string
+  batchId?: string
+  startedAt?: number
+  finishedAt?: number
   name: string
   detail?: string
   input?: string
@@ -47,6 +53,7 @@ export interface SubAgentActivity {
   model?: string
   batchId?: string
   startedAt?: number
+  finishedAt?: number
   elapsedMs?: number
   steps?: ToolActivity[]
   output?: string
@@ -91,11 +98,6 @@ export interface FileAttachment {
   extension: string
 }
 
-export interface ImageReference {
-  id: string
-  name: string
-}
-
 export interface ChatMessage {
   id: string
   /** Zero-based position in the saved transcript, including tool and internal messages. */
@@ -107,7 +109,6 @@ export interface ChatMessage {
   thinking?: string
   /** "provider/model" that produced this assistant message. */
   modelRef?: string
-  viewedImages?: ImageReference[]
   /** A context checkpoint was saved before this assistant message. */
   contextCompacted?: boolean
   state?: 'thinking' | 'streaming' | 'done' | 'error'
@@ -222,7 +223,6 @@ export interface ThreadItem {
   title: string
   titleSource?: 'pending' | 'input' | 'generated' | 'manual'
   titleGenerating?: boolean
-  provisionalTitle?: string
   projectId?: string
   sshConnectionId?: string
   updatedAt: number

@@ -7,7 +7,7 @@ namespace SeekClaw.Runtime.ComputerUse;
 public sealed class ComputerUseConfig
 {
     /// <summary>Whether Computer Use tools are registered and enabled.</summary>
-    public bool Enabled { get; set; } = false;
+    public bool Enabled { get; set; } = true;
 
     /// <summary>Driver selection: "auto", "windows", "linux", "mac", or "vision". Default "auto".</summary>
     public string Driver { get; set; } = "auto";

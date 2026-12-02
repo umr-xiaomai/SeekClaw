@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
 import BrowserTabIcon from './BrowserTabIcon.vue'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import { ChevronLeft, ChevronRight, CircleAlert, ExternalLink, Globe2, Maximize2, Minimize2, Plus, RotateCw, Send, X } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { BrowserCommand, ConversationBrowserApi, ConversationBrowserState } from '../../../shared/browser'
 import type { RemoteBrowserFrame, RemoteBrowserInput } from '../../../shared/web-server'
 
@@ -11,6 +12,7 @@ const props = withDefaults(defineProps<{
   width?: number
   suspended?: boolean
   expanded?: boolean
+  conversationRunning?: boolean
   standalone?: boolean
   browser?: Pick<ConversationBrowserApi, 'command' | 'layout' | 'overlay' | 'subscribeStream' | 'sendRemoteInput'>
   openLink?: (url: string) => Promise<unknown>
@@ -23,11 +25,10 @@ const emit = defineEmits<{
   close: []
   toggleExpand: []
   changed: [state: ConversationBrowserState]
-  resize: [width: number]
+  resize: [width: number, phase?: DockResizePhase]
 }>()
 
 const MIN_PANEL_WIDTH = 320
-const MAX_PANEL_WIDTH = 1400
 const DEFAULT_PANEL_WIDTH = 520
 
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
@@ -41,12 +42,12 @@ const isRemoteStream = computed(() => Boolean(browser.subscribeStream))
 const remoteTextDraft = ref('')
 const address = ref('')
 const error = ref('')
-const resizing = ref(false)
 const frameSize = ref({ width: 520, height: 680 })
 let stopRemoteStream: (() => void) | null = null
 let streamResizeTimer: number | null = null
 let lastStreamKey = ''
 const tab = computed(() => props.state.tabs.find(tab => tab.id === props.state.activeTabId))
+const showAgentTabIcon = computed(() => props.conversationRunning || props.state.conversationRunning === true)
 const expandLabel = computed(() => props.expanded ? '还原浏览器分栏' : '放大会话浏览器')
 const externalUrl = computed(() => tab.value && /^https?:\/\//i.test(tab.value.url) ? tab.value.url : '')
 const activeError = computed(() => tab.value?.error || error.value || '')
@@ -124,13 +125,6 @@ let sidebarTransition: Animation | undefined
 let frame = 0
 let disposed = false
 let overlayVisible = false
-let resizeHandle: HTMLElement | null = null
-let resizePointerId: number | null = null
-let resizeStartX = 0
-let resizeStartWidth = 0
-let resizeRafId: number | null = null
-let pendingWidth = props.width
-
 async function command(cmd: BrowserCommand): Promise<void> {
   error.value = ''
   try {
@@ -183,71 +177,25 @@ function toggleExpand(): void {
   emit('toggleExpand')
 }
 
-function stopResize(event?: PointerEvent): void {
-  if (resizePointerId === null || (event && event.pointerId !== resizePointerId)) return
-  const pointerId = resizePointerId
-  resizePointerId = null
-  resizing.value = false
-  if (resizeRafId !== null) {
-    cancelAnimationFrame(resizeRafId)
-    resizeRafId = null
-  }
-  window.removeEventListener('pointermove', handleResize)
-  window.removeEventListener('pointerup', stopResize)
-  window.removeEventListener('pointercancel', stopResize)
-  resizeHandle?.removeEventListener('lostpointercapture', stopResize)
-  if (resizeHandle?.hasPointerCapture(pointerId)) resizeHandle.releasePointerCapture(pointerId)
-  resizeHandle = null
-  document.body.classList.remove('is-resizing-git-panel')
-  if (!disposed) {
-    emit('resize', pendingWidth)
-    updateLayout()
-  }
-}
-
-function handleResize(event: PointerEvent): void {
-  if (event.pointerId !== resizePointerId) return
-  const maxWidth = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85)))
-  const nextWidth = Math.round(resizeStartWidth + resizeStartX - event.clientX)
-  if (nextWidth <= MIN_PANEL_WIDTH - 40) {
-    stopResize()
-    emit('close')
-    return
-  }
-  pendingWidth = Math.min(maxWidth, Math.max(MIN_PANEL_WIDTH, nextWidth))
-  if (resizeRafId === null) {
-    resizeRafId = requestAnimationFrame(() => {
-      resizeRafId = null
-      emit('resize', pendingWidth)
+const { resizing, startResize, resetPanelWidth, cancel: cancelResize } = useWorkspaceDockResize({
+  element: () => panelRef.value,
+  defaultWidth: DEFAULT_PANEL_WIDTH,
+  closeBelow: MIN_PANEL_WIDTH - 40,
+  close: () => emit('close'),
+  canStart: () => !props.expanded && !props.suspended,
+  resize(width, phase) {
+    emit('resize', width, phase)
+    if (isRemoteStream.value) {
+      updateLayout()
+      return
+    }
+    void nextTick(() => {
+      if (frame) cancelAnimationFrame(frame)
+      frame = 0
+      syncLayout()
     })
   }
-}
-
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0 || resizing.value || props.expanded) return
-  event.preventDefault()
-  resizeHandle = event.currentTarget as HTMLElement
-  resizePointerId = event.pointerId
-  resizeHandle.setPointerCapture(event.pointerId)
-  resizeHandle.addEventListener('lostpointercapture', stopResize)
-  resizing.value = true
-  resizeStartX = event.clientX
-  resizeStartWidth = panelRef.value?.getBoundingClientRect().width || props.width
-  pendingWidth = resizeStartWidth
-  // A WebContentsView can outlive its old bounds while IPC is in flight.
-  // Detach it during the drag so shrinking the dock cannot cover the chat.
-  hideNativeView()
-  document.body.classList.add('is-resizing-git-panel')
-  window.addEventListener('pointermove', handleResize)
-  window.addEventListener('pointerup', stopResize)
-  window.addEventListener('pointercancel', stopResize)
-}
-
-function resetPanelWidth(): void {
-  hideNativeView()
-  emit('resize', DEFAULT_PANEL_WIDTH)
-  updateLayout()
-}
+})
 
 function deferNativeLayoutForSidebar(): boolean {
   if (!props.expanded) return false
@@ -271,27 +219,36 @@ function deferNativeLayoutForSidebar(): boolean {
   return true
 }
 
+function syncLayout(): void {
+  if (disposed || props.suspended) return
+  if (isRemoteStream.value) {
+    syncRemoteStream()
+    return
+  }
+  const rect = viewport.value?.getBoundingClientRect()
+  const overlay = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .sidebar-scrim, .modal-backdrop, .artifact-preview-backdrop, .context-menu, .select-menu-popover')]
+    .some(element => {
+      if (!element.getClientRects().length || getComputedStyle(element).visibility === 'hidden') return false
+      if (!element.classList.contains('toolbar-more-menu')) return true
+      if (!rect) return false
+      const menu = element.getBoundingClientRect()
+      return menu.left < rect.right && menu.right > rect.left && menu.top < rect.bottom && menu.bottom > rect.top
+    })
+  if (overlay !== overlayVisible) {
+    overlayVisible = overlay
+    void browser.overlay(overlay).catch(() => undefined)
+  }
+  if (deferNativeLayoutForSidebar()) return
+  void browser.layout(rect ? { scope: props.state.scope,
+    bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    visible: !!tab.value && tab.value.url !== 'about:blank' && !activeError.value && rect.width > 0 && rect.height > 0 && !overlay } : null).catch(() => undefined)
+}
+
 function updateLayout(): void {
   if (disposed || props.suspended || frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
-    if (props.suspended || (resizing.value && !isRemoteStream.value)) return
-    if (isRemoteStream.value) {
-      syncRemoteStream()
-      return
-    }
-    const rect = viewport.value?.getBoundingClientRect()
-    // Native views sit above renderer content. Hide them whenever an app overlay is visible.
-    const overlay = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .sidebar-scrim, .modal-backdrop, .artifact-preview-backdrop, .context-menu, .select-menu-popover')]
-      .some(element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden')
-    if (overlay !== overlayVisible) {
-      overlayVisible = overlay
-      void browser.overlay(overlay).catch(() => undefined)
-    }
-    if (deferNativeLayoutForSidebar()) return
-    void browser.layout(rect ? { scope: props.state.scope,
-      bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      visible: !!tab.value && tab.value.url !== 'about:blank' && !activeError.value && rect.width > 0 && rect.height > 0 && !overlay } : null).catch(() => undefined)
+    syncLayout()
   })
 }
 
@@ -479,7 +436,7 @@ watch(() => props.suspended, (suspended) => {
     updateLayout()
     return
   }
-  stopResize()
+  cancelResize()
   stopCurrentRemoteStream()
   hideNativeView()
 }, { flush: 'sync' })
@@ -499,7 +456,6 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
-  stopResize()
   stopCurrentRemoteStream()
   cancelAnimationFrame(frame)
   resizeObserver?.disconnect()
@@ -522,9 +478,9 @@ onBeforeUnmount(() => {
       <div ref="tabStrip" class="browser-tab-strip" role="tablist" aria-label="浏览器标签页" @wheel="scrollTabs">
         <div v-for="item in state.tabs" :key="item.id" class="browser-tab" :class="{ active: item.id === state.activeTabId }">
           <button type="button" role="tab" class="browser-tab-button" :aria-selected="item.id === state.activeTabId"
-            :aria-label="item.agentControlled ? `${item.title}（AI 正在操作）` : undefined" :title="item.title"
+            :aria-label="showAgentTabIcon ? `${item.title}（AI 正在执行）` : undefined" :title="item.title"
             @click="command({ action: 'select', tab_id: item.id })">
-            <BrowserTabIcon :agent-controlled="item.agentControlled" :favicon-url="item.faviconUrl" />
+            <BrowserTabIcon :agent-controlled="showAgentTabIcon" :favicon-url="item.faviconUrl" />
             <span class="browser-tab-label">{{ item.title }}</span>
           </button>
           <button type="button" class="browser-tab-close" :title="`关闭 ${item.title}`" :aria-label="`关闭标签页：${item.title}`"

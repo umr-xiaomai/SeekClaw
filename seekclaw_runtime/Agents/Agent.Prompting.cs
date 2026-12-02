@@ -59,9 +59,10 @@ public sealed partial class Agent
             # Commander mode
             Break complex tasks into independent, bounded assignments. Prioritize delegating bulk file reading,
             code search, and other independent exploration to preserve the main conversation's context.
-            When delegation tools are available, run independent assignments in parallel within existing tool
-            permissions and concurrency limits. Give each child a focused task and ask for concise findings.
-            Coordinate dependencies and verify and integrate the results yourself.
+            When delegation tools are available, prefer a batch of at least two distinct, independent assignments
+            via parallel invoke_subagent calls within existing permissions and concurrency limits. Give each child a
+            focused task and ask for concise findings. Verify and integrate child findings supplied by the Runtime,
+            and delegate distinct additional work when useful. Continue directly when delegation is unavailable.
             """;
         var prompt = systemPrompt + "\n\n" + instructions;
         if (SubAgentModelRouting.CanDisplayRef(model.Ref))

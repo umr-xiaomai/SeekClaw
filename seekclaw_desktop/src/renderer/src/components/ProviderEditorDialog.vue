@@ -44,6 +44,8 @@ const newModelInput = ref('')
 const modelConfigModalOpen = ref(false)
 const selectedModelConfig = ref<ModelDetailConfig | null>(null)
 const firstInput = ref<HTMLInputElement | null>(null)
+const nameInput = ref<HTMLInputElement | null>(null)
+let modelConfigTrigger: HTMLButtonElement | null = null
 const revealKey = ref(false)
 const protocolOptions = [
   { value: 'openai', label: 'OpenAI 兼容', description: '兼容 OpenAI Chat Completions 接口' },
@@ -160,7 +162,8 @@ function removeModel(index: number): void {
   modelList.value.splice(index, 1)
 }
 
-function openModelConfig(model: ModelDetailConfig): void {
+function openModelConfig(model: ModelDetailConfig, event: MouseEvent): void {
+  modelConfigTrigger = event.currentTarget as HTMLButtonElement
   selectedModelConfig.value = model
   modelConfigModalOpen.value = true
 }
@@ -170,8 +173,15 @@ function handleModelConfigSave(updated: ModelDetailConfig): void {
   if (index !== -1) {
     modelList.value[index] = { ...updated }
   }
+  closeModelConfig()
+}
+
+function closeModelConfig(): void {
   modelConfigModalOpen.value = false
   selectedModelConfig.value = null
+  const trigger = modelConfigTrigger
+  modelConfigTrigger = null
+  void nextTick(() => trigger?.focus({ preventScroll: true }))
 }
 
 function close(): void {
@@ -179,7 +189,7 @@ function close(): void {
 }
 
 function save(): void {
-  if (!form.id.trim() || props.saving) return
+  if (modelConfigModalOpen.value || !form.id.trim() || props.saving) return
   if (!showAdvanced.value) {
     resetAdvancedToDefaults()
   }
@@ -203,16 +213,28 @@ function save(): void {
   })
 }
 
+function handleAddModelKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.ctrlKey || event.metaKey) return
+  event.preventDefault()
+  addModel()
+}
+
 function handleKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') close()
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+  if (modelConfigModalOpen.value || event.defaultPrevented || event.isComposing) return
+  if (event.key === 'Escape' || ((event.ctrlKey || event.metaKey) && event.key === 'Enter')) {
     event.preventDefault()
-    save()
+    if (event.repeat) return
+    if (event.key === 'Escape') close()
+    else save()
   }
 }
 
 watch(() => props.open, (open) => {
-  if (!open) return
+  if (!open) {
+    document.removeEventListener('keydown', handleKeydown)
+    if (modelConfigModalOpen.value) closeModelConfig()
+    return
+  }
   Object.assign(form, props.value)
   syncModelsFromProps()
   newModelInput.value = ''
@@ -222,12 +244,8 @@ watch(() => props.open, (open) => {
   }
   revealKey.value = false
   document.addEventListener('keydown', handleKeydown)
-  void nextTick(() => firstInput.value?.focus())
+  void nextTick(() => (props.editingId ? nameInput.value : firstInput.value)?.focus())
 }, { immediate: true })
-
-watch(() => props.open, (open, previous) => {
-  if (!open && previous) document.removeEventListener('keydown', handleKeydown)
-})
 
 onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 onBeforeUnmount(() => { fetchSequence++ })
@@ -236,9 +254,9 @@ onBeforeUnmount(() => { fetchSequence++ })
 <template>
   <Teleport to="body">
     <Transition name="modal-fade">
-      <div v-if="open" class="modal-backdrop provider-editor-backdrop" @mousedown.self="close">
+      <div v-if="open" class="modal-backdrop provider-editor-backdrop" @mousedown.self="!modelConfigModalOpen && close()">
         <form class="provider-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="provider-editor-title" :aria-busy="saving"
-          @submit.prevent="save">
+          :inert="modelConfigModalOpen" @submit.prevent="save">
           <header class="provider-editor-header">
             <div>
               <h2 id="provider-editor-title">{{ editingId ? '编辑模型提供商' : '新增模型提供商' }}</h2>
@@ -249,9 +267,9 @@ onBeforeUnmount(() => { fetchSequence++ })
           </header>
 
           <div class="provider-editor-body">
-            <section class="provider-form-section">
+            <section class="provider-connection" aria-labelledby="provider-connection-title">
               <div class="provider-section-heading">
-                <strong>连接与鉴权</strong>
+                <strong id="provider-connection-title">连接与鉴权</strong>
               </div>
               <div class="provider-form-grid">
                 <label>
@@ -261,7 +279,7 @@ onBeforeUnmount(() => { fetchSequence++ })
                 </label>
                 <label>
                   <FieldLabel en="Display Name" zh="显示名称" help="仅用于界面展示；留空时会使用提供商 ID。" />
-                  <input v-model="form.name" placeholder="OpenAI" autocomplete="off" />
+                  <input ref="nameInput" v-model="form.name" placeholder="OpenAI" autocomplete="off" />
                 </label>
                 <label>
                   <FieldLabel en="Protocol" zh="接口协议" help="选择服务端实际兼容的请求格式；协议与 API 地址必须匹配。" required />
@@ -289,107 +307,106 @@ onBeforeUnmount(() => { fetchSequence++ })
                   <input v-model="form.modelListUrl" placeholder="留空自动推断 /models" spellcheck="false" />
                 </label>
               </div>
-            </section>
 
-            <section class="provider-form-section">
-              <div class="provider-models-block">
-                <div class="provider-models-header">
-                  <div class="provider-models-title">
-                    <FieldLabel en="Models" zh="模型列表" help="此模型提供商可用的模型。可点击每行右侧设置按钮配置上下文长度与最大输出参数。" required />
-                    <small class="models-count-badge">{{ modelList.length }} 个模型</small>
+              <div class="provider-advanced-section">
+                <label class="provider-advanced-check">
+                  <input v-model="showAdvanced" type="checkbox" aria-controls="provider-advanced-options" :aria-expanded="showAdvanced" @change="onAdvancedToggle" />
+                  <span>高级选项</span>
+                </label>
+
+                <div v-if="showAdvanced" id="provider-advanced-options" class="provider-advanced-content">
+                  <div class="provider-section-heading">
+                    <strong>请求与路由</strong>
                   </div>
-                  <button type="button" class="secondary-button compact-button fetch-models-btn" :disabled="fetching || !form.baseUrl.trim()" @click="fetchModels">
-                    <RefreshCw :size="13" :class="{ spin: fetching }" /> {{ fetching ? '正在获取…' : '获取模型' }}
-                  </button>
-                </div>
-
-                <p v-if="fetchError" class="inline-error" role="alert">{{ fetchError }}</p>
-                <p v-if="fetchNotice" class="fetch-notice" role="status">{{ fetchNotice }}</p>
-                <div class="model-add-bar">
-                  <input v-model="newModelInput" class="model-add-input" placeholder="输入模型 ID，如 gpt-5，支持逗号或换行粘贴批量输入"
-                    @keydown.enter.prevent="addModel" />
-                  <button type="button" class="secondary-button compact-button add-model-btn"
-                    :disabled="!newModelInput.trim()" @click="addModel">
-                    <Plus :size="14" /> 添加模型
-                  </button>
-                </div>
-
-                <div v-if="modelList.length === 0" class="models-empty-tip">
-                  填写连接信息后点击「获取模型」，也可以手动添加模型 ID
-                </div>
-
-                <div v-else class="provider-models-table">
-                  <div v-for="(model, idx) in modelList" :key="model.id" class="model-table-row">
-                    <div class="model-row-left">
-                      <span class="model-row-id">{{ model.id }}</span>
-                      <span v-if="model.alias" class="model-badge alias-badge" :title="`别名: ${model.alias}`">
-                        {{ model.alias }}
-                      </span>
-                      <span class="model-badge context-badge"
-                        :title="model.effectiveContextWindow ? `上下文窗口 ${model.effectiveContextWindow.toLocaleString()} Tokens` : '保存后解析上下文容量'">
-                        {{ model.effectiveContextWindow ? formatTokenCount(model.effectiveContextWindow) : '待解析' }}{{ model.contextWindowSource === 'estimate' ? ' · 估算值' : '' }}
-                      </span>
-                    </div>
-                    <div class="model-row-actions">
-                      <button type="button" class="icon-button compact" title="配置模型参数"
-                        @click="openModelConfig(model)">
-                        <Settings2 :size="15" />
-                      </button>
-                      <button type="button" class="icon-button compact danger-icon" title="删除模型"
-                        @click="removeModel(idx)">
-                        <Trash2 :size="15" />
-                      </button>
-                    </div>
+                  <div class="provider-form-grid">
+                    <label>
+                      <FieldLabel en="Timeout" zh="超时（秒）" help="单次模型请求允许等待的最长时间；网络较慢或推理模型可适当调高。" />
+                      <input v-model.number="form.timeoutSeconds" type="number" min="5" step="1" />
+                    </label>
+                    <label>
+                      <FieldLabel en="Priority" zh="优先级" help="自动路由时的模型提供商顺序。数值越小优先级越高；相同数值按配置顺序选择。" />
+                      <input v-model.number="form.priority" type="number" step="1" />
+                    </label>
+                    <label>
+                      <FieldLabel en="Proxy" zh="代理地址" help="仅此模型提供商使用的 HTTP/HTTPS 代理；留空表示遵循运行时默认网络设置。" />
+                      <input v-model="form.proxy" placeholder="http://127.0.0.1:7890" spellcheck="false" />
+                    </label>
                   </div>
+                  <label class="provider-enabled-row">
+                    <span>
+                      <strong>启用</strong>
+                      <small>允许该模型提供商参与模型选择和自动路由</small>
+                    </span>
+                    <input v-model="form.enabled" class="sr-only" type="checkbox" />
+                    <span class="toggle-switch" aria-hidden="true"><span /></span>
+                  </label>
+                  <label class="provider-enabled-row">
+                    <span>
+                      <strong>提示词缓存</strong>
+                      <small>保持稳定前缀；Anthropic 会发送原生 cache_control 检查点</small>
+                    </span>
+                    <input v-model="form.promptCaching" class="sr-only" type="checkbox" />
+                    <span class="toggle-switch" aria-hidden="true"><span /></span>
+                  </label>
                 </div>
               </div>
             </section>
 
-            <div class="provider-advanced-section">
-              <label class="provider-advanced-check">
-                <input v-model="showAdvanced" type="checkbox" aria-controls="provider-advanced-options" :aria-expanded="showAdvanced" @change="onAdvancedToggle" />
-                <span>高级选项</span>
-              </label>
-
-              <div v-if="showAdvanced" id="provider-advanced-options" class="provider-advanced-content">
-                <div class="provider-section-heading">
-                  <strong>请求与路由</strong>
+            <section class="provider-models-block" aria-label="模型列表">
+              <div class="provider-models-header">
+                <div class="provider-models-title">
+                  <FieldLabel en="Models" zh="模型列表" help="此模型提供商可用的模型。可点击每行右侧设置按钮配置上下文长度与最大输出参数。" required />
+                  <small class="models-count-badge">{{ modelList.length }} 个模型</small>
                 </div>
-                <div class="provider-form-grid three-columns">
-                  <label>
-                    <FieldLabel en="Timeout" zh="超时（秒）" help="单次模型请求允许等待的最长时间；网络较慢或推理模型可适当调高。" />
-                    <input v-model.number="form.timeoutSeconds" type="number" min="5" step="1" />
-                  </label>
-                  <label>
-                    <FieldLabel en="Priority" zh="优先级" help="自动路由时的模型提供商顺序。数值越小优先级越高；相同数值按配置顺序选择。" />
-                    <input v-model.number="form.priority" type="number" step="1" />
-                  </label>
-                  <label>
-                    <FieldLabel en="Proxy" zh="代理地址" help="仅此模型提供商使用的 HTTP/HTTPS 代理；留空表示遵循运行时默认网络设置。" />
-                    <input v-model="form.proxy" placeholder="http://127.0.0.1:7890" spellcheck="false" />
-                  </label>
-                </div>
-                <label class="provider-enabled-row">
-                  <span>
-                    <strong>启用</strong>
-                    <small>允许该模型提供商参与模型选择和自动路由</small>
-                  </span>
-                  <input v-model="form.enabled" class="sr-only" type="checkbox" />
-                  <span class="toggle-switch" aria-hidden="true"><span /></span>
-                </label>
-                <label class="provider-enabled-row">
-                  <span>
-                    <strong>提示词缓存</strong>
-                    <small>保持稳定前缀；Anthropic 会发送原生 cache_control 检查点</small>
-                  </span>
-                  <input v-model="form.promptCaching" class="sr-only" type="checkbox" />
-                  <span class="toggle-switch" aria-hidden="true"><span /></span>
-                </label>
+                <button type="button" class="secondary-button compact-button fetch-models-btn" :disabled="fetching || !form.baseUrl.trim()" @click="fetchModels">
+                  <RefreshCw :size="13" :class="{ spin: fetching }" /> {{ fetching ? '正在获取…' : '获取模型' }}
+                </button>
               </div>
-            </div>
 
-            <div v-if="error" class="provider-editor-error" role="alert">{{ error }}</div>
+              <div class="model-add-bar">
+                <input v-model="newModelInput" class="model-add-input" aria-label="手动输入模型 ID" placeholder="输入模型 ID，如 gpt-5，支持逗号或换行粘贴批量输入"
+                  @keydown.enter="handleAddModelKeydown" />
+                <button type="button" class="secondary-button compact-button add-model-btn"
+                  :disabled="!newModelInput.trim()" @click="addModel">
+                  <Plus :size="14" /> 添加模型
+                </button>
+              </div>
+
+              <p v-if="fetchError" class="provider-fetch-error" role="alert">{{ fetchError }}</p>
+              <p v-if="fetchNotice" class="fetch-notice" role="status">{{ fetchNotice }}</p>
+
+              <div v-if="modelList.length === 0" class="models-empty-tip">
+                填写连接信息后点击「获取模型」，也可以手动添加模型 ID
+              </div>
+
+              <div v-else class="provider-models-table" tabindex="0" role="region" aria-label="已添加的模型">
+                <div v-for="(model, idx) in modelList" :key="model.id" class="model-table-row">
+                  <div class="model-row-left">
+                    <span class="model-row-id" :title="model.id">{{ model.id }}</span>
+                    <span v-if="model.alias" class="model-badge alias-badge" :title="`别名: ${model.alias}`">
+                      {{ model.alias }}
+                    </span>
+                    <span class="model-badge"
+                      :title="model.effectiveContextWindow ? `上下文窗口 ${model.effectiveContextWindow.toLocaleString()} Tokens` : '保存后解析上下文容量'">
+                      {{ model.effectiveContextWindow ? formatTokenCount(model.effectiveContextWindow) : '待解析' }}{{ model.contextWindowSource === 'estimate' ? ' · 估算值' : '' }}
+                    </span>
+                  </div>
+                  <div class="model-row-actions">
+                    <button type="button" class="icon-button compact" title="配置模型参数"
+                      @click="openModelConfig(model, $event)">
+                      <Settings2 :size="15" />
+                    </button>
+                    <button type="button" class="icon-button compact danger-icon" title="删除模型"
+                      @click="removeModel(idx)">
+                      <Trash2 :size="15" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
+
+          <div v-if="error" class="provider-editor-error" role="alert">{{ error }}</div>
 
           <footer class="provider-editor-footer">
             <span>按 Ctrl + Enter 保存</span>
@@ -405,10 +422,403 @@ onBeforeUnmount(() => { fetchSequence++ })
     </Transition>
   </Teleport>
 
-  <ModelConfigModal :open="modelConfigModalOpen" :model="selectedModelConfig" @close="modelConfigModalOpen = false"
+  <ModelConfigModal :open="modelConfigModalOpen" :model="selectedModelConfig" @close="closeModelConfig"
     @save="handleModelConfigSave" />
 </template>
 
 <style scoped>
-.fetch-notice { font-size: 12px; color: var(--text-muted); margin: 6px 0; }
+.provider-editor-backdrop {
+  z-index: 160;
+}
+
+.provider-editor-dialog {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  width: min(920px, 100%);
+  height: min(760px, calc(100dvh - 2 * clamp(12px, 3vw, 28px)));
+  overflow: hidden;
+  --editor-padding: 24px;
+}
+
+.provider-editor-header,
+.provider-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px var(--editor-padding);
+  border: solid var(--border);
+  border-width: 0 0 1px;
+}
+
+.provider-editor-header h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -.01em;
+}
+
+.provider-editor-body {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  min-height: 0;
+}
+
+.provider-connection {
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px var(--editor-padding);
+  border-inline-end: 1px solid var(--workspace-divider);
+}
+
+.provider-section-heading {
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.provider-form-grid {
+  display: grid;
+  gap: 10px;
+}
+
+.provider-form-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+/* Keep inline help inside its own column, including on narrow windows. */
+:deep(.bilingual-field-label) { position: relative; }
+:deep(.field-tooltip) { position: static; }
+:deep(.field-tooltip-bubble) {
+  inset-inline: 0 auto;
+  max-width: min(100%, 280px);
+  overflow-wrap: anywhere;
+}
+
+.provider-models-title :deep(.field-tooltip-bubble) {
+  max-width: min(230px, 65vw);
+}
+
+.provider-form-grid label:last-child :deep(.field-tooltip-bubble) {
+  top: auto;
+  bottom: calc(100% + 7px);
+}
+
+.provider-form-grid input,
+.model-add-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 10px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  outline: 0;
+}
+
+.provider-form-grid input:hover,
+.model-add-input:hover {
+  border-color: color-mix(in srgb, var(--text-muted) 58%, var(--border));
+}
+
+.provider-form-grid input:focus,
+.model-add-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 66%, var(--border));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.provider-form-grid input:disabled {
+  color: var(--text-muted);
+  background: var(--surface-hover);
+  cursor: not-allowed;
+}
+
+.password-control {
+  position: relative;
+  display: block;
+}
+
+.password-control input { padding-right: 39px; }
+
+.password-control button {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: grid;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  place-items: center;
+  color: var(--text-muted);
+  background: transparent;
+  border-radius: 5px;
+}
+
+.password-control button:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.provider-advanced-section {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.provider-advanced-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 13px;
+  color: var(--text-muted);
+  transition: color 150ms ease;
+}
+
+.provider-advanced-check:hover {
+  color: var(--text);
+}
+
+.provider-advanced-check input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--surface);
+  cursor: pointer;
+  display: grid;
+  place-content: center;
+  transition: all 150ms ease;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.provider-advanced-check input[type="checkbox"]:hover {
+  border-color: var(--text-muted);
+}
+
+.provider-advanced-check input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.provider-advanced-check input[type="checkbox"]:checked::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  border: solid white;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  margin-top: -1.5px;
+}
+
+.provider-advanced-check input[type="checkbox"]:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 58%, transparent);
+  outline-offset: 2px;
+}
+
+.provider-advanced-content {
+  margin-top: 16px;
+}
+
+.provider-models-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px var(--editor-padding);
+}
+
+.provider-models-header,
+.provider-models-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.provider-models-header { justify-content: space-between; }
+.provider-models-title { font-size: 13px; }
+
+.models-count-badge {
+  padding: 2px 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+  background: var(--surface-hover);
+  border-radius: 10px;
+}
+
+.model-add-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.model-add-input { flex: 1; }
+.add-model-btn { min-height: 38px; }
+
+.fetch-models-btn,
+.add-model-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.models-empty-tip {
+  padding: 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-control);
+}
+
+.provider-models-table {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+
+.model-table-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--surface-raised);
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+
+.model-table-row + .model-table-row { margin-top: 4px; }
+
+.model-table-row:hover {
+  border-color: var(--border);
+  background: var(--surface-hover);
+}
+
+.model-row-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.model-row-id,
+.model-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-row-id {
+  font-size: var(--text-md);
+  font-weight: var(--font-weight-medium);
+}
+
+.model-badge {
+  padding: 1px 6px;
+  color: var(--text-muted);
+  background: var(--surface-hover);
+  border-radius: 4px;
+  font-size: 10px;
+}
+
+.alias-badge { color: var(--text-secondary); }
+
+.model-row-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.provider-editor-error,
+.provider-fetch-error,
+.fetch-notice {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.provider-editor-error,
+.provider-fetch-error {
+  padding: 8px 10px;
+  color: var(--danger-text);
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 25%, transparent);
+  border-radius: var(--radius-control);
+}
+
+.provider-fetch-error,
+.provider-editor-error {
+  max-height: min(120px, 18dvh);
+  overflow: auto;
+}
+
+.provider-editor-error {
+  grid-row: 3;
+  margin: 0 var(--editor-padding) 10px;
+}
+
+.fetch-notice { color: var(--text-muted); }
+
+.provider-editor-footer {
+  grid-row: 4;
+  flex-wrap: wrap;
+  border-width: 1px 0 0;
+}
+
+.provider-editor-footer > span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.provider-editor-footer > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+@media (max-width: 740px), (max-height: 450px) {
+  .provider-editor-dialog { --editor-padding: 16px; }
+
+  .provider-editor-body {
+    display: block;
+    overflow: auto;
+  }
+
+  .provider-connection {
+    overflow: visible;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--workspace-divider);
+  }
+
+  .provider-fetch-error,
+  .provider-models-table { overflow: visible; }
+  .provider-fetch-error { max-height: none; }
+}
+
+@media (max-width: 520px), (max-height: 450px) {
+  .provider-editor-header,
+  .provider-editor-footer { padding-block: 9px; }
+  .provider-editor-footer > span { display: none; }
+}
 </style>

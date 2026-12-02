@@ -29,20 +29,32 @@ function expectGroupExpanded(html: string, controls: string, expanded: boolean):
 }
 
 describe('sidebar saved group rendering', () => {
-  it('shows an accessible skeleton until the AI title is ready without exposing the prompt', async () => {
-    const thread: ThreadItem = { id: 'pending', projectId: 'p1', title: 'raw user prompt',
+  it.each([
+    { group: 'project', projectId: 'p1' },
+    { group: 'global', projectId: undefined }
+  ])('replaces the $group task title skeleton as soon as an input title is available', async ({ projectId }) => {
+    const thread: ThreadItem = { id: 'pending', projectId, title: '未命名任务',
       titleGenerating: true, titleSource: 'pending', sessionId: 'saved', messages: [], updatedAt: 1 }
-    const stored = { 'seekclaw-sidebar-expansion-v2': '{"projects":{"p1":true}}' }
+    const stored = { 'seekclaw-sidebar-expansion-v2': '{"projects":{"p1":true},"tasks":true}' }
     const pending = await renderSidebar(stored, [thread])
     expect(pending).toContain('task-title-skeleton')
     expect(pending).toContain('aria-busy="true"')
-    expect(pending).toContain('正在生成任务标题')
-    expect(pending).not.toContain('raw user prompt')
+    expect(pending).toContain('aria-label="正在生成任务标题"')
+
+    thread.title = '修复侧栏显示'
+    thread.titleSource = 'input'
+    const input = await renderSidebar(stored, [thread])
+    expect(input).toContain('class="thread-row-title">修复侧栏显示</span>')
+    expect(input).not.toContain('task-title-skeleton')
+    expect(input).not.toContain('aria-busy="true"')
+
     thread.title = 'AI 总结任务目标'
+    thread.titleSource = 'generated'
     thread.titleGenerating = false
     const ready = await renderSidebar(stored, [thread])
-    expect(ready).not.toContain('task-title-skeleton')
     expect(ready).toContain('AI 总结任务目标')
+    expect(ready).not.toContain('修复侧栏显示')
+    expect(ready).not.toContain('task-title-skeleton')
   })
 
   it('defaults empty and draft-only groups to collapsed', async () => {

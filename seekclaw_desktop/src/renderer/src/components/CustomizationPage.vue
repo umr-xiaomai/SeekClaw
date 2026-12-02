@@ -33,7 +33,7 @@ import {
   X
 } from '@lucide/vue'
 import MarkdownIt from 'markdown-it'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { confirmAction } from '../confirmation'
 import {
   buildMcpTogglePayload,
@@ -48,11 +48,14 @@ import TwoPaneLayout from './TwoPaneLayout.vue'
 
 const props = withDefaults(defineProps<{
   open: boolean
+  embedded?: boolean
+  active?: boolean
   backLabel?: string
   initialTab?: 'plugins' | 'skills'
   daemonConnected?: boolean
   workspacePath?: string
 }>(), {
+  active: true,
   initialTab: 'plugins',
   daemonConnected: true
 })
@@ -80,6 +83,11 @@ export type CustomizationTab = 'plugins' | 'skills'
 export type PluginSubTab = 'public' | 'personal'
 
 const activeTab = ref<CustomizationTab>(props.initialTab)
+const customizationId = useId()
+const tabs = [
+  { id: 'plugins', label: '插件' },
+  { id: 'skills', label: '技能' }
+] as const
 const pluginSubTab = ref<PluginSubTab>('public')
 const pluginSearchQuery = ref('')
 const skillSearchQuery = ref('')
@@ -661,14 +669,51 @@ watch(() => props.initialTab, (tab) => {
   if (tab) activeTab.value = tab
 })
 
+watch(() => props.embedded && (!props.active || !props.open), (hidden) => {
+  if (!hidden) return
+  selectedSkillDetail.value = null
+  closeMcpEditor()
+})
+
+function handleTabKeydown(event: KeyboardEvent): void {
+  const currentIndex = tabs.findIndex((tab) => tab.id === activeTab.value)
+  let nextIndex: number
+  switch (event.key) {
+    case 'ArrowLeft':
+      nextIndex = (currentIndex + tabs.length - 1) % tabs.length
+      break
+    case 'ArrowRight':
+      nextIndex = (currentIndex + 1) % tabs.length
+      break
+    case 'Home':
+      nextIndex = 0
+      break
+    case 'End':
+      nextIndex = tabs.length - 1
+      break
+    default:
+      return
+  }
+  const nextTab = tabs[nextIndex]
+  if (!nextTab) return
+  event.preventDefault()
+  event.stopPropagation()
+  activeTab.value = nextTab.id
+  const tabList = event.currentTarget as HTMLElement
+  tabList.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIndex]?.focus()
+}
+
 function handleKeydown(event: KeyboardEvent): void {
-  if (!props.open) return
+  if (!props.open || !props.active) return
+  if (props.embedded && (event.defaultPrevented || event.isComposing)) return
   if (event.key === 'Escape') {
     if (selectedSkillDetail.value) {
       selectedSkillDetail.value = null
+      if (props.embedded) event.preventDefault()
       event.stopPropagation()
       return
     }
+    if (props.embedded) return
     if (mcpEditorOpen.value) {
       mcpEditorOpen.value = false
       event.stopPropagation()
@@ -688,9 +733,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open" class="customization-workbench embedded-page workspace-destination" role="region" aria-labelledby="customization-title">
-    <TwoPaneLayout storage-key="seekclaw-customization-sidebar-width" :default-width="275" :min-width="190"
-      :max-width="360" aria-label="自定义功能导航">
+  <div v-if="open" class="customization-workbench embedded-page workspace-destination"
+    :class="{ 'customization-workbench--embedded': embedded }" role="region"
+    :aria-labelledby="embedded ? undefined : 'customization-title'" :aria-label="embedded ? '自定义' : undefined">
+    <TwoPaneLayout :embedded="embedded" storage-key="seekclaw-customization-sidebar-width" :default-width="275"
+      :min-width="190" :max-width="360" aria-label="自定义功能导航">
       <template #back>
         <div class="customization-nav-header workspace-page-back-control">
           <button class="page-back-button" type="button" :title="backLabel ?? '返回'" :aria-label="backLabel ?? '返回'" @click="emit('close')">
@@ -746,8 +793,20 @@ onBeforeUnmount(() => {
         <h2 class="workspace-page-title">{{ activeTab === 'plugins' ? '插件' : '技能' }}</h2>
       </template>
 
+      <template #embedded-controls>
+        <div v-if="embedded" class="customization-tabs" role="tablist" aria-label="自定义类别"
+          @keydown="handleTabKeydown">
+          <button v-for="tab in tabs" :id="`${customizationId}-${tab.id}`" :key="tab.id" type="button" role="tab"
+            :aria-selected="activeTab === tab.id" :aria-controls="`${customizationId}-panel`"
+            :tabindex="activeTab === tab.id ? 0 : -1" @click="activeTab = tab.id">
+            {{ tab.label }}
+          </button>
+        </div>
+      </template>
+
       <!-- Main Content Area -->
-      <div class="customization-content">
+      <div class="customization-content" :id="embedded ? `${customizationId}-panel` : undefined"
+        :role="embedded ? 'tabpanel' : undefined" :aria-labelledby="embedded ? `${customizationId}-${activeTab}` : undefined">
         <!-- PLUGINS VIEW -->
         <section v-if="activeTab === 'plugins'" class="tab-view-container">
           <header class="view-header">
@@ -1110,6 +1169,68 @@ onBeforeUnmount(() => {
   background: transparent;
   overflow: hidden;
   position: relative;
+}
+
+.customization-workbench--embedded {
+  container: customization-embedded / inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.customization-workbench--embedded > :deep(.two-pane-embedded),
+.customization-workbench--embedded .customization-content {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
+.customization-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  margin: 0 var(--workspace-inset) 12px;
+  border-bottom: 1px solid var(--workspace-divider);
+}
+
+.customization-tabs button {
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.customization-tabs button:hover,
+.customization-tabs button[aria-selected='true'] {
+  color: var(--text);
+}
+
+.customization-tabs button[aria-selected='true'] {
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.customization-tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+@container customization-embedded (max-width: 420px) {
+  .customization-workbench--embedded .personal-row-card,
+  .customization-workbench--embedded .server-title-line,
+  .customization-workbench--embedded .server-status-line,
+  .customization-workbench--embedded .personal-actions {
+    flex-wrap: wrap;
+  }
+
+  .customization-workbench--embedded .server-name {
+    overflow-wrap: anywhere;
+  }
 }
 
 /* Sidebar Nav */

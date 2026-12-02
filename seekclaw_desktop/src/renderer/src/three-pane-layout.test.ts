@@ -86,6 +86,38 @@ describe('computeThreePaneLayout', () => {
     expect(res.mainWidth).toBe(532)
   })
 
+  it('widens a file preview at 760px when the regular split already caps the preferred width', () => {
+    const input = {
+      availableWidth: 760,
+      sidebarOpen: true,
+      preferredSidebarWidth: 275,
+      rightPanelOpen: true,
+      preferredRightWidth: 560,
+      minRightWidth: 340
+    }
+    const initial = computeThreePaneLayout(input)
+    const widened = computeThreePaneLayout({ ...input, widenRightPanel: true })
+    expect(initial.rightPanelWidth).toBe(395)
+    expect(widened.rightPanelWidth).toBe(517)
+    expect(widened.mainWidth).toBe(243)
+    expect(widened.autoCollapseSidebar).toBe(initial.autoCollapseSidebar)
+    expect(computeThreePaneLayout(input)).toEqual(initial)
+  })
+
+  it('reserves 220px for chat when explicitly widening at 580px', () => {
+    const layout = computeThreePaneLayout({
+      availableWidth: 580,
+      sidebarOpen: false,
+      preferredSidebarWidth: 275,
+      rightPanelOpen: true,
+      preferredRightWidth: 560,
+      minRightWidth: 340,
+      widenRightPanel: true
+    })
+    expect(layout.rightPanelWidth).toBe(360)
+    expect(layout.mainWidth).toBe(220)
+  })
+
   it('handles 2-column mode cleanly when no right panel is open', () => {
     const open = computeThreePaneLayout({
       availableWidth: 1072,

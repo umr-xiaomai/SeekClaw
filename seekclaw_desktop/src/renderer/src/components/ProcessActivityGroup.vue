@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronRight, CircleAlert, FileCode, Globe2, Image, Layers, MessageSquareText, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
+import { Camera, ChevronRight, CircleAlert, FileCode, Globe2, Image, Layers, MessageSquareText, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import type { ToolDiffPreview } from '../conversation-diffs'
 import type { SubAgentActivity, ToolActivity } from '../types'
@@ -9,6 +9,7 @@ import { groupExplorationTools, toolDiffStats, toolDisplayState, toolKind, toolL
 const props = defineProps<{
   tools: readonly DisplayToolActivity[]
   workspace?: string
+  explorationGrouped?: boolean
   reasoning?: readonly string[]
   expanded: boolean
   activityDisclosures: ReadonlySet<string>
@@ -34,10 +35,10 @@ const hasReasoning = computed(() => props.reasoning?.some((text) => text.trim())
 
 const icons = {
   edit: Pencil, shell: SquareTerminal, explore: Search, web: Globe2,
-  plan: Layers, browser: Globe2, image: Image, mcp: Plug, artifact: FileCode, other: Wrench
+  plan: Layers, browser: Globe2, image: Image, capture: Camera, mcp: Plug, artifact: FileCode, other: Wrench
 }
 type GroupKind = keyof typeof icons
-const summaryOrder: readonly GroupKind[] = ['edit', 'explore', 'shell', 'web', 'plan', 'browser', 'image', 'mcp', 'artifact', 'other']
+const summaryOrder: readonly GroupKind[] = ['edit', 'explore', 'shell', 'web', 'plan', 'browser', 'image', 'capture', 'mcp', 'artifact', 'other']
 
 function groupKind(tool: ToolActivity): GroupKind {
   if (tool.name.toLowerCase() === 'web_search') return 'web'
@@ -52,7 +53,8 @@ const summaryLabel: Record<GroupKind, (count: number) => string> = {
   web: (count) => count === 1 ? '已搜索网页' : `搜索了 ${count} 次网页`,
   plan: (count) => `更新了 ${count} 次计划`,
   browser: (count) => `浏览了 ${count} 项`,
-  image: (count) => `查看了 ${count} 次图像`,
+  image: (count) => count === 1 ? '已查看图像' : `查看了 ${count} 次图像`,
+  capture: (count) => count === 1 ? '已截图' : `截取了 ${count} 张截图`,
   mcp: (count) => `调用了 ${count} 次 MCP`,
   artifact: (count) => `生成了 ${count} 个预览`,
   other: (count) => `调用了 ${count} 次工具`
@@ -62,10 +64,11 @@ function awaitsApproval(tool: ToolActivity): boolean {
   return tool.state === 'running' && props.approvalCallIds?.has(tool.callId ?? tool.id) === true
 }
 
-const rows = computed(() => groupExplorationTools(props.tools, props.workspace))
+const rows = computed(() => props.explorationGrouped ? props.tools : groupExplorationTools(props.tools, props.workspace))
 
 const summary = computed(() => {
   const counts = new Map<GroupKind, number>()
+  const failedImageCalls = new Map<GroupKind, number>()
   const editedFiles = new Set<string>()
   let running: ToolActivity | undefined
   let approval: ToolActivity | undefined
@@ -78,6 +81,8 @@ const summary = computed(() => {
     const state = toolDisplayState(tool)
     if (state === 'interrupted') {
       interrupted++
+    } else if (state === 'error' && (kind === 'image' || kind === 'capture')) {
+      failedImageCalls.set(kind, (failedImageCalls.get(kind) ?? 0) + 1)
     } else {
       counts.set(kind, (counts.get(kind) ?? 0) + 1)
       if (kind === 'edit') editedFiles.add(tool.filePath || toolTarget(tool) || tool.id)
@@ -110,9 +115,13 @@ const summary = computed(() => {
   let primaryKind: GroupKind | undefined
   for (const kind of summaryOrder) {
     const count = counts.get(kind)
-    if (!count) continue
-    primaryKind ??= kind
-    parts.push(summaryLabel[kind](kind === 'edit' ? editedFiles.size : count))
+    const failures = failedImageCalls.get(kind)
+    if (count || failures) primaryKind ??= kind
+    if (count) parts.push(summaryLabel[kind](kind === 'edit' ? editedFiles.size : count))
+    if (failures) {
+      const label = kind === 'capture' ? '截图失败' : '查看图像失败'
+      parts.push(failures === 1 ? label : `${label} ${failures} 次`)
+    }
   }
   if (interrupted) parts.push(`${interrupted} 项未完成`)
   return {

@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using SeekClaw.Runtime.Providers;
@@ -14,10 +13,11 @@ public sealed partial class Agent
         WorkspaceInfo workspace,
         ModelInfo? pinnedModel,
         string userInput,
-        string finalText,
         CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(userInput)) return;
+        var userText = SessionTitleGenerator.GetUserText(userInput).Trim();
+        if (userText.Length == 0) return;
+        if (userText.Length > 12_000) userText = userText[..12_000];
         var instruction = promptProvider.TryGet("builtin/memory_extract");
         if (instruction is null)
         {
@@ -33,11 +33,8 @@ public sealed partial class Agent
                 {string.Join("\n", existing)}
                 </existing-memory>
                 <current-user-message>
-                {BoundedMemoryInput(userInput)}
+                {userText}
                 </current-user-message>
-                <current-assistant-answer>
-                {BoundedMemoryInput(finalText)}
-                </current-assistant-answer>
                 """;
             var completion = await CollectCompletionAsync(
                 candidate => new LlmRequest
@@ -53,7 +50,10 @@ public sealed partial class Agent
                 },
                 workspace, ct, pinnedModel).ConfigureAwait(false);
 
-            foreach (var content in ParseCrossSessionMemories(completion?.Text))
+            if (completion is null || completion.ErrorMessage is not null || completion.ToolCalls.Count > 0
+                || completion.FinishReason is "error" or "cancelled" or "incomplete" or "length" or "max_tokens") return;
+
+            foreach (var content in ParseCrossSessionMemories(completion.Text, userText))
                 memoryStore.Save(content, workspace, session.Header.Id);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -67,77 +67,54 @@ public sealed partial class Agent
         }
     }
 
-    internal static IReadOnlyList<string> ParseCrossSessionMemories(string? output)
+    internal static IReadOnlyList<string> ParseCrossSessionMemories(string? output, string userInput)
     {
-        if (string.IsNullOrWhiteSpace(output)) return [];
+        if (string.IsNullOrWhiteSpace(output) || string.IsNullOrWhiteSpace(userInput)) return [];
         var text = output.Trim();
-        if (text.StartsWith("```", StringComparison.Ordinal))
+        if (text.StartsWith("```", StringComparison.Ordinal) && text.EndsWith("```", StringComparison.Ordinal))
         {
             var firstNewLine = text.IndexOf('\n');
-            var lastFence = text.LastIndexOf("```", StringComparison.Ordinal);
-            if (firstNewLine >= 0 && lastFence > firstNewLine)
-                text = text[(firstNewLine + 1)..lastFence].Trim();
+            if (firstNewLine > 0 && firstNewLine < text.Length - 3
+                && text[..firstNewLine].TrimEnd() is "```" or "```json")
+                text = text[(firstNewLine + 1)..^3].Trim();
         }
 
-        var candidates = new List<string>();
         try
         {
             using var document = JsonDocument.Parse(text);
-            if (document.RootElement.ValueKind == JsonValueKind.Array)
+            if (document.RootElement.ValueKind != JsonValueKind.Array) return [];
+
+            var normalizedUserInput = NormalizeMemoryText(userInput);
+            var memories = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var candidate in document.RootElement.EnumerateArray())
             {
-                candidates.AddRange(document.RootElement.EnumerateArray()
-                    .Where(item => item.ValueKind == JsonValueKind.String)
-                    .Select(item => item.GetString() ?? ""));
+                if (candidate.ValueKind != JsonValueKind.Object) continue;
+                if (ReadMemoryField(candidate, "kind") is not ("preference" or "convention" or "decision" or "fact")) continue;
+
+                var content = ReadMemoryField(candidate, "content");
+                var evidence = ReadMemoryField(candidate, "evidence");
+                if (content.Length is 0 or > 240 || evidence.Length == 0
+                    || !normalizedUserInput.Contains(evidence, StringComparison.Ordinal)
+                    || SensitiveMemoryRegex().IsMatch(content) || SensitiveMemoryRegex().IsMatch(evidence)) continue;
+
+                if (seen.Add(content)) memories.Add(content);
+                if (memories.Count == 3) break;
             }
-            else if (document.RootElement.ValueKind == JsonValueKind.Object
-                     && document.RootElement.TryGetProperty("memories", out var memoryArray)
-                     && memoryArray.ValueKind == JsonValueKind.Array)
-            {
-                candidates.AddRange(memoryArray.EnumerateArray()
-                    .Where(item => item.ValueKind == JsonValueKind.String)
-                    .Select(item => item.GetString() ?? ""));
-            }
+            return memories;
         }
         catch (JsonException)
         {
-            candidates.Clear();
+            return [];
         }
-
-        // Compatible fallback for models that ignore the JSON-only instruction.
-        if (candidates.Count == 0 && !text.StartsWith('[') && !text.StartsWith('{'))
-            candidates.AddRange(text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-
-        var memories = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var candidate in candidates)
-        {
-            var content = StripListMarker(candidate);
-            if (content.Length == 0 || content.Equals("NONE", StringComparison.OrdinalIgnoreCase)) continue;
-            content = string.Join(' ', content.Split(
-                (char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-            if (content.Length == 0 || SensitiveMemoryRegex().IsMatch(content)) continue;
-            if (content.Length > 500) content = content[..500].Trim();
-            if (seen.Add(content)) memories.Add(content);
-            if (memories.Count == 6) break;
-        }
-        return memories;
     }
 
-    private static string StripListMarker(string value)
-    {
-        var text = value.Trim().TrimStart('-', '*', '•').TrimStart();
-        var dot = text.IndexOf('.');
-        if (dot > 0 && dot <= 3 && text[..dot].All(char.IsDigit) && dot + 1 < text.Length)
-            text = text[(dot + 1)..].TrimStart();
-        return text.Trim().Trim('"').Trim();
-    }
+    private static string ReadMemoryField(JsonElement candidate, string name) =>
+        candidate.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? NormalizeMemoryText(value.GetString() ?? "") : "";
 
-    private static string BoundedMemoryInput(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return "(empty)";
-        text = text.Trim();
-        return text.Length <= 12_000 ? text : text[..12_000] + "\n...(truncated)";
-    }
+    private static string NormalizeMemoryText(string text) =>
+        string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     [GeneratedRegex(@"(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:api[_-]?key|access[_-]?token|secret|password|passwd)\b\s*[:=]\s*\S+|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SensitiveMemoryRegex();

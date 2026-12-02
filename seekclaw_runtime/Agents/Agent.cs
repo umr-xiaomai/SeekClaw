@@ -57,7 +57,8 @@ public sealed partial class Agent(
     SeekClaw.Runtime.Skills.SkillManager? skills = null,
     SessionGoalStore? goals = null,
     IMcpManager? mcp = null,
-    CircuitBreaker? circuitBreaker = null)
+    CircuitBreaker? circuitBreaker = null,
+    SeekClaw.Runtime.SubAgents.ISubAgentRegistry? subAgentRegistry = null)
 {
     public async Task<AgentTurnResult> RunTurnAsync(
         AgentSession session,
@@ -192,6 +193,8 @@ public sealed partial class Agent(
                 turnSelection = null;
             else if (pinSessionModel && session.Header.ModelRef is not null)
                 turnSelection ??= session.Header.ReasoningLevel;
+            var ultraDelegationSettled = false;
+            var nudgedUnsupportedUltraCalls = false;
             events.Publish(new WorkflowEvent(0, "start", "开始任务"));
             while (true)
             {
@@ -251,9 +254,6 @@ public sealed partial class Agent(
 
                 events.Publish(new StatusEvent("Thinking"));
                 PublishWorkflow(step, "think", "思考");
-                if (step == 1 && userMessage.Images is { Count: > 0 })
-                    foreach (var image in userMessage.Images)
-                        events.Publish(new ImageViewedEvent(image.Id, image.Name, image.MediaType));
 
                 var (completion, invokedModel, streamFailure, tools, invokedSelection) = await StreamOnceAsync(
                     model, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
@@ -276,6 +276,51 @@ public sealed partial class Agent(
                         continue;
                     }
                 }
+                var unsupportedUltraCalls = invokedSelection == ReasoningLevel.Ultra
+                    && !isChild && !invokedModel.Capabilities.ToolCalling && completion.ToolCalls.Count > 0;
+                if (unsupportedUltraCalls)
+                    completion = completion with { ToolCalls = [] };
+
+                using var ultraApprovals = !ultraDelegationSettled && !isChild && invokedSelection == ReasoningLevel.Ultra
+                    && !finalizingGoal && completion.CanCaptureContextUsage ? new SemaphoreSlim(1) : null;
+                var authoredAssignments = ultraApprovals is null ? [] : AuthoredUltraAssignments(completion.ToolCalls, tools);
+
+                Task<UltraDelegationBatch?> TryDelegateUltraAsync(string? authoredBatchId = null)
+                {
+                    if (ultraApprovals is null || ultraDelegationSettled || ct.IsCancellationRequested)
+                        return Task.FromResult<UltraDelegationBatch?>(null);
+                    goal?.Refresh();
+                    if (goal?.IsPaused == true || goal?.HasCompletionRequest == true)
+                        return Task.FromResult<UltraDelegationBatch?>(null);
+
+                    // Settle at the accepted-response boundary. Candidate preparation, retries and
+                    // context-overflow replays cannot start the same batch again.
+                    ultraDelegationSettled = true;
+                    if (authoredAssignments.Length >= UltraDelegationTarget)
+                        return Task.FromResult<UltraDelegationBatch?>(null);
+                    return DelegateUltraAsync(session, workspace, sessionWorkspace, invokedModel,
+                        effectiveNetworkEnabled, turnRequestId, goal, step, authoredAssignments.SingleOrDefault().Task,
+                        authoredBatchId, ultraApprovals, ct);
+                }
+
+                void AppendUltraFindings(UltraDelegationReport report)
+                {
+                    var instruction = ChatMessage.User(report.Text);
+                    sessionStore.Append(session, instruction, suggestInputTitle: false);
+                    turnInstructions.Add(instruction);
+                }
+
+                // A tool-free response may be a draft that ignored Commander's delegation request.
+                // Hold off on persisting it until the runtime knows whether it has findings to synthesize.
+                UltraDelegationReport? ultraReport = null;
+                if (completion.ToolCalls.Count == 0 && !ct.IsCancellationRequested)
+                    ultraReport = PersistUltraDelegation(session,
+                        await TryDelegateUltraAsync().ConfigureAwait(false), ct);
+                var synthesizeUltra = ultraReport?.HasFindings == true;
+                if (synthesizeUltra && (completion.Text.Length > 0 || completion.Thinking.Length > 0))
+                    events.Publish(new AssistantStreamResetEvent(invokedModel.Ref,
+                        completion.Text.Length, completion.Thinking.Length));
+
                 var assistant = new ChatMessage
                 {
                     Role = ChatRole.Assistant,
@@ -288,20 +333,26 @@ public sealed partial class Agent(
                     ToolCalls = completion.ToolCalls.Count > 0 ? completion.ToolCalls : null,
                     ToolBatchId = completion.ToolCalls.Count > 0 ? Guid.NewGuid().ToString("N") : null,
                     ContextCompacted = contextState.PendingCompaction,
-                    ViewedImages = step == 1
-                        ? userMessage.Images?.Select(image => new ChatImageReference(image.Id, image.Name)).ToList()
-                        : null,
                 };
+                var historyMessage = synthesizeUltra
+                    ? new ChatMessage
+                    {
+                        Role = ChatRole.User,
+                        Text = ultraReport!.Text,
+                        ContextCompacted = assistant.ContextCompacted,
+                    }
+                    : assistant;
                 if (completion.RequestUsage is { } requestUsage && requestUsage.Step > lastUsageStep)
                 {
                     turnUsage = SessionTurnUsage.Add(turnUsage, requestUsage);
                     lastUsageStep = requestUsage.Step;
-                    sessionStore.AppendWithTurnUsage(session, assistant, turnMessageIndex, turnUsage);
+                    sessionStore.AppendWithTurnUsage(session, historyMessage, turnMessageIndex, turnUsage);
                 }
                 else
                 {
-                    sessionStore.Append(session, assistant);
+                    sessionStore.Append(session, historyMessage, suggestInputTitle: false);
                 }
+                if (synthesizeUltra) turnInstructions.Add(historyMessage);
                 contextState.PendingCompaction = false;
                 PinFirstAnswer(pinnedModel, invokedModel, invokedSelection, completion);
                 if (completion.ErrorMessage is { } completionError)
@@ -313,6 +364,27 @@ public sealed partial class Agent(
                 // StreamOnceAsync preserves partial text on cancellation. Stop the turn after
                 // persisting that text instead of reporting the cancelled request as completed.
                 ct.ThrowIfCancellationRequested();
+
+                if (synthesizeUltra)
+                {
+                    finalText = "";
+                    truncatedSteps = 0;
+                    isContinuation = false;
+                    continue;
+                }
+                if (unsupportedUltraCalls && !nudgedUnsupportedUltraCalls && string.IsNullOrWhiteSpace(completion.Text))
+                {
+                    nudgedUnsupportedUltraCalls = true;
+                    if (ultraReport is not null)
+                        AppendUltraFindings(ultraReport);
+                    else
+                        sessionStore.Append(session, ChatMessage.User(
+                            ">>> [System Directive: This model cannot call tools. Respond in text using available context.]"),
+                            suggestInputTitle: false);
+                    truncatedSteps = 0;
+                    isContinuation = false;
+                    continue;
+                }
 
                 if (completion.Text.Length > 0)
                 {
@@ -387,82 +459,96 @@ public sealed partial class Agent(
                     }
 
                     var readOnlyBatch = new List<ToolCallRequest>();
-                    foreach (var call in completion.ToolCalls)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        if (commandLoop.StopReason is not null)
-                        {
-                            // Supply a result for every requested ID, including calls
-                            // skipped when an earlier call in this batch stopped the turn.
-                            SkipToolCall(session, call, "Tool not executed because this turn stopped after repeated command attempts without progress.");
-                            continue;
-                        }
-                        var resolved = toolRegistry.Resolve(call.Name);
-                        if (resolved is not null
-                            && !resolved.Mutating
-                            && !resolved.Name.Equals("browser", StringComparison.OrdinalIgnoreCase)
-                            && !resolved.Name.Equals("subagent", StringComparison.OrdinalIgnoreCase)
-                            && resolved is not (GoalTool or McpToolSearchTool))
-                        {
-                            readOnlyBatch.Add(call);
-                        }
-                        else
-                        {
-                            if (readOnlyBatch.Count > 0)
-                            {
-                                foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
-                                var batchResults = await Task.WhenAll(readOnlyBatch.Select(c =>
-                                    ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId))).ConfigureAwait(false);
-                                for (var i = 0; i < batchResults.Length; i++)
-                                {
-                                    var result = batchResults[i];
-                                    mutated |= result.ToolMutated;
-                                    var message = AppendRepeatToolReminderIfNeeded(
-                                        readOnlyBatch[i], result.Message, model,
-                                        ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
-                                    sessionStore.Append(session, message);
-                                }
-                                readOnlyBatch.Clear();
-                            }
+                    Task<UltraDelegationBatch?>? concurrentUltra = null;
+                    UltraDelegationReport? toolFollowupReport = null;
 
-                            var preparedCall = commandLoop.Prepare(call, out var rejection);
-                            if (rejection is not null)
-                            {
-                                SkipToolCall(session, call, rejection);
-                                continue;
-                            }
-                            PublishWorkflow(step, "tool", call.Name);
-                            var started = Stopwatch.GetTimestamp();
-                            var singleResult = await ExecuteToolAsync(
-                                preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
-                            var elapsed = Stopwatch.GetElapsedTime(started);
-                            mutated |= singleResult.ToolMutated;
-                            var singleMessage = AppendRepeatToolReminderIfNeeded(
-                                call, singleResult.Message, model,
-                                ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
-                            sessionStore.Append(session, singleMessage);
-                            commandLoop.Observe(preparedCall, singleResult.Message, elapsed);
-                            if (singleResult.ToolMutated && singleResult.Message.ToolFilePath is not null
-                                && !string.IsNullOrEmpty(singleResult.Message.ToolDiff))
-                                commandLoop.RecordWorkspaceChange();
-                        }
-                    }
-
-                    if (readOnlyBatch.Count > 0)
+                    async Task RunReadOnlyBatchAsync()
                     {
+                        var canTopUp = authoredAssignments is [{ Call.Name: UltraDelegationToolName } single]
+                            && readOnlyBatch.Contains(single.Call);
                         foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
-                        var batchResults = await Task.WhenAll(readOnlyBatch.Select(c =>
-                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId))).ConfigureAwait(false);
-                        for (var i = 0; i < batchResults.Length; i++)
+                        var runningTools = Task.WhenAll(readOnlyBatch.Select(c =>
+                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id,
+                                effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId,
+                                canTopUp ? ultraApprovals : null)));
+                        if (canTopUp)
                         {
-                            var result = batchResults[i];
+                            // Join before proceeding to the next ordered tool, but persist the synthetic exchange
+                            // only after the provider-authored calls and their results have been paired.
+                            concurrentUltra = TryDelegateUltraAsync(assistant.ToolBatchId);
+                            await Task.WhenAll(runningTools, concurrentUltra).ConfigureAwait(false);
+                        }
+                        var results = await runningTools.ConfigureAwait(false);
+                        for (var i = 0; i < results.Length; i++)
+                        {
+                            var result = results[i];
                             mutated |= result.ToolMutated;
                             var message = AppendRepeatToolReminderIfNeeded(
                                 readOnlyBatch[i], result.Message, model,
                                 ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
                             sessionStore.Append(session, message);
                         }
+                        readOnlyBatch.Clear();
                     }
+
+                    try
+                    {
+                        foreach (var call in completion.ToolCalls)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (commandLoop.StopReason is not null)
+                            {
+                                // Supply a result for every requested ID, including calls
+                                // skipped when an earlier call in this batch stopped the turn.
+                                SkipToolCall(session, call, "Tool not executed because this turn stopped after repeated command attempts without progress.");
+                                continue;
+                            }
+                            var resolved = toolRegistry.Resolve(call.Name);
+                            if (resolved is not null
+                                && !resolved.Mutating
+                                && !resolved.Name.Equals("browser", StringComparison.OrdinalIgnoreCase)
+                                && !resolved.Name.Equals("subagent", StringComparison.OrdinalIgnoreCase)
+                                && resolved is not (GoalTool or McpToolSearchTool))
+                            {
+                                readOnlyBatch.Add(call);
+                            }
+                            else
+                            {
+                                if (readOnlyBatch.Count > 0)
+                                    await RunReadOnlyBatchAsync().ConfigureAwait(false);
+
+                                var preparedCall = commandLoop.Prepare(call, out var rejection);
+                                if (rejection is not null)
+                                {
+                                    SkipToolCall(session, call, rejection);
+                                    continue;
+                                }
+                                PublishWorkflow(step, "tool", call.Name);
+                                var started = Stopwatch.GetTimestamp();
+                                var singleResult = await ExecuteToolAsync(
+                                    preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session.Header.Id, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
+                                var elapsed = Stopwatch.GetElapsedTime(started);
+                                mutated |= singleResult.ToolMutated;
+                                var singleMessage = AppendRepeatToolReminderIfNeeded(
+                                    call, singleResult.Message, model,
+                                    ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
+                                sessionStore.Append(session, singleMessage);
+                                commandLoop.Observe(preparedCall, singleResult.Message, elapsed);
+                                if (singleResult.ToolMutated && singleResult.Message.ToolFilePath is not null
+                                    && !string.IsNullOrEmpty(singleResult.Message.ToolDiff))
+                                    commandLoop.RecordWorkspaceChange();
+                            }
+                        }
+                        if (readOnlyBatch.Count > 0)
+                            await RunReadOnlyBatchAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (concurrentUltra is not null)
+                            toolFollowupReport = PersistUltraDelegation(session,
+                                await concurrentUltra.ConfigureAwait(false), ct);
+                    }
+                    ct.ThrowIfCancellationRequested();
                     // Steering must be appended only after every tool result for this
                     // assistant turn. A user message between assistant(tool_calls) and
                     // tool(result) breaks provider pairing and fails the next request.
@@ -481,6 +567,11 @@ public sealed partial class Agent(
                         events.Publish(new AssistantMessageCompletedEvent(stopReason));
                         break;
                     }
+                    // Leave genuine tool exchanges paired before feeding locally delegated findings back.
+                    toolFollowupReport ??= PersistUltraDelegation(session,
+                        await TryDelegateUltraAsync().ConfigureAwait(false), ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (toolFollowupReport is not null) AppendUltraFindings(toolFollowupReport);
                     truncatedSteps = 0;
                     isContinuation = false;
                     continue;
@@ -678,7 +769,7 @@ public sealed partial class Agent(
                 // awaiting it: desktop clients unfreeze on `done`, and blocking that response on
                 // an extra completion made finished answers look stuck for seconds.
                 maintenance = CaptureCrossSessionMemoryAsync(
-                    session, sessionWorkspace, pinnedModel, userInput, finalText, ct);
+                    session, sessionWorkspace, pinnedModel, userInput, ct);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

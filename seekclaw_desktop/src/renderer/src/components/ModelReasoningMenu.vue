@@ -497,7 +497,7 @@ onBeforeUnmount(() => {
 .model-reasoning-trigger.show-prompt { color: light-dark(#6b7280, #b3bac7); }
 .trigger-label { display: flex; align-items: baseline; gap: 4px; min-width: 0; font-size: 12.5px; line-height: 1.4; }
 .trigger-model-name, .model-option-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.trigger-reasoning-label { white-space: nowrap; color: light-dark(#646b78, #b3bac7); }
+.trigger-reasoning-label { flex: none; white-space: nowrap; color: light-dark(#646b78, #b3bac7); }
 
 .model-reasoning-popover {
   --picker-text: light-dark(#18181b, #f0f1f4);

@@ -49,6 +49,7 @@ function applySnapshot(agent: SubAgentActivity, snapshot: RecordData): void {
   const elapsedMs = number(snapshot.elapsedMs) ?? (isTerminal(status) && startedAt !== undefined
     && finishedAt !== undefined ? number(finishedAt - startedAt) : undefined)
   agent.startedAt = startedAt ?? agent.startedAt
+  if (isTerminal(status)) agent.finishedAt = finishedAt ?? agent.finishedAt
   agent.elapsedMs = elapsedMs ?? agent.elapsedMs
   agent.batchId = text(snapshot.batchId) ?? agent.batchId
   agent.childSessionId = text(snapshot.childSessionId ?? snapshot.sessionId) ?? agent.childSessionId
@@ -129,7 +130,7 @@ export function attachSubAgentHistory(thread: ThreadItem, saved: SavedHistory, s
           && (!fallback.runId || !agent.runId || fallback.runId === agent.runId))
         if (!existing) message.subAgents.push({ ...fallback, sourceToolId })
         const agent = existing ?? message.subAgents.at(-1)!
-        agent.batchId ??= text(savedMessage?.toolBatchId)
+        agent.batchId ??= tool.batchId ?? text(savedMessage?.toolBatchId)
         const key = JSON.stringify([sourceToolId, agent.id])
         if (seen.has(key)) continue
         seen.add(key)

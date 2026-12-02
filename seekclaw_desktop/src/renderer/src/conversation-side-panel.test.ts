@@ -1,11 +1,24 @@
 import { computed, watch } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
+import { compileTemplate, parse } from 'vue/compiler-sfc'
+import appSource from './App.vue?raw'
 import { createConversationSidePanels, type SidePanel } from './conversation-side-panel'
 
 const sessionA = 'session:alpha'
 const sessionB = 'session:beta'
 const openBrowser = { kind: 'browser', expanded: false } as const
 const expandedBrowser = { kind: 'browser', expanded: true } as const
+
+describe('conversation dock resize bindings', () => {
+  it('compiles dock resize listeners as Vue component events', () => {
+    const template = parse(appSource).descriptor.template
+    const { code, errors } = compileTemplate({ source: template!.content, filename: 'App.vue', id: 'dock-resize' })
+    expect(errors).toEqual([])
+    expect(code.match(/onResize: _ctx\.panelResize\.\w+/g)?.map(listener => listener.split('.').at(-1))).toEqual([
+      'subagent', 'browser', 'browser', 'artifact', 'file', 'image', 'git'
+    ])
+  })
+})
 
 function memoryStorage() {
   const items = new Map<string, string>()
@@ -61,7 +74,7 @@ describe('createConversationSidePanels', () => {
     const draft = 'draft:composer:project'
     const temporary = 'pending:workspace'
     panels.agentInvoked(draft)
-    panels.update(draft, { widths: { browser: 700 } })
+    panels.update(draft, { widths: { browser: 700, file: 464 } })
     panels.agentInvoked(temporary)
     expect(storage.getItem).not.toHaveBeenCalled()
     expect(storage.setItem).not.toHaveBeenCalled()
@@ -70,7 +83,7 @@ describe('createConversationSidePanels', () => {
     expect(panels.get(draft)).toEqual({ panel: null, widths: {}, browserHandled: false })
     expect(storage.setItem).toHaveBeenCalledTimes(1)
     const restarted = createConversationSidePanels(storage)
-    expect(restarted.get(sessionA)).toEqual({ panel: openBrowser, widths: { browser: 700 }, browserHandled: true })
+    expect(restarted.get(sessionA)).toEqual({ panel: openBrowser, widths: { browser: 700, file: 464 }, browserHandled: true })
     expect(restarted.get(temporary).panel).toBeNull()
   })
 

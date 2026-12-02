@@ -29,24 +29,25 @@ public sealed class ComputerUseTests : IAsyncDisposable
     }
 
     [Fact]
-    public void DefaultConfig_ComputerUseIsDisabled()
+    public void DefaultConfig_ComputerUseIsEnabled()
     {
         var config = new SeekClawConfig();
         Assert.NotNull(config.ComputerUse);
-        Assert.False(config.ComputerUse.Enabled);
+        Assert.True(config.ComputerUse.Enabled);
         Assert.Equal("auto", config.ComputerUse.Driver);
         Assert.True(config.ComputerUse.RequireConfirmation);
         Assert.Equal(30, config.ComputerUse.MaxStepsPerTurn);
     }
 
     [Fact]
-    public void Runtime_DisabledByDefault_RegistersNoComputerTools()
+    public void Runtime_ExplicitlyDisabled_RegistersNoComputerTools()
     {
         var configPath = Path.Combine(_tempDir, "config_disabled.json");
         var statePath = Path.Combine(_tempDir, "state_disabled.json");
+        File.WriteAllText(configPath, """{"computerUse":{"enabled":false}}""");
         var store = new ConfigStore(configPath, statePath);
-        store.Config.ComputerUse.Enabled = false;
 
+        Assert.False(store.Config.ComputerUse.Enabled);
         using var runtime = SeekClawRuntime.Create(_tempDir, store);
 
         Assert.Null(runtime.Tools.Resolve("computer"));
@@ -54,13 +55,11 @@ public sealed class ComputerUseTests : IAsyncDisposable
     }
 
     [Fact]
-    public void Runtime_Enabled_RegistersComputerTools()
+    public void Runtime_DefaultConfig_RegistersComputerTools()
     {
         var configPath = Path.Combine(_tempDir, "config_enabled.json");
         var statePath = Path.Combine(_tempDir, "state_enabled.json");
         var store = new ConfigStore(configPath, statePath);
-        store.Config.ComputerUse.Enabled = true;
-        store.Config.ComputerUse.Driver = "vision";
 
         using var runtime = SeekClawRuntime.Create(_tempDir, store);
 

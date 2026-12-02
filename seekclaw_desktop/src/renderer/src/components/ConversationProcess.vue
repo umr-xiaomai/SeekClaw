@@ -7,15 +7,14 @@ import { type ConversationProcessItem, type ConversationTurnProjection } from '.
 import { animateReverseLineCollapse, captureCollapseSnapshot, type CollapseSnapshot, type ReverseCollapseController } from '../reverse-collapse'
 import { groupSubAgentRuns, isDelegation, isSubAgentPoll, type SubAgentExecutionBatch } from '../subagent-groups'
 import { extractThinkingHeading } from '../thinking-status'
-import type { ChatMessage, ImageReference, SubAgentActivity, ToolActivity } from '../types'
+import type { ChatMessage, SubAgentActivity, ToolActivity } from '../types'
 import ConversationMessage from './ConversationMessage.vue'
 import ConversationCompactionNotice from './ConversationCompactionNotice.vue'
 import ConversationWidgets from './ConversationWidgets.vue'
 import ProcessActivityGroup from './ProcessActivityGroup.vue'
 import SubAgentExecutionGroup from './SubAgentExecutionGroup.vue'
 import ToolCallRow from './ToolCallRow.vue'
-import ViewedImagesActivity from './ViewedImagesActivity.vue'
-import { phaseStatusText, preparingToolLabel, type DisplayToolActivity } from './tool-presentation'
+import { groupCompletedFileEdits, groupExplorationTools, phaseStatusText, preparingToolLabel, type DisplayToolActivity } from './tool-presentation'
 
 const props = withDefaults(defineProps<{
   turn: ConversationTurnProjection
@@ -37,6 +36,7 @@ const props = withDefaults(defineProps<{
   /** Open activity disclosures, retained when a virtualized turn leaves the viewport. */
   activityDisclosures?: ReadonlySet<string>
   subAgentDisclosures?: ReadonlyMap<string, boolean>
+  emblemIndices?: ReadonlyMap<string, number>
   /** Read-only rendering (e.g. sub-agent view) keeps copy actions while hiding mutations. */
   readOnly?: boolean
   /** Render the user turn prompt as a compact collapsible disclosure. */
@@ -94,11 +94,12 @@ function hasVisibleMessage(item: ConversationProcessItem): boolean {
     || message.images?.length || message.files?.length || item.widgets.length)
 }
 
-type ActivityStep = { kind: 'activity'; id: string; tools: DisplayToolActivity[]; reasoning: string[] }
+type ActivityStep = {
+  kind: 'activity'; id: string; tools: DisplayToolActivity[]; reasoning: string[]; explorationGrouped?: boolean
+}
 type MessageStep = { kind: 'message'; id: string; item: ConversationProcessItem }
 type BatchStep = { kind: 'batch'; id: string; batch: SubAgentExecutionBatch }
 type ProcessStep = ActivityStep | MessageStep | BatchStep
-  | { kind: 'viewed-images'; id: string; images: ImageReference[] }
   | { kind: 'context-compaction'; id: string; pending?: boolean }
 
 const processSteps = computed(() => {
@@ -107,6 +108,7 @@ const processSteps = computed(() => {
   let lastActivity: ActivityStep | undefined
   let anchor = props.turn.id
   let pendingReasoning: string[] = []
+  let seenBatch = false
 
   function startSegmentAfter(id: string): void {
     anchor = id
@@ -120,7 +122,7 @@ const processSteps = computed(() => {
     }
   }
 
-  function addTool(tool: ToolActivity): void {
+  function ensureActivity(): ActivityStep {
     if (!activity) {
       // Use the section boundary as the key. Updates to a call's result and
       // additional calls in this section keep the same disclosure state.
@@ -129,6 +131,15 @@ const processSteps = computed(() => {
       lastActivity = activity
       steps.push(activity)
     }
+    return activity
+  }
+
+  function flushPostBatchReasoning(): void {
+    if (seenBatch && pendingReasoning.length) ensureActivity()
+  }
+
+  function addTool(tool: ToolActivity): void {
+    const activity = ensureActivity()
     if (!props.turn.running && tool.state === 'running') {
       // A stopped turn can end without a corresponding tool_done event.
       activity.tools.push({ ...tool, state: 'interrupted' })
@@ -138,8 +149,10 @@ const processSteps = computed(() => {
   }
 
   function addBatch(batch: SubAgentExecutionBatch): void {
+    flushPostBatchReasoning()
     const id = `subagent-batch:${batch.id}`
     steps.push({ kind: 'batch', id, batch })
+    seenBatch = true
     startSegmentAfter(id)
   }
 
@@ -152,10 +165,15 @@ const processSteps = computed(() => {
     }
     const visibleTools = new Set(tools)
     const placed = new Set<string>()
+    for (const batch of atMessage) {
+      if (!batch.beforeTools) continue
+      addBatch(batch)
+      placed.add(batch.id)
+    }
     for (const tool of message.tools ?? []) {
       if (visibleTools.has(tool)) addTool(tool)
       for (const batch of atMessage) {
-        if (batch.toolId !== tool.id) continue
+        if (placed.has(batch.id) || batch.toolId !== tool.id) continue
         addBatch(batch)
         placed.add(batch.id)
       }
@@ -163,22 +181,17 @@ const processSteps = computed(() => {
     for (const batch of atMessage) if (!placed.has(batch.id)) addBatch(batch)
   }
 
-  // The runtime records these events immediately before invoking the model.
-  function addModelNotices(message: ChatMessage): void {
+  function addCompactionNotice(message: ChatMessage): void {
     if (message.contextCompacted) {
       const id = `context-compacted:${message.id}`
       steps.push({ kind: 'context-compaction', id })
       startSegmentAfter(id)
     }
-    if (message.viewedImages?.length) {
-      const id = `viewed-images:${message.id}`
-      steps.push({ kind: 'viewed-images', id, images: message.viewedImages })
-      startSegmentAfter(id)
-    }
   }
 
   for (const item of props.turn.process) {
-    addModelNotices(item.message)
+    if (hasVisibleMessage(item) || item.message.contextCompacted) flushPostBatchReasoning()
+    addCompactionNotice(item.message)
     if (hasVisibleMessage(item)) {
       const id = `message:${item.message.id}`
       steps.push({ kind: 'message', id, item })
@@ -189,17 +202,32 @@ const processSteps = computed(() => {
 
   if (props.turn.response) {
     const message = props.turn.response.message
-    addModelNotices(message)
+    addCompactionNotice(message)
     // Older sessions can persist a final answer in a message that also has tools.
     addMessageActivities(message, responseTools.value)
   }
 
+  flushPostBatchReasoning()
   if (!props.turn.running && lastActivity && pendingReasoning.length) lastActivity.reasoning.push(...pendingReasoning)
   if (props.turn.running && props.contextCompaction === 'running') {
     const id = `context-compacted:${props.assistantId ?? props.turn.id}`
     steps.push({ kind: 'context-compaction', id, pending: true })
   }
-  return steps
+  if (props.readOnly) return steps
+  const workspace = props.executionWorkspace || props.workspace
+  const fileEdits = groupCompletedFileEdits(steps.flatMap(step => step.kind === 'activity' ? step.tools : []), workspace)
+  if (!fileEdits.size) return steps
+
+  return steps.filter(step => {
+    if (step.kind !== 'activity' || !step.tools.some(tool => fileEdits.has(tool.id))) return true
+    // Keep the original edit boundaries for exploration, even when a repeat edit disappears.
+    step.tools = groupExplorationTools(step.tools, workspace).flatMap(tool => {
+      const replacement = fileEdits.get(tool.id)
+      return replacement === null ? [] : [replacement ?? tool]
+    })
+    step.explorationGrouped = true
+    return step.tools.length > 0 || step.reasoning.length > 0
+  })
 })
 function awaitsApproval(tool: ToolActivity): boolean {
   return props.approvalCallIds?.has(tool.callId ?? tool.id) === true
@@ -211,8 +239,7 @@ function setSingleToolDisclosure(step: ActivityStep, tool: ToolActivity, expande
   setActivityDisclosure(`tool:${tool.id}`, expanded)
 }
 
-const hasHistory = computed(() => processSteps.value.some(step => step.kind !== 'batch') || (props.turn.running && batches.value.length > 0))
-const showBatchesOutside = computed(() => !props.turn.running && (!isExpanded.value || !hasHistory.value))
+const hasHistory = computed(() => processSteps.value.length > 0)
 const completedAt = ref<number | null>(null)
 function formatTurnDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 500) return ''
@@ -240,23 +267,31 @@ const turnDurationLabel = computed(() => {
 })
 const liveStatus = computed(() => {
   if (!props.turn.running || props.awaitingUser || props.contextCompaction) return null
-  const messages = [...props.turn.process, ...(props.turn.response ? [props.turn.response] : [])]
-    .map((item) => item.message)
-  const current = messages.findLast((message) => message.id === props.assistantId) ?? messages.at(-1)
+  const tail = props.turn.response ?? props.turn.process.at(-1)
+  const currentItem = tail?.message.id === props.assistantId ? tail
+    : props.turn.process.findLast(({ message }) => message.id === props.assistantId) ?? tail
+  const current = currentItem?.message
+  const hasImageAttachment = Boolean(props.turn.user?.message.images?.length)
   if (current?.errorMessage?.trim()) return null
   // Active operations already have dedicated rows.
   if (processSteps.value.some((step) => step.kind === 'activity'
     && step.tools.some((tool) => tool.state === 'running'))) return null
   const p = phaseStatusText(props.phase)
-  if (p) return { label: p, thinking: false }
-  if (current?.preparingTool) return { label: preparingToolLabel(current.preparingTool), thinking: false }
-  if (current?.state === 'thinking' && (current.thinkingActive ?? true)) {
+  if (p) return { label: p, shimmer: false }
+  if (current?.preparingTool) return { label: preparingToolLabel(current.preparingTool), shimmer: false }
+  if (current?.state === 'thinking' && (current.thinkingActive ?? true)
+    && (!hasImageAttachment || current.thinking?.trim())) {
     const heading = extractThinkingHeading(current.thinking)
-    return { label: heading && !/^(思考|thinking)$/i.test(heading) ? heading : '正在思考', thinking: true }
+    return { label: heading && !/^(思考|thinking)$/i.test(heading) ? heading : '正在思考', shimmer: true }
   }
   if (batches.value.some(batch => batch.agents.some(agent => agent.live && agent.status === 'running'))) return null
+  if (hasImageAttachment) {
+    const hasOutput = currentItem && (hasVisibleMessage(currentItem) || currentItem.message.thinking?.trim()
+      || currentItem.message.tools?.length || batches.value.some(batch => batch.messageId === currentItem.message.id))
+    return hasOutput ? null : { label: '等待模型响应…', shimmer: true }
+  }
   if (props.turn.response && current?.id === props.turn.response.message.id && current.content.trim()) return null
-  return { label: '正在思考', thinking: true }
+  return { label: '正在思考', shimmer: true }
 })
 
 const liveProcessRef = ref<HTMLElement | null>(null)
@@ -389,7 +424,7 @@ function onToggle(event: Event): void {
               @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
               @open-sub-agent="emit('openSubAgent', $event)" />
             <ProcessActivityGroup v-else :tools="step.tools" :workspace="executionWorkspace || workspace"
-              :reasoning="turn.running ? undefined : step.reasoning"
+              :exploration-grouped="step.explorationGrouped" :reasoning="turn.running && step.tools.length ? undefined : step.reasoning"
               :expanded="activityDisclosures.has(step.id)" :activity-disclosures="activityDisclosures"
               :approval-call-ids="turn.running ? approvalCallIds : undefined" :active-approval-call-id="activeApprovalCallId"
               @update:expanded="setActivityDisclosure(step.id, $event)" @set-activity-disclosure="setActivityDisclosure"
@@ -397,12 +432,10 @@ function onToggle(event: Event): void {
               @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
               @open-sub-agent="emit('openSubAgent', $event)" />
           </template>
-          <ViewedImagesActivity v-else-if="step.kind === 'viewed-images'" :images="step.images" :image-sources="imageSources"
-            :expanded="activityDisclosures.has(step.id)" @update:expanded="setActivityDisclosure(step.id, $event)" />
           <ConversationCompactionNotice v-else-if="step.kind === 'context-compaction'"
             :message="step.pending ? (phase === '正在压缩并重试' ? phase : '正在压缩上下文') : '上下文已自动压缩'"
             :pending="step.pending" />
-          <SubAgentExecutionGroup v-else-if="step.kind === 'batch'" :group="step.batch" :disclosures="subAgentDisclosures"
+          <SubAgentExecutionGroup v-else-if="step.kind === 'batch'" :group="step.batch" :disclosures="subAgentDisclosures" :emblem-indices="emblemIndices"
             @set-disclosure="(id, open) => emit('setSubAgentDisclosure', id, open)"
             @load-sub-agent="emit('loadSubAgent', $event)" @open-sub-agent="emit('openSubAgent', $event)"
             @open-diff="(path, diff) => emit('openDiff', path, diff)"
@@ -420,14 +453,6 @@ function onToggle(event: Event): void {
 
     <div ref="wipeHostRef" class="collapse-wipe-host" aria-hidden="true" />
 
-    <template v-if="showBatchesOutside">
-      <SubAgentExecutionGroup v-for="batch in batches" :key="batch.id" :group="batch" :disclosures="subAgentDisclosures"
-        @set-disclosure="(id, open) => emit('setSubAgentDisclosure', id, open)"
-        @load-sub-agent="emit('loadSubAgent', $event)" @open-sub-agent="emit('openSubAgent', $event)"
-        @open-diff="(path, diff) => emit('openDiff', path, diff)"
-        @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
-    </template>
-
     <div v-if="turn.response" class="turn-response-host">
       <ConversationMessage :message="turn.response.message" :image-sources="imageSources"
         :widgets="turn.response.widgets" :turn-diff="turnDiff" :session-id="sessionId" :workspace="workspace"
@@ -441,9 +466,9 @@ function onToggle(event: Event): void {
     </div>
     <ConversationWidgets v-else-if="turnDiff" :widgets="[]" :diff="turnDiff"
       @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
-    <div v-if="liveStatus" class="process-tail-status" :class="{ 'process-thinking-row': liveStatus.thinking }"
+    <div v-if="liveStatus" class="process-tail-status" :class="{ 'process-thinking-row': liveStatus.shimmer }"
       role="status" aria-live="polite">
-      <span :class="{ 'thinking-shimmer': liveStatus.thinking }">{{ liveStatus.label }}</span>
+      <span :class="{ 'thinking-shimmer': liveStatus.shimmer }">{{ liveStatus.label }}</span>
     </div>
   </div>
 </template>

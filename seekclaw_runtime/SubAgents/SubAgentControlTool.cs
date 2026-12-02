@@ -26,18 +26,25 @@ public sealed class SubAgentControlTool(IPromptProvider prompts, SubAgentRunner 
         var id = GetString(args, "id") ?? "";
         var name = GetString(args, "name")?.Trim();
         if (string.IsNullOrWhiteSpace(name)) name = null;
-        JsonNode result = GetString(args, "action") switch
+        try
         {
-            "spawn" => await runner.StartAsync(new SubAgentTaskRequest(GetString(args, "role") ?? "general",
-                GetString(args, "task") ?? "", GetString(args, "model"), GetBool(args, "worktree"), name,
-                args["inherit_context"]?.GetValue<bool>() ?? true, GetString(args, "context")), context, ct).ConfigureAwait(false),
-            "send" or "followup" => await runner.SendAsync(id, GetString(args, "task") ?? "", context, ct, GetString(args, "model")).ConfigureAwait(false),
-            "list" => tasks.List(parent),
-            "status" => tasks.Get(parent, id),
-            "wait" => await tasks.WaitAsync(parent, id, GetInt(args, "wait_ms") ?? 1000, ct).ConfigureAwait(false),
-            "cancel" => await tasks.CancelAsync(parent, id, ct).ConfigureAwait(false),
-            _ => throw new ArgumentException("Unknown sub-agent action."),
-        };
-        return ToolResult.Ok(result.ToJsonString(), mutated: false);
+            JsonNode result = GetString(args, "action") switch
+            {
+                "spawn" => await runner.StartAsync(new SubAgentTaskRequest(GetString(args, "role") ?? "general",
+                    GetString(args, "task") ?? "", GetString(args, "model"), GetBool(args, "worktree"), name,
+                    args["inherit_context"]?.GetValue<bool>() ?? true, GetString(args, "context")), context, ct).ConfigureAwait(false),
+                "send" or "followup" => await runner.SendAsync(id, GetString(args, "task") ?? "", context, ct, GetString(args, "model")).ConfigureAwait(false),
+                "list" => tasks.List(parent),
+                "status" => tasks.Get(parent, id),
+                "wait" => await tasks.WaitAsync(parent, id, GetInt(args, "wait_ms") ?? 1000, ct).ConfigureAwait(false),
+                "cancel" => await tasks.CancelAsync(parent, id, ct).ConfigureAwait(false),
+                _ => throw new ArgumentException("Unknown sub-agent action."),
+            };
+            return ToolResult.Ok(result.ToJsonString(), mutated: false);
+        }
+        catch (SubAgentBusyException ex)
+        {
+            return ToolResult.Fail(ex.Message);
+        }
     }
 }

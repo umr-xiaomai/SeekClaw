@@ -46,11 +46,9 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
         existing.modelRef = saved.modelRef ?? undefined
         existing.networkEnabled = saved.networkEnabled ?? true
       } else {
-        threads.value.push({
+        const thread: ThreadItem = {
           id: `${project.id}:session:${saved.id}`,
-          title: saved.titleSource === 'input' || saved.titleSource === 'pending' ? '未命名任务' : saved.title || fallbackTitle,
-          titleSource: saved.titleSource ?? 'manual',
-          provisionalTitle: saved.titleSource === 'input' ? saved.title?.trim() : undefined,
+          title: fallbackTitle,
           projectId: project.id,
           updatedAt: new Date(saved.updatedAt).getTime(),
           messages: [],
@@ -61,7 +59,9 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
           reasoningLevel: normalizeReasoningLevel(saved.reasoningLevel),
           networkEnabled: saved.networkEnabled ?? true,
           archived: Boolean(saved.archived)
-        })
+        }
+        applySessionTitle(thread, saved.titleSource ? saved : { ...saved, title: saved.title || fallbackTitle })
+        threads.value.push(thread)
       }
     }
   } finally {
@@ -94,11 +94,9 @@ export async function refreshGlobalSessions(context: SessionSyncContext): Promis
       existing.modelRef = saved.modelRef ?? undefined
       existing.networkEnabled = saved.networkEnabled ?? true
     } else {
-      threads.value.push({
+      const thread: ThreadItem = {
         id: `global:session:${saved.id}`,
-        title: saved.titleSource === 'input' || saved.titleSource === 'pending' ? '未命名任务' : saved.title || fallbackTitle,
-        titleSource: saved.titleSource ?? 'manual',
-        provisionalTitle: saved.titleSource === 'input' ? saved.title?.trim() : undefined,
+        title: fallbackTitle,
         updatedAt: new Date(saved.updatedAt).getTime(),
         messages: [],
         sessionId: saved.id,
@@ -108,7 +106,9 @@ export async function refreshGlobalSessions(context: SessionSyncContext): Promis
         reasoningLevel: normalizeReasoningLevel(saved.reasoningLevel),
         networkEnabled: saved.networkEnabled ?? true,
         archived: Boolean(saved.archived)
-      })
+      }
+      applySessionTitle(thread, saved.titleSource ? saved : { ...saved, title: saved.title || fallbackTitle })
+      threads.value.push(thread)
     }
   }
 }

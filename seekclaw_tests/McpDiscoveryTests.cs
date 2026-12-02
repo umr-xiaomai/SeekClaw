@@ -533,7 +533,7 @@ public sealed class McpDiscoveryTests : IDisposable
     public async Task Agent_DiscoveryLoadsTheNextRequest_AndCannotBypassSameRequestOrPermissions(string mode, bool canExecute)
     {
         var config = CreateAgentConfig(mode);
-        var factory = new FakeFactory();
+        var factory = new FakeFactory { SuppressPrompts = true };
         var model = new DiscoveryModel();
         var approval = new DenyingApprovalGate();
         await using var pool = new McpConnectionPool(transportFactory: factory.Create);
@@ -541,6 +541,7 @@ public sealed class McpDiscoveryTests : IDisposable
         {
             services.AddSingleton<IConfigStore>(config);
             services.AddSingleton(new SeekClawDatabase(Path.Combine(_directory, "agent.db")));
+            services.AddSingleton<IPromptProvider>(_ => new FilePromptProvider([Path.Combine(AppContext.BaseDirectory, "prompts")]));
             services.AddSingleton<ILlmClientFactory>(model);
             services.AddSingleton<IToolApprovalGate>(approval);
             services.AddSingleton(pool);
@@ -552,6 +553,9 @@ public sealed class McpDiscoveryTests : IDisposable
         Assert.Null(result.Error);
         Assert.Equal("done", result.Text);
         Assert.Equal(3, model.Requests.Count);
+        Assert.Contains("Use the tools declared for this request.", model.Requests[0].System);
+        Assert.Equal(model.Requests[0].System, model.Requests[1].System);
+        Assert.Equal(model.Requests[0].System, model.Requests[2].System);
         Assert.Contains(model.Requests[0].Tools, tool => tool.Name == "tool_search");
         Assert.DoesNotContain(model.Requests[0].Tools, tool => tool.Name.StartsWith("mcp__", StringComparison.Ordinal));
         Assert.Equal(mode != "readonly", model.Requests[1].Tools.Any(tool => tool.Name == "mcp__files__write_file"));
@@ -561,6 +565,7 @@ public sealed class McpDiscoveryTests : IDisposable
         Assert.Equal(mode == "manual" ? 1 : 0, approval.Requests);
 
         await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "New turn", CancellationToken.None);
+        Assert.Equal(model.Requests[0].System, model.Requests[3].System);
         Assert.DoesNotContain(model.Requests[3].Tools, tool => tool.Name.StartsWith("mcp__", StringComparison.Ordinal));
         Assert.Single(factory.Transports);
     }
@@ -638,6 +643,7 @@ public sealed class McpDiscoveryTests : IDisposable
         public Func<CancellationToken, Task>? BeforeInitialize { get; init; }
         public bool Paginated { get; init; }
         public bool CollidingNames { get; init; }
+        public bool SuppressPrompts { get; init; }
         public IMcpTransport Create(string name, McpServerConfig _) { var transport = new FakeTransport(name, this); Transports.Add(transport); return transport; }
     }
 
@@ -674,7 +680,9 @@ public sealed class McpDiscoveryTests : IDisposable
                             Tool("read_secret", "Read restricted material"), Tool("write_file", "Write project files")),
                         ["nextCursor"] = factory.Paginated ? "next" : null };
                     break;
-                case "prompts/list": result = new() { ["prompts"] = new JsonArray(new JsonObject { ["name"] = "guide" }) }; break;
+                case "prompts/list":
+                    result = new() { ["prompts"] = factory.SuppressPrompts ? new JsonArray() : new JsonArray(new JsonObject { ["name"] = "guide" }) };
+                    break;
                 case "prompts/get":
                     PromptCalls++;
                     result = new() { ["messages"] = new JsonArray(new JsonObject

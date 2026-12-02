@@ -225,6 +225,23 @@ describe('sub-agent conversation activity', () => {
     expect(html).not.toContain('已完成工作')
   })
 
+  it('keeps a reused worker in one sidebar row and hides placeholders from all its runs', () => {
+    const completed = { id: 'worker', role: 'researcher', status: 'completed' as const, sourceToolId: 'first-call', runId: 'first-call' }
+    const running = { ...completed, status: 'running' as const, live: true, sourceToolId: 'next-call', runId: 'next-call' }
+    const messages: ChatMessage[] = [
+      { id: 'first-events', role: 'assistant', content: '', createdAt: 1000, subAgents: [completed] },
+      { id: 'first-tools', role: 'assistant', content: '', createdAt: 1100,
+        tools: [{ id: 'first-call', name: 'invoke_subagent', state: 'done' }] },
+      { id: 'next-events', role: 'assistant', content: '', createdAt: 2000, subAgents: [running] },
+      { id: 'next-tools', role: 'assistant', content: '', createdAt: 2100,
+        tools: [{ id: 'next-call', name: 'invoke_subagent', state: 'running' }] }
+    ]
+
+    expect(collectThreadSubAgents(messages)).toEqual([
+      { agent: running, active: true, startedAt: 1000, updatedAt: 2000 }
+    ])
+  })
+
   it('collects deduplicated active and settled thread sub-agents sorted with live ones first', () => {
     const doneAgent = { id: 'a-done', name: 'Demo explainer', role: 'researcher', status: 'completed' as const, sourceToolId: 'call-1' }
     const runningAgent = { id: 'a-live', name: 'Demo scenario', role: 'coder', status: 'running' as const, live: true, sourceToolId: 'call-2' }

@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import { ArrowLeft, Bot, Check, ChevronRight, CircleAlert, LoaderCircle } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import { formatModelName, formatRelativeTime } from '../app-helpers'
 import { buildConversationProjection } from '../conversation-process'
+import { conversationSubAgentEmblemIndices } from '../subagent-groups'
 import type { ToolDiffPreview } from '../conversation-diffs'
 import { subAgentName, subAgentStatusLabel, type ThreadSubAgentEntry } from '../subagent-activity'
 import { createSubAgentConversationSource, emptySubAgentConversation } from '../subagent-conversation'
@@ -13,11 +15,11 @@ import ConversationProcess from './ConversationProcess.vue'
 
 const DEFAULT_PANEL_WIDTH = 520
 const MIN_PANEL_WIDTH = 320
-const MAX_PANEL_WIDTH = 1400
 
 const props = withDefaults(defineProps<{
   agent: SubAgentActivity
   agents?: ThreadSubAgentEntry[]
+  parentEmblemIndices?: ReadonlyMap<string, number>
   sessionId: string
   workspace?: string
   width?: number
@@ -31,7 +33,7 @@ const emit = defineEmits<{
   openDiffPreview: [preview: ToolDiffPreview, trigger: HTMLButtonElement]
   openDiff: [path: string, diff: string]
   openBrowserResult: [tool: ToolActivity, sessionId?: string]
-  resize: [width: number]
+  resize: [width: number, phase?: DockResizePhase]
   selectAgent: [agent: SubAgentActivity]
 }>()
 
@@ -41,12 +43,7 @@ const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panelRef = computed(() => panelShell.value?.element)
 const scroller = ref<HTMLElement | null>(null)
 const followOutput = ref(true)
-const resizing = ref(false)
 const nowTick = ref(Date.now())
-
-let resizeStartX = 0
-let resizeStartWidth = props.width
-let pendingWidth = props.width
 let relativeTimer: ReturnType<typeof setInterval> | undefined
 
 const currentAgent = computed<SubAgentActivity>(() => ({
@@ -84,6 +81,7 @@ const streamingAssistantId = computed(() => {
   return lastAssistant?.id
 })
 
+const timelineEmblemIndices = computed(() => conversationSubAgentEmblemIndices(effectiveMessages.value))
 const projection = computed(() => buildConversationProjection(effectiveMessages.value, {
   running: running.value,
   assistantId: streamingAssistantId.value
@@ -108,7 +106,9 @@ const emblemIndexById = computed(() => {
   if (!orderedAgents.some((a) => a.id === currentAgent.value.id)) {
     orderedAgents.unshift(currentAgent.value)
   }
-  return collectSubAgentEmblemIndices(orderedAgents)
+  const indices = collectSubAgentEmblemIndices(orderedAgents)
+  for (const [id, index] of props.parentEmblemIndices ?? []) indices.set(id, index)
+  return indices
 })
 
 const currentEmblem = computed(() => subAgentEmblem(currentAgent.value.id, emblemIndexById.value))
@@ -163,63 +163,15 @@ function onScroll(): void {
   if (element) followOutput.value = element.scrollHeight - element.scrollTop - element.clientHeight < 64
 }
 
-function stopResize(): void {
-  if (!resizing.value) return
-  resizing.value = false
-  emit('resize', pendingWidth)
-  window.removeEventListener('pointermove', handleResize)
-  window.removeEventListener('pointerup', stopResize)
-  window.removeEventListener('pointercancel', stopResize)
-  document.body.classList.remove('is-resizing-git-panel')
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--subagent-panel-width', `${props.width}px`)
-    }
-  })
-}
-
-function handleResize(event: PointerEvent): void {
-  if (!resizing.value) return
-  const viewportWidth = window.innerWidth
-  const maxWidth = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(viewportWidth * 0.85)))
-  const nextWidth = Math.round(resizeStartWidth + resizeStartX - event.clientX)
-  if (nextWidth <= MIN_PANEL_WIDTH - 40) {
-    stopResize()
-    emit('close')
-    return
-  }
-  const clampedWidth = Math.min(maxWidth, Math.max(MIN_PANEL_WIDTH, nextWidth))
-  pendingWidth = clampedWidth
-  if (panelRef.value) {
-    panelRef.value.style.setProperty('--subagent-panel-width', `${clampedWidth}px`)
-  }
-}
-
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0) return
-  event.preventDefault()
-  resizing.value = true
-  resizeStartX = event.clientX
-  resizeStartWidth = panelRef.value?.getBoundingClientRect().width || props.width
-  pendingWidth = resizeStartWidth
-  document.body.classList.add('is-resizing-git-panel')
-  window.addEventListener('pointermove', handleResize)
-  window.addEventListener('pointerup', stopResize)
-  window.addEventListener('pointercancel', stopResize)
-}
-
-function resetPanelWidth(): void {
-  pendingWidth = DEFAULT_PANEL_WIDTH
-  emit('resize', DEFAULT_PANEL_WIDTH)
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--subagent-panel-width', `${props.width}px`)
-    }
-  })
-}
+const { resizing, startResize, resetPanelWidth } = useWorkspaceDockResize({
+  element: () => panelRef.value,
+  defaultWidth: DEFAULT_PANEL_WIDTH,
+  closeBelow: MIN_PANEL_WIDTH - 40,
+  close: () => emit('close'),
+  resize: (width, phase) => emit('resize', width, phase)
+})
 
 onBeforeUnmount(() => {
-  stopResize()
   if (relativeTimer) clearInterval(relativeTimer)
   source.dispose()
 })
@@ -354,6 +306,7 @@ onBeforeUnmount(() => {
               :key="turn.id"
               :turn="turn"
               :image-sources="projection.imageSources"
+              :emblem-indices="timelineEmblemIndices"
               :session-id="childSessionId"
               :workspace="childWorkspace"
               :assistant-id="streamingAssistantId"

@@ -9,6 +9,7 @@ using SeekClaw.Runtime.Mcp;
 using SeekClaw.Runtime.Projects;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Scheduling;
+using SeekClaw.Runtime.Skills;
 using SeekClaw.Runtime.Ssh;
 using SeekClaw.Runtime.Workspaces;
 
@@ -778,73 +779,33 @@ internal sealed partial class DaemonAdminApi(
         return skills.ToJsonString();
     }
 
-    public string ImportSkill(JsonObject parameters)
+    public async Task<string> ImportSkillAsync(JsonObject parameters, CancellationToken cancellationToken)
     {
         var path = RequiredString(parameters, "path");
         var overwrite = parameters["overwrite"]?.GetValue<bool?>() ?? true;
-        string? tempFile = null;
-        string fullPath;
         try
         {
-            if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                path.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            if (SkillImportDownload.IsUrl(path))
             {
-                using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-                var response = httpClient.GetAsync(path).GetAwaiter().GetResult();
-                response.EnsureSuccessStatusCode();
-
-                var fileName = GetDownloadedFileName(response, path);
-                var tempDir = Path.Combine(SeekClawPaths.GetTemporaryDirectory(), $"seekclaw-import-{Guid.NewGuid():N}");
-                Directory.CreateDirectory(tempDir);
-                tempFile = Path.Combine(tempDir, fileName);
-
-                using var fs = File.Create(tempFile);
-                response.Content.CopyTo(fs, null, CancellationToken.None);
-                fullPath = tempFile;
+                await SkillImportDownload.WithFileAsync(path, response => GetDownloadedFileName(response, path),
+                    file => runtime.Skills.ImportGlobalAsync(file, runtime.Workspace, overwrite, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                fullPath = Path.GetFullPath(path);
+                await runtime.Skills.ImportGlobalAsync(Path.GetFullPath(path), runtime.Workspace, overwrite, cancellationToken)
+                    .ConfigureAwait(false);
             }
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or HttpRequestException)
-        {
-            if (tempFile != null && File.Exists(tempFile))
-            {
-                try
-                {
-                    File.Delete(tempFile);
-                    var dir = Path.GetDirectoryName(tempFile);
-                    if (dir != null && Directory.Exists(dir) && dir.Contains("seekclaw-import-"))
-                        Directory.Delete(dir, true);
-                }
-                catch { }
-            }
-            throw new DaemonRequestException($"Invalid skill import path or failed to download: {ex.Message}");
-        }
-
-        try
-        {
-            runtime.Skills.ImportGlobal(fullPath, runtime.Workspace, overwrite);
             return ListSkills();
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+                                   or HttpRequestException or TimeoutException)
+        {
+            throw new DaemonRequestException($"Invalid skill import path or failed to download: {ex.Message}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             throw new DaemonRequestException($"Skill import failed: {ex.Message}");
-        }
-        finally
-        {
-            if (tempFile != null && File.Exists(tempFile))
-            {
-                try
-                {
-                    File.Delete(tempFile);
-                    var dir = Path.GetDirectoryName(tempFile);
-                    if (dir != null && Directory.Exists(dir) && dir.Contains("seekclaw-import-"))
-                        Directory.Delete(dir, true);
-                }
-                catch { }
-            }
         }
     }
 

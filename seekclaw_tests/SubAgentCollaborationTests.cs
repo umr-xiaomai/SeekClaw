@@ -378,13 +378,19 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.DoesNotContain("actual/legacy", actualRequest.System);
         Assert.DoesNotContain("actual/hidden", actualRequest.System);
         Assert.DoesNotContain(new string('z', 200), actualRequest.System);
-        var child = Assert.Single(factory.Requests, request => request.ReasoningLevel != ReasoningLevel.Ultra);
-        Assert.Equal("actual", child.Provider.Id);
-        Assert.Equal("primary", child.Model.Id);
-        Assert.Equal(ReasoningLevel.Auto, child.ReasoningLevel);
-        Assert.DoesNotContain("# Commander mode", child.System);
-        Assert.DoesNotContain(child.Tools, tool => tool.Name is "invoke_subagent" or "subagent");
-        Assert.Equal("actual/primary", Assert.Single(runtime.SubAgentTasks.List(parent.Header.Id))!["model"]!.GetValue<string>());
+        var children = factory.Requests.Where(request => request.ReasoningLevel != ReasoningLevel.Ultra).ToArray();
+        Assert.Equal(2, children.Length);
+        Assert.All(children, child =>
+        {
+            Assert.Equal("actual", child.Provider.Id);
+            Assert.Equal("primary", child.Model.Id);
+            Assert.Equal(ReasoningLevel.Auto, child.ReasoningLevel);
+            Assert.DoesNotContain("# Commander mode", child.System);
+            Assert.DoesNotContain(child.Tools, tool => tool.Name is "invoke_subagent" or "subagent");
+        });
+        var tasks = runtime.SubAgentTasks.List(parent.Header.Id);
+        Assert.Equal(2, tasks.Count);
+        Assert.All(tasks, task => Assert.Equal("actual/primary", task!["model"]!.GetValue<string>()));
     }
 
     [Fact]
@@ -457,27 +463,36 @@ public sealed class SubAgentCollaborationTests : IDisposable
     }
 
     [Fact]
-    public async Task Ultra_NoToolCapability_KeepsCommanderInstructionsButCannotDelegate()
+    public async Task Ultra_NoToolCapability_AllowsLocalDelegationAndDiscardsForgedTools()
     {
         var config = Config();
+        config.Config.Agent.Mode = "auto";
         config.Config.Providers[0].Models[0].Capabilities.ToolCalling = false;
         config.Config.Providers[0].Models.Add(new ModelConfig { Id = "option", SubAgentEnabled = true });
-        var factory = new ScriptedFactory((index, _, _) => Task.FromResult(index == 1
-            ? new LlmCompletion { ToolCalls = [new ToolCallRequest("denied", "subagent",
-                """{"action":"spawn","task":"Read the source"}""")] }
-            : new LlmCompletion { Text = "Done", FinishReason = "stop" }));
+        var factory = new ScriptedFactory((index, request, _) => Task.FromResult(index == 1
+            ? new LlmCompletion { ToolCalls = [new ToolCallRequest("forged", "invoke_subagent",
+                """{"role":"general","task":"This provider call must never execute"}""")], FinishReason = "tool_calls" }
+            : new LlmCompletion { Text = request.ReasoningLevel == ReasoningLevel.Ultra ? "Done" : "Child evidence",
+                FinishReason = "stop" }));
         await using var runtime = Runtime(config, factory);
         var parent = runtime.Sessions.Create(runtime.Workspace);
         var result = await runtime.Agent.RunTurnAsync(parent, runtime.Workspace, "Review the source", CancellationToken.None,
             reasoningLevel: ReasoningLevel.Ultra);
         Assert.Null(result.Error);
-        Assert.Empty(runtime.SubAgentTasks.List(parent.Header.Id));
-        Assert.All(factory.Requests, request =>
+        Assert.Equal("Done", result.Text);
+        var tasks = runtime.SubAgentTasks.List(parent.Header.Id);
+        Assert.Equal(2, tasks.Count);
+        Assert.All(tasks, task => Assert.Equal("researcher", task!["role"]!.GetValue<string>()));
+        var requests = factory.Requests.Where(request => request.ReasoningLevel == ReasoningLevel.Ultra).ToArray();
+        Assert.Equal(2, requests.Length);
+        Assert.All(requests, request =>
         {
             Assert.Contains("# Commander mode", request.System);
             Assert.DoesNotContain("Optional child model IDs", request.System);
             Assert.Empty(request.Tools);
+            Assert.DoesNotContain(request.Messages, message => message.Role == ChatRole.Tool || message.ToolCalls is { Count: > 0 });
         });
+        Assert.Contains(requests[1].Messages, message => message.Role == ChatRole.User && message.Text.Contains("Child evidence"));
     }
 
     [Fact]
@@ -648,6 +663,280 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal("test/model", (string?)details["model"]);
     }
 
+    [Theory]
+    [InlineData("daemon", SubAgentTaskManager.MaxConcurrentRuns)]
+    [InlineData("parent session", SubAgentTaskManager.MaxConcurrentRunsPerParent)]
+    [InlineData("provider", SubAgentTaskManager.MaxConcurrentRunsPerProvider)]
+    public async Task Concurrency_ParallelStartsReserveBeforePreparation(string dimension, int limit)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var records = new ExecutionRecordStore(new SeekClawDatabase(Path.Combine(_root, "limits.db")));
+        await using var manager = new SubAgentTaskManager(records);
+        const int contenders = 16;
+        var start = Signal();
+        var everyoneDecided = Signal();
+        var finishPreparation = Signal();
+        var decided = 0;
+        void Decided()
+        {
+            if (Interlocked.Increment(ref decided) == contenders) everyoneDecided.SetResult();
+        }
+        var attempts = Enumerable.Range(0, contenders).Select(i => Task.Run(async () =>
+        {
+            await start.Task.WaitAsync(timeout.Token);
+            var parent = dimension == "parent session" ? "shared-session" : $"session-{i}";
+            var provider = dimension == "provider" ? (i % 2 == 0 ? "shared" : "SHARED") : $"provider-{i}";
+            try
+            {
+                await manager.StartAsync(parent, provider, async ct =>
+                {
+                    Decided();
+                    await finishPreparation.Task.WaitAsync(ct);
+                    return new SubAgentTaskManager.StartPlan(new JsonObject { ["id"] = $"child-{i}" },
+                        (_, _) => Task.FromResult(new AgentTurnResult("done", false, null)));
+                }, timeout.Token);
+                return null;
+            }
+            catch (SubAgentBusyException ex)
+            {
+                Decided();
+                return ex.Message;
+            }
+        })).ToArray();
+
+        start.SetResult();
+        await everyoneDecided.Task.WaitAsync(timeout.Token);
+        finishPreparation.SetResult();
+        var results = await Task.WhenAll(attempts).WaitAsync(timeout.Token);
+        Assert.Equal(limit, results.Count(result => result is null));
+        Assert.All(results.OfType<string>(), reason => Assert.Contains(dimension, reason));
+        Assert.Equal(limit, records.List("subagent").Count);
+    }
+
+    [Fact]
+    public async Task Concurrency_UsesValidatedProviderForSpawnAndSavedResume()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var config = Config();
+        var formerTarget = new ModelConfig { Id = "former" };
+        config.Config.Providers.Add(RoutingProvider("other", formerTarget, new ModelConfig { Id = "available" }));
+        config.Config.Providers[0].Models.Add(new ModelConfig { Id = "alternative", SubAgentEnabled = true });
+        var blocked = Signal();
+        var factory = new ScriptedFactory(async (index, _, ct) =>
+        {
+            if (index != 1) await blocked.Task.WaitAsync(ct);
+            return new LlmCompletion { Text = "Done", FinishReason = "stop" };
+        });
+        await using var runtime = Runtime(config, factory);
+        var primary = runtime.Models.Resolve("test/model");
+        var runner = runtime.SubAgentRunner;
+        var resumeParent = runtime.Sessions.Create(runtime.Workspace);
+        var resumeContext = Context(runtime, resumeParent, invokedModel: primary);
+        var former = await runner.StartAsync(new("researcher", "Initial task", "other/former"), resumeContext, timeout.Token);
+        var formerId = former["id"]!.GetValue<string>();
+        Assert.Equal("other/former", (string?)(await Finished(runtime, resumeParent.Header.Id, formerId))["model"]);
+        formerTarget.SubAgentEnabled = false;
+
+        var active = new List<(string Parent, string Id)>();
+        for (var i = 0; i < SubAgentTaskManager.MaxUltraConcurrentRunsPerProvider; i++)
+        {
+            var parent = runtime.Sessions.Create(runtime.Workspace);
+            var reasoning = i < SubAgentTaskManager.MaxConcurrentRunsPerProvider
+                ? ReasoningLevel.Auto : ReasoningLevel.Ultra;
+            var task = await runner.StartAsync(new("researcher", "Hold provider slot", i % 2 == 0 ? "TEST/ALTERNATIVE" : "test/model"),
+                Context(runtime, parent, invokedModel: primary, reasoning: reasoning), timeout.Token);
+            active.Add((parent.Header.Id, task["id"]!.GetValue<string>()));
+        }
+
+        var ultra = Context(runtime, resumeParent, invokedModel: primary, reasoning: ReasoningLevel.Ultra);
+        var rejectedSpawn = await Assert.ThrowsAsync<SubAgentBusyException>(() => runner.StartAsync(
+            new("researcher", "Ultra must fall back", "other/available"), ultra, timeout.Token));
+        Assert.Contains($"provider 'test' is busy ({SubAgentTaskManager.MaxUltraConcurrentRunsPerProvider} concurrent runs)", rejectedSpawn.Message);
+        var rejectedResume = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
+            runner.SendAsync(formerId, "Use the saved route", resumeContext, timeout.Token));
+        Assert.Contains($"provider 'test' is busy ({SubAgentTaskManager.MaxConcurrentRunsPerProvider} concurrent runs)", rejectedResume.Message);
+        var unchanged = Assert.IsType<JsonObject>(Assert.Single(runtime.SubAgentTasks.List(resumeParent.Header.Id)));
+        Assert.Equal("other/former", (string?)unchanged["model"]);
+        Assert.Null(unchanged["runs"]);
+
+        var other = await runner.StartAsync(new("researcher", "Non-Ultra cross-provider route", "other/available"), resumeContext, timeout.Token);
+        Assert.Equal("other/available", (string?)other["model"]);
+        foreach (var (parent, id) in active.Skip(SubAgentTaskManager.MaxConcurrentRunsPerProvider - 1))
+            await runtime.SubAgentTasks.CancelAsync(parent, id, timeout.Token);
+        var resumed = await runner.SendAsync(formerId, "Retry saved route", resumeContext, timeout.Token);
+        Assert.Equal("test/model", (string?)resumed["model"]);
+        blocked.SetResult();
+    }
+
+    [Fact]
+    public async Task Concurrency_AdmissionQuotaPreservesDownstreamProviderFailover()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var config = Config();
+        config.Config.Routing.Retry.MaxAttempts = 1;
+        config.Config.Routing.FailoverEnabled = true;
+        config.Config.Providers.Add(RoutingProvider("backup", new ModelConfig { Id = "model" }));
+        config.Config.Routing.Fallback = ["backup/model"];
+        var release = Signal();
+        var downstreamAtCapacity = Signal();
+        var failedOver = Signal();
+        var downstreamCalls = 0;
+        var factory = new ScriptedFactory(async (_, request, ct) =>
+        {
+            if (request.Provider.Id == "test") throw new LlmException("Initial endpoint unavailable", 503);
+            var count = Interlocked.Increment(ref downstreamCalls);
+            if (count == SubAgentTaskManager.MaxConcurrentRunsPerProvider) downstreamAtCapacity.SetResult();
+            if (count == SubAgentTaskManager.MaxConcurrentRunsPerProvider + 1) failedOver.SetResult();
+            await release.Task.WaitAsync(ct);
+            return new LlmCompletion { Text = "Done", FinishReason = "stop" };
+        });
+        await using var runtime = Runtime(config, factory);
+        var runner = runtime.SubAgentRunner;
+        var primary = runtime.Models.Resolve("test/model");
+        for (var i = 0; i < SubAgentTaskManager.MaxConcurrentRunsPerProvider; i++)
+        {
+            var directParent = runtime.Sessions.Create(runtime.Workspace);
+            await runner.StartAsync(new("researcher", "Hold a direct backup slot", "backup/model"),
+                Context(runtime, directParent, invokedModel: primary), timeout.Token);
+        }
+        await downstreamAtCapacity.Task.WaitAsync(timeout.Token);
+
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var context = Context(runtime, parent, invokedModel: primary);
+        var task = await runner.StartAsync(new("researcher", "Fail over from the initial route"), context, timeout.Token);
+        Assert.Equal("test/model", (string?)task["model"]);
+        Assert.False((bool)task["pinnedModel"]!);
+        await failedOver.Task.WaitAsync(timeout.Token);
+        var rejected = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
+            runner.StartAsync(new("researcher", "Request a direct backup slot", "backup/model"), context, timeout.Token));
+        Assert.Contains("provider 'backup'", rejected.Message);
+
+        release.SetResult();
+        var record = await Finished(runtime, parent.Header.Id, (string)task["id"]!);
+        Assert.Equal("completed", (string?)record["status"]);
+        Assert.Equal("backup/model", (string?)record["model"]);
+    }
+
+    [Fact]
+    public async Task Concurrency_ParentUsesSessionAcrossTurnsAndRerouteWaitsForCurrentRun()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await WorktreeManager.GitAsync(_root, ["init"], timeout.Token);
+        await WorktreeManager.GitAsync(_root,
+            ["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-m", "initial"], timeout.Token);
+        var worktreesBefore = await WorktreeManager.GitAsync(_root, ["worktree", "list", "--porcelain"], timeout.Token);
+        var config = Config();
+        config.Config.Providers.Add(RoutingProvider("other", new ModelConfig { Id = "available" }));
+        var blocked = Signal();
+        var factory = new ScriptedFactory(async (_, _, ct) =>
+        {
+            await blocked.Task.WaitAsync(ct);
+            return new LlmCompletion { Text = "Done", FinishReason = "stop" };
+        });
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var runner = runtime.SubAgentRunner;
+        var context = Context(runtime, parent);
+        var first = await runner.StartAsync(new("researcher", "Original run"), context, timeout.Token);
+        for (var i = 1; i < SubAgentTaskManager.MaxConcurrentRunsPerParent; i++)
+            await runner.StartAsync(new("researcher", "Hold parent slot"), context, timeout.Token);
+
+        var nextTurn = Context(runtime, parent, owner: "different-turn-owner");
+        var childCountBefore = CountChildSessions(runtime);
+        var busy = await runner.ExecuteSubTaskAsync(new("researcher", "Busy synchronous request", "other/available"),
+            nextTurn, timeout.Token);
+        Assert.False(busy.Success);
+        Assert.Contains("parent session", busy.Error);
+        var control = new SubAgentControlTool(runtime.Prompts, runner, runtime.SubAgentTasks);
+        var rejected = await control.ExecuteAsync(new JsonObject
+        {
+            ["action"] = "spawn", ["task"] = "Busy isolated request", ["model"] = "other/available", ["worktree"] = true,
+        }, nextTurn, timeout.Token);
+        Assert.False(rejected.Success);
+        Assert.Contains("parent session", rejected.Output);
+        Assert.Equal(SubAgentTaskManager.MaxConcurrentRunsPerParent, runtime.SubAgentTasks.List(parent.Header.Id).Count);
+        Assert.Equal(childCountBefore, CountChildSessions(runtime));
+        Assert.Empty(runtime.Worktrees.List());
+        Assert.Equal(worktreesBefore, await WorktreeManager.GitAsync(_root, ["worktree", "list", "--porcelain"], timeout.Token));
+
+        var separateParent = runtime.Sessions.Create(runtime.Workspace);
+        await runner.StartAsync(new("researcher", "Another session", "other/available"),
+            Context(runtime, separateParent, owner: "different-turn-owner"), timeout.Token);
+        var id = first["id"]!.GetValue<string>();
+        var reroute = runner.SendAsync(id, "Change route after the original run", nextTurn, timeout.Token, "other/available");
+        Assert.False(reroute.IsCompleted);
+        await runtime.SubAgentTasks.CancelAsync(parent.Header.Id, id, timeout.Token);
+        var resumed = await reroute.WaitAsync(timeout.Token);
+        Assert.Equal("other/available", (string?)resumed["model"]);
+        Assert.Equal("cancelled", (string?)Assert.Single(resumed["runs"]!.AsArray())!["status"]);
+        blocked.SetResult();
+    }
+
+    [Fact]
+    public async Task Concurrency_FailedWorktreeStartupDoesNotLeaveAChildOrConsumeCapacity()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var factory = new ScriptedFactory((_, _, _) => Task.FromResult(new LlmCompletion { Text = "Done", FinishReason = "stop" }));
+        await using var runtime = Runtime(Config(), factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var runner = runtime.SubAgentRunner;
+        var context = Context(runtime, parent);
+        for (var i = 0; i <= SubAgentTaskManager.MaxConcurrentRunsPerParent; i++)
+            await Assert.ThrowsAsync<InvalidOperationException>(() => runner.StartAsync(
+                new("researcher", "Isolated startup outside a repository", Isolated: true), context, timeout.Token));
+        Assert.Empty(runtime.SubAgentTasks.List(parent.Header.Id));
+        Assert.Equal(0L, CountChildSessions(runtime));
+        var task = await runner.StartAsync(new("researcher", "Retry without worktree"), context, timeout.Token);
+        Assert.Equal("completed", (string?)(await Finished(runtime, parent.Header.Id, (string)task["id"]!))["status"]);
+    }
+
+    [Fact]
+    public async Task Concurrency_CancelledPreparationAndRejectedRecordReleaseAllReservations()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var records = new ExecutionRecordStore(new SeekClawDatabase(Path.Combine(_root, "limits.db")));
+        await using var manager = new SubAgentTaskManager(records);
+        const string parent = "session";
+        const string provider = "provider";
+        var release = Signal();
+        SubAgentTaskManager.StartPlan Plan(string id) => new(new JsonObject { ["id"] = id }, async (_, ct) =>
+        {
+            await release.Task.WaitAsync(ct);
+            return new AgentTurnResult("done", false, null);
+        });
+
+        records.Put("subagent", "foreign", "other", new JsonObject { ["id"] = "foreign", ["parent"] = "other" });
+        var invalid = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.StartAsync(parent, provider, _ => Task.FromResult(Plan("foreign")), timeout.Token));
+        Assert.Contains("another conversation", invalid.Message);
+        using var cancelStartup = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var enteredPreparation = Signal();
+        var pending = manager.StartAsync(parent, provider, async ct =>
+        {
+            enteredPreparation.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return Plan("cancelled");
+        }, cancelStartup.Token);
+        await enteredPreparation.Task.WaitAsync(timeout.Token);
+        cancelStartup.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Null(records.Get("subagent", "cancelled"));
+
+        for (var i = 0; i < SubAgentTaskManager.MaxConcurrentRunsPerParent; i++)
+            await manager.StartAsync(parent, provider, _ => Task.FromResult(Plan($"child-{i}")), timeout.Token);
+        await manager.StartAsync("other-session", provider, _ => Task.FromResult(Plan("last-provider-slot")), timeout.Token);
+        Assert.Equal(SubAgentTaskManager.MaxConcurrentRunsPerParent, manager.List(parent).Count);
+        release.SetResult();
+    }
+
+    private static long CountChildSessions(SeekClawRuntime runtime)
+    {
+        using var connection = runtime.Database.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT count(*) FROM sessions WHERE parent_session_id IS NOT NULL";
+        return (long)command.ExecuteScalar()!;
+    }
+
     private static ProviderConfig RoutingProvider(string id, params ModelConfig[] models) => new()
     {
         Id = id, Kind = "openai", BaseUrl = $"https://{id}.invalid/v1", Models = [.. models],
@@ -680,10 +969,10 @@ public sealed class SubAgentCollaborationTests : IDisposable
     }
 
     private static ToolContext Context(SeekClawRuntime runtime, AgentSession parent, bool networkEnabled = true,
-        IToolApprovalGate? approval = null, ModelInfo? invokedModel = null, ReasoningLevel reasoning = ReasoningLevel.Auto) => new()
+        IToolApprovalGate? approval = null, ModelInfo? invokedModel = null, ReasoningLevel reasoning = ReasoningLevel.Auto, string? owner = null) => new()
     {
         Workspace = runtime.Workspace, SessionWorkspace = runtime.Workspace, Events = runtime.Events, Agent = runtime.ConfigStore.Config.Agent,
-        SessionId = parent.Header.Id, Owner = parent.Header.Id, NetworkEnabled = networkEnabled, ApprovalGate = approval,
+        SessionId = parent.Header.Id, Owner = owner ?? parent.Header.Id, NetworkEnabled = networkEnabled, ApprovalGate = approval,
         InvokedModel = invokedModel, ReasoningSelection = reasoning,
     };
 

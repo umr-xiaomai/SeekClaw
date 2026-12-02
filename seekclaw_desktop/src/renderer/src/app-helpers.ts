@@ -76,8 +76,10 @@ export interface RuntimeSession extends RuntimeSessionHeader {
     modelRef?: string
     finishReason?: string | null
     errorMessage?: string | null
+    /** Legacy upload notice, ignored during hydration. */
     viewedImages?: Array<{ id: string; name: string }>
     contextCompacted?: boolean
+    toolBatchId?: string
     toolCalls?: Array<{ id?: string; name: string; detail?: string; input?: string }>
     toolCallId?: string
     toolName?: string
@@ -213,6 +215,13 @@ export function mergeSubAgentActivities(messages: ChatMessage[], previous: ChatM
     }
   }
   for (const oldMessage of previous) {
+    for (const oldTool of oldMessage.tools ?? []) {
+      const tool = byToolId.get(oldTool.callId ?? oldTool.id)?.tool
+      if (!tool) continue
+      tool.batchId ??= oldTool.batchId
+      tool.startedAt = oldTool.startedAt ?? tool.startedAt
+      tool.finishedAt = oldTool.finishedAt ?? tool.finishedAt
+    }
     for (const activity of oldMessage.subAgents ?? []) {
       const oldTool = oldMessage.tools?.find((tool) => tool.id === activity.sourceToolId || tool.callId === activity.sourceToolId)
       const source = activity.sourceToolId ? byToolId.get(activity.sourceToolId)
@@ -268,6 +277,10 @@ function retainLiveMessageIds(messages: ChatMessage[], previous: ChatMessage[], 
   }
 }
 
+function validTranscriptTime(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
 export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] = []): ChatMessage[] {
   const messages: ChatMessage[] = []
   const resultCallIds = new Set<string>()
@@ -293,6 +306,8 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
           state: 'done'
         }
         hydrated.callId ??= callId
+        hydrated.finishedAt = validTranscriptTime(item.timestamp)
+        hydrated.batchId ??= saved.messages[assistant.transcriptIndex!]?.toolBatchId
         hydrated.state = item.toolSuccess === false ? 'error' : 'done'
         hydrated.output = item.text
         hydrated.content = item.toolContent ?? undefined
@@ -334,13 +349,15 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
       files: messageFiles,
       thinking: item.thinking,
       modelRef: item.modelRef,
-      viewedImages: item.viewedImages,
       contextCompacted: item.contextCompacted,
       tools: item.toolCalls?.map((call, callIndex) => {
         const callId = call.id?.trim() ? call.id : undefined
         return {
           id: callId ?? `${saved.id}:tool-call:${index}:${callIndex}`,
           callId,
+          batchId: item.toolBatchId,
+          // A synthetic exchange is saved after execution. Its assistant timestamp is not a launch time.
+          startedAt: item.toolBatchId?.startsWith('internal:ultra:') ? undefined : validTranscriptTime(item.timestamp),
           name: call.name,
           detail: call.detail,
           input: call.input,
@@ -352,9 +369,7 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
         ? (item.errorMessage || item.finishReason === 'error' ? 'error' : 'done')
         : undefined,
       errorMessage: item.errorMessage ?? undefined,
-      createdAt: typeof item.timestamp === 'number' && item.timestamp > 0
-        ? item.timestamp
-        : new Date(saved.createdAt).getTime() + index
+      createdAt: validTranscriptTime(item.timestamp) ?? new Date(saved.createdAt).getTime() + index
     }
     messages.push(message)
 

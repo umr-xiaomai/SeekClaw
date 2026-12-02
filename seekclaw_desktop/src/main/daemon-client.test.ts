@@ -31,6 +31,7 @@ describe('DaemonClient', () => {
         socket.write(`${JSON.stringify({ id: request.id, event: 'thinking', data: 'checking' })}\n`)
         socket.write(`${JSON.stringify({ id: request.id, event: 'delta', data: 'hello' })}\n`)
         socket.write(`${JSON.stringify({ id: request.id, event: 'done', data: 'hello' })}\n`)
+        socket.write(`${JSON.stringify({ id: request.id, event: 'usage', data: 'maintenance', requestMethod: 'chat', sessionId: 'session' })}\n`)
       })
     })
     servers.push(server)
@@ -40,14 +41,20 @@ describe('DaemonClient', () => {
     const client = new DaemonClient(endpoint)
     clients.push(client)
     const events: DaemonMessage[] = []
-    client.on('event', (event: DaemonMessage) => events.push(event))
+    const maintenance = new Promise<DaemonMessage>(resolve => {
+      client.on('event', (event: DaemonMessage) => {
+        events.push(event)
+        if (event.event === 'usage') resolve(event)
+      })
+    })
 
     const response = await client.request('chat', { message: 'hello' })
 
     expect(response.event).toBe('done')
     expect(response.data).toBe('hello')
     expect(response.requestMethod).toBe('chat')
-    expect(events.map((event) => event.event)).toEqual(['thinking', 'delta', 'done'])
+    expect(await maintenance).not.toHaveProperty('requestMethod')
+    expect(events.map((event) => event.event)).toEqual(['thinking', 'delta', 'done', 'usage'])
   })
 
   it('rejects a request that never receives any event after timeoutMs', async () => {

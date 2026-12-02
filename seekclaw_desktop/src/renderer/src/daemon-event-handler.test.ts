@@ -412,7 +412,6 @@ describe('createDaemonEventHandler', () => {
 
     emit('status', 'Context compacted')
     const assistantId = thread.assistantId
-    if (step === 1) emit('image_view', 'diagram.png', { imageId: 'diagram' })
     emit('status', 'Thinking')
     emit('model_start', 'openai/model', { step })
     emit('delta', 'The diagram matches.')
@@ -423,8 +422,6 @@ describe('createDaemonEventHandler', () => {
     if (step > 1) {
       expect(thread.messages[1]).toMatchObject({ state: 'done', tools: [{ id: 'read', state: 'done' }] })
       expect(thread.messages[1]?.contextCompacted).toBeUndefined()
-    } else {
-      expect(thread.messages[1]?.viewedImages).toEqual([{ id: 'diagram', name: 'diagram.png' }])
     }
   })
 

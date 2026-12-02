@@ -32,25 +32,29 @@ public sealed class SubAgentRunner(
         if (taskServices is not null)
         {
             var stopwatch = Stopwatch.StartNew();
-            var task = await StartCoreAsync(request, context, synchronous: true, ct).ConfigureAwait(false);
+            JsonObject task;
+            try
+            {
+                task = await StartCoreAsync(request, context, synchronous: true, ct).ConfigureAwait(false);
+            }
+            catch (SubAgentBusyException ex)
+            {
+                return new SubAgentTaskResult(false, "", ex.Message, stopwatch.Elapsed);
+            }
+
+            var parent = Parent(context);
             var id = task["id"]!.GetValue<string>();
             try
             {
-                while (task["status"]?.GetValue<string>() == "running")
-                {
-                    if (ct.IsCancellationRequested)
-                    {
-                        await taskServices.SubAgents.CancelAsync(Parent(context), id, CancellationToken.None).ConfigureAwait(false);
-                        ct.ThrowIfCancellationRequested();
-                    }
-                    task = await taskServices.SubAgents.WaitAsync(Parent(context), id, 1000, ct).ConfigureAwait(false);
-                }
+                await taskServices.SubAgents.WaitForCurrentRunAsync(parent, id, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                await taskServices.SubAgents.CancelAsync(Parent(context), id, CancellationToken.None).ConfigureAwait(false);
+                await taskServices.SubAgents.CancelAsync(parent, id, CancellationToken.None).ConfigureAwait(false);
                 throw;
             }
+            task = taskServices.SubAgents.Get(parent, id);
             stopwatch.Stop();
             return new SubAgentTaskResult(task["status"]?.GetValue<string>() == "completed",
                 task["output"]?.GetValue<string>() ?? "", task["error"]?.GetValue<string>(), stopwatch.Elapsed)
@@ -77,44 +81,95 @@ public sealed class SubAgentRunner(
         var route = ResolveRoute(context, request.ModelOverride ?? (ultra ? null : definition.DefaultModelOverride), ultra);
         var sessions = new SessionStore(taskServices.Database);
         var storageWorkspace = context.SessionWorkspace ?? context.Workspace;
-        var session = sessions.Create(storageWorkspace, networkEnabled: context.NetworkEnabled && context.Agent.NetworkEnabled,
-            parentSessionId: Parent(context));
-        var id = Guid.NewGuid().ToString("N");
+        var parent = Parent(context);
+        var networkEnabled = context.NetworkEnabled && context.Agent.NetworkEnabled;
+        var automatic = synchronous && ultra && !request.Isolated && request.Name is not null
+            && context.ToolBatchId?.StartsWith(Agent.UltraToolBatchPrefix, StringComparison.Ordinal) == true;
+        AgentSession? createdSession = null;
         try
         {
-            var parent = request.InheritContext && !string.IsNullOrWhiteSpace(context.SessionId)
-                ? sessions.Load(context.SessionWorkspace ?? context.Workspace, context.SessionId) : null;
-            var inheritedContext = SubAgentContextBuilder.Build(parent?.Messages ?? [], request.Task, request.Context);
-            if (inheritedContext is not null) sessions.Append(session, ChatMessage.User(inheritedContext));
-            if (request.Isolated)
-                await taskServices.Worktrees.CreateAsync(context.Workspace.Root, session.Header.Id, ct: ct).ConfigureAwait(false);
-            var record = new System.Text.Json.Nodes.JsonObject
+            return await taskServices.SubAgents.StartAsync(parent, route.Model.Provider.Id, ultra, async startupToken =>
             {
-                ["id"] = id, ["sessionId"] = session.Header.Id, ["workspace"] = storageWorkspace.Root,
-                ["sessionWorkspace"] = storageWorkspace.Root, ["sessionGlobal"] = storageWorkspace.IsGlobal,
-                ["executionWorkspace"] = context.Workspace.Root,
-                ["role"] = request.Role, ["name"] = request.Name, ["model"] = route.Model.Ref,
-                ["ultra"] = ultra, ["pinnedModel"] = route.PinModel,
-                ["mode"] = context.Workspace.Config?.Mode ?? context.Agent.Mode,
-                ["networkEnabled"] = context.NetworkEnabled && context.Agent.NetworkEnabled,
-            };
-            var correlation = RunCorrelation.Create(context);
-            correlation.Write(record, request.Task);
-            // Capture the small immutable permission/configuration context; no child depends on its parent's DI lifetime.
-            return await taskServices.SubAgents.StartAsync(Parent(context), record, async (steering, token) =>
-            {
-                var result = await RunSessionAsync(request, context, session, id, synchronous, token, steering, route, correlation).ConfigureAwait(false);
-                return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
+                var reusable = automatic ? FindAutomaticWorker(sessions, parent, storageWorkspace, context.Workspace,
+                    request, route.Model.Ref, context.Workspace.Config?.Mode ?? context.Agent.Mode, networkEnabled) : null;
+                var session = reusable?.Session ?? (createdSession = sessions.Create(storageWorkspace, networkEnabled: networkEnabled,
+                    parentSessionId: parent));
+                var parentSession = request.InheritContext && !string.IsNullOrWhiteSpace(context.SessionId)
+                    ? sessions.Load(storageWorkspace, context.SessionId) : null;
+                var inheritedContext = SubAgentContextBuilder.Build(parentSession?.Messages ?? [], request.Task, request.Context);
+                if (!automatic && inheritedContext is not null) sessions.Append(session, ChatMessage.User(inheritedContext));
+                var runInput = automatic && inheritedContext is not null
+                    ? request.Task + "\n\n" + inheritedContext
+                    : request.Task;
+                if (request.Isolated)
+                    await taskServices.Worktrees.CreateAsync(context.Workspace.Root, session.Header.Id, ct: startupToken).ConfigureAwait(false);
+                var id = reusable?.Record["id"]!.GetValue<string>() ?? Guid.NewGuid().ToString("N");
+                var record = reusable?.Record ?? new JsonObject
                 {
-                    InvokedModelRef = result.ModelRef,
+                    ["id"] = id, ["sessionId"] = session.Header.Id, ["workspace"] = storageWorkspace.Root,
+                    ["sessionWorkspace"] = storageWorkspace.Root, ["sessionGlobal"] = storageWorkspace.IsGlobal,
+                    ["executionWorkspace"] = context.Workspace.Root,
+                    ["role"] = request.Role, ["name"] = request.Name, ["model"] = route.Model.Ref,
+                    ["ultra"] = ultra, ["pinnedModel"] = route.PinModel,
+                    ["mode"] = context.Workspace.Config?.Mode ?? context.Agent.Mode,
+                    ["networkEnabled"] = networkEnabled,
                 };
+                var previousRunId = reusable?.Record["runId"]?.GetValue<string>();
+                var correlation = RunCorrelation.Create(context);
+                correlation.Write(record, request.Task);
+                // Capture the small immutable permission/configuration context; no child depends on its parent's DI lifetime.
+                return new SubAgentTaskManager.StartPlan(record, async (steering, token) =>
+                {
+                    var result = await RunSessionAsync(request, context, session, id, synchronous, token, steering, route, correlation, runInput).ConfigureAwait(false);
+                    return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
+                    {
+                        InvokedModelRef = result.ModelRef,
+                    };
+                }, previousRunId);
             }, ct).ConfigureAwait(false);
         }
         catch
         {
-            try { sessions.Delete(storageWorkspace, session.Header.Id); } catch { }
+            if (createdSession is not null)
+                try { sessions.Delete(storageWorkspace, createdSession.Header.Id); } catch { }
             throw;
         }
+    }
+
+    private (JsonObject Record, AgentSession Session)? FindAutomaticWorker(SessionStore sessions, string parent,
+        WorkspaceInfo storageWorkspace, WorkspaceInfo workspace, SubAgentTaskRequest request, string modelRef,
+        string? mode, bool networkEnabled)
+    {
+        var storageKey = SeekClawDatabase.PathKey(storageWorkspace.Root);
+        var executionKey = SeekClawDatabase.PathKey(workspace.Root);
+        var permissionMode = AgentModeExtensions.Parse(mode);
+        var busy = false;
+        foreach (var record in taskServices!.SubAgents.ListRecords(parent))
+        {
+            if (record["batchId"]?.GetValue<string>()?.StartsWith(Agent.UltraToolBatchPrefix, StringComparison.Ordinal) != true
+                || record["runId"]?.GetValue<string>() is null
+                || record["role"]?.GetValue<string>() != request.Role
+                || record["name"]?.GetValue<string>() != request.Name
+                || !string.Equals(record["model"]?.GetValue<string>(), modelRef, StringComparison.OrdinalIgnoreCase)
+                || record["pinnedModel"]?.GetValue<bool>() != true
+                || record["networkEnabled"]?.GetValue<bool>() != networkEnabled
+                || record["sessionGlobal"]?.GetValue<bool>() != storageWorkspace.IsGlobal
+                || AgentModeExtensions.Parse(record["mode"]?.GetValue<string>()) != permissionMode
+                || record["workspace"]?.GetValue<string>() is not { } storedRoot || SeekClawDatabase.PathKey(storedRoot) != storageKey
+                || record["executionWorkspace"]?.GetValue<string>() is not { } executionRoot || SeekClawDatabase.PathKey(executionRoot) != executionKey
+                || record["sessionId"]?.GetValue<string>() is not { } sessionId)
+                continue;
+            if (record["status"]?.GetValue<string>() == "running" && ProcessIdentity.IsAlive(record))
+            {
+                busy = true;
+                continue;
+            }
+            if (sessions.Load(storageWorkspace, sessionId) is { Header.Archived: false } session
+                && session.Header.ParentSessionId == parent && session.Header.NetworkEnabled == networkEnabled)
+                return (record, session);
+        }
+        if (busy) throw new SubAgentBusyException("The automatic Ultra worker is already running.");
+        return null;
     }
 
     public async Task<System.Text.Json.Nodes.JsonObject> SendAsync(string id, string instruction, ToolContext context,
@@ -160,45 +215,51 @@ public sealed class SubAgentRunner(
                 await taskServices.SubAgents.WaitForCurrentRunAsync(parent, id, ct).ConfigureAwait(false);
             }
         }
-        var session = new SessionStore(taskServices.Database).Load(storageWorkspace, record["sessionId"]!.GetValue<string>())
-            ?? throw new InvalidOperationException("Sub-agent session is missing.");
-        var request = new SubAgentTaskRequest(
-            record["role"]!.GetValue<string>(),
-            instruction,
-            route.Model.Ref,
-            Name: record["name"]?.GetValue<string>());
-        // Preserve the original ceiling if the parent has gained broader permissions since spawning.
-        var mode = AgentModeExtensions.Parse(record["mode"]?.GetValue<string>());
-        var current = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
-        var limitedMode = mode.IsReadOnly() ? mode : current.IsReadOnly() ? current
-            : mode == AgentMode.Manual || current == AgentMode.Manual ? AgentMode.Manual
-            : mode == AgentMode.Guardrail || current == AgentMode.Guardrail ? AgentMode.Guardrail
-            : mode == AgentMode.Edit || current == AgentMode.Edit ? AgentMode.Edit : current;
-        var config = CloneConfig(context.Workspace.Config);
-        config.Mode = limitedMode.ToModeString();
-        var workspace = new WorkspaceInfo { Root = record["executionWorkspace"]?.GetValue<string>() ?? storedRoot,
-            ProjectKinds = context.Workspace.ProjectKinds, Config = config,
-            IsGlobal = context.Workspace.IsGlobal,
-            ConfigurationRoot = context.Workspace.ConfigurationRoot ?? (context.SessionWorkspace ?? context.Workspace).Root,
-            ProjectStateDirectory = context.Workspace.ProjectStateDirectory ?? (context.SessionWorkspace ?? context.Workspace).SeekClawDir };
-        var limitedContext = new ToolContext { Workspace = workspace, Events = context.Events, Agent = context.Agent,
-            SessionId = context.SessionId, Owner = context.Owner, Coordinator = context.Coordinator,
-            SessionWorkspace = storageWorkspace, NetworkEnabled = context.NetworkEnabled && (record["networkEnabled"]?.GetValue<bool>() ?? false),
-            ApprovalGate = context.ApprovalGate, SubAgentDepth = context.SubAgentDepth,
-            InvokedModel = context.InvokedModel, ReasoningSelection = context.ReasoningSelection };
-        session.Header.NetworkEnabled &= record["networkEnabled"]?.GetValue<bool>() ?? false;
-        record["model"] = route.Model.Ref;
-        record["ultra"] = ultra;
-        record["pinnedModel"] = route.PinModel;
-        var correlation = RunCorrelation.Create(context);
-        correlation.Write(record, request.Task);
-        return await taskServices.SubAgents.StartAsync(parent, record, async (steering, token) =>
+        // A route change may have waited for the previous run. Reserve only after it
+        // has finished, using the provider of the newly validated route.
+        return await taskServices.SubAgents.StartAsync(parent, route.Model.Provider.Id, ultra, _ =>
         {
-            var result = await RunSessionAsync(request, limitedContext, session, id, synchronous: false, token, steering, route, correlation).ConfigureAwait(false);
-            return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
+            var session = new SessionStore(taskServices.Database).Load(storageWorkspace, record["sessionId"]!.GetValue<string>())
+                ?? throw new InvalidOperationException("Sub-agent session is missing.");
+            var request = new SubAgentTaskRequest(
+                record["role"]!.GetValue<string>(),
+                instruction,
+                route.Model.Ref,
+                Name: record["name"]?.GetValue<string>());
+            // Preserve the original ceiling if the parent has gained broader permissions since spawning.
+            var mode = AgentModeExtensions.Parse(record["mode"]?.GetValue<string>());
+            var current = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
+            var limitedMode = mode.IsReadOnly() ? mode : current.IsReadOnly() ? current
+                : mode == AgentMode.Manual || current == AgentMode.Manual ? AgentMode.Manual
+                : mode == AgentMode.Guardrail || current == AgentMode.Guardrail ? AgentMode.Guardrail
+                : mode == AgentMode.Edit || current == AgentMode.Edit ? AgentMode.Edit : current;
+            var config = CloneConfig(context.Workspace.Config);
+            config.Mode = limitedMode.ToModeString();
+            var workspace = new WorkspaceInfo { Root = record["executionWorkspace"]?.GetValue<string>() ?? storedRoot,
+                ProjectKinds = context.Workspace.ProjectKinds, Config = config,
+                IsGlobal = context.Workspace.IsGlobal,
+                ConfigurationRoot = context.Workspace.ConfigurationRoot ?? (context.SessionWorkspace ?? context.Workspace).Root,
+                ProjectStateDirectory = context.Workspace.ProjectStateDirectory ?? (context.SessionWorkspace ?? context.Workspace).SeekClawDir };
+            var limitedContext = new ToolContext { Workspace = workspace, Events = context.Events, Agent = context.Agent,
+                SessionId = context.SessionId, Owner = context.Owner, Coordinator = context.Coordinator,
+                SessionWorkspace = storageWorkspace, NetworkEnabled = context.NetworkEnabled && (record["networkEnabled"]?.GetValue<bool>() ?? false),
+                ApprovalGate = context.ApprovalGate, SubAgentDepth = context.SubAgentDepth,
+                InvokedModel = context.InvokedModel, ReasoningSelection = context.ReasoningSelection };
+            session.Header.NetworkEnabled &= record["networkEnabled"]?.GetValue<bool>() ?? false;
+            record["model"] = route.Model.Ref;
+            record["ultra"] = ultra;
+            record["pinnedModel"] = route.PinModel;
+            var correlation = RunCorrelation.Create(context);
+            correlation.Write(record, request.Task);
+            var plan = new SubAgentTaskManager.StartPlan(record, async (steering, token) =>
             {
-                InvokedModelRef = result.ModelRef,
-            };
+                var result = await RunSessionAsync(request, limitedContext, session, id, synchronous: false, token, steering, route, correlation).ConfigureAwait(false);
+                return new AgentTurnResult(result.Output, token.IsCancellationRequested, result.Error)
+                {
+                    InvokedModelRef = result.ModelRef,
+                };
+            });
+            return Task.FromResult(plan);
         }, ct).ConfigureAwait(false);
     }
 
@@ -242,7 +303,8 @@ public sealed class SubAgentRunner(
 
     private async Task<SubAgentTaskResult> RunSessionAsync(SubAgentTaskRequest request, ToolContext context,
         AgentSession? savedSession, string? persistentId, bool synchronous, CancellationToken ct,
-        AgentSteeringQueue? steering = null, SubAgentModelRouting.Route? route = null, RunCorrelation? correlation = null)
+        AgentSteeringQueue? steering = null, SubAgentModelRouting.Route? route = null, RunCorrelation? correlation = null,
+        string? runInput = null)
     {
         if (context.SubAgentDepth >= 1)
         {
@@ -450,7 +512,7 @@ public sealed class SubAgentRunner(
                 turnResult = await isolatedRuntime.Agent.RunTurnAsync(
                     session,
                     childWorkspace,
-                    request.Task,
+                    runInput ?? request.Task,
                     ct,
                     steering: steering,
                     turnRequestId: synchronous ? context.TurnRequestId : null,

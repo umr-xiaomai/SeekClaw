@@ -34,7 +34,7 @@ export interface DaemonEventContext {
 
 function assistantStepHasOutput(message: ChatMessage): boolean {
   return Boolean(message.content || message.thinking || message.errorMessage || message.tools?.length
-    || message.images?.length || message.files?.length || message.viewedImages?.length
+    || message.images?.length || message.files?.length
     || message.subAgentEvents?.length || message.subAgents?.length)
 }
 
@@ -126,6 +126,8 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
   }
 
   return function handleDaemonEvent(event: DaemonMessage): void {
+    // Older daemons reported uploads as image views before invoking the model.
+    if (event.event === 'image_view') return
     if (event.event === 'session.title') {
       const sessionId = event.details?.sessionId
       const thread = typeof sessionId === 'string' ? threads.value.find((item) => item.sessionId === sessionId) : undefined
@@ -363,15 +365,6 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
         }
         break
       }
-      case 'image_view': {
-        if (!message) break
-        const imageId = typeof event.details?.imageId === 'string' ? event.details.imageId : ''
-        if (!imageId) break
-        message.viewedImages ??= []
-        if (!message.viewedImages.some((image) => image.id === imageId))
-          message.viewedImages.push({ id: imageId, name: event.data || '图片' })
-        break
-      }
       case 'tool_start': {
         if (!message) break
         message.preparingTool = undefined
@@ -384,6 +377,8 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
           name: event.data,
           detail: typeof event.details?.summary === 'string' ? event.details.summary : undefined,
           input: typeof event.details?.argumentsJson === 'string' ? event.details.argumentsJson : undefined,
+          batchId: typeof event.details?.batchId === 'string' ? event.details.batchId : undefined,
+          startedAt: Date.now(),
           state: 'running'
         })
         const pending = pendingChildEvents.get(thread)
@@ -403,6 +398,7 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
         const running = findTool()
         if (running) {
           running.state = event.details?.success === false ? 'error' : 'done'
+          running.finishedAt = Date.now()
           running.output = typeof event.details?.output === 'string' ? event.details.output : event.data
           running.content = Array.isArray(event.details?.content)
             ? event.details.content as Array<Record<string, unknown>> : undefined

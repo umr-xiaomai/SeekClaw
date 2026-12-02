@@ -48,16 +48,18 @@ export function subAgentsFromTool(tool: ToolActivity): SubAgentActivity[] {
     const record = object(item)
     const id = text(record?.id)
     if (!record || !id) return []
+    const status = subAgentStatus(record.status)
     return [{
       id,
       role: text(record.role) ?? text(args?.role) ?? 'general',
       name: text(record.name) ?? text(args?.name),
-      status: subAgentStatus(record.status),
+      status,
       task: text(record.task) ?? text(args?.task),
       model: text(record.model) ?? text(args?.model),
-      batchId: text(record.batchId),
+      batchId: text(record.batchId) ?? tool.batchId,
       runId: text(record.runId),
       startedAt: time(record.startedAt),
+      finishedAt: status === 'running' || status === 'unknown' ? undefined : time(record.finishedAt ?? record.updatedAt),
       elapsedMs: duration(record.elapsedMs),
       childSessionId: text(record.childSessionId) ?? text(record.sessionId),
       workspace: text(record.workspace),
@@ -78,6 +80,7 @@ export function subAgentsFromTool(tool: ToolActivity): SubAgentActivity[] {
         : tool.state === 'running' ? 'starting' : 'unknown',
     task: text(args?.task),
     model: text(args?.model),
+    batchId: tool.batchId,
     output: text(tool.output),
     sourceToolId: tool.id,
     live: false
@@ -214,7 +217,7 @@ export function applySubAgentEvent(
   }
   if (!activity) return false
   if (role) activity.role = role
-  activity.batchId = batchId ?? activity.batchId
+  activity.batchId = batchId ?? activity.batchId ?? source?.batchId
   activity.sourceToolId = explicitSourceId ?? activity.sourceToolId
   activity.childSessionId = text(event.details?.childSessionId) ?? activity.childSessionId
   activity.workspace = text(event.details?.workspace) ?? activity.workspace
@@ -239,6 +242,7 @@ export function applySubAgentEvent(
     activity.detail = undefined
     activity.output = undefined
     activity.startedAt = time(event.details?.startedAt) ?? Date.now()
+    activity.finishedAt = undefined
     activity.elapsedMs = undefined
     activity.model = text(event.details?.model)
     appendLifecycle(messages, activity, 'started', current)
@@ -260,6 +264,8 @@ export function applySubAgentEvent(
     activity.model = text(event.details?.model) ?? activity.model
     activity.output = text(event.details?.output) ?? text(event.data)
     activity.elapsedMs = duration(event.details?.elapsedMs) ?? activity.elapsedMs
+    activity.finishedAt = time(event.details?.finishedAt) ?? (activity.startedAt !== undefined && activity.elapsedMs !== undefined
+      ? activity.startedAt + activity.elapsedMs : Date.now())
     activity.steps = activity.steps?.map(tool => tool.state === 'running' ? { ...tool, state: 'interrupted' } : tool)
     appendLifecycle(messages, activity, activity.status, current)
   }
@@ -321,8 +327,10 @@ function isSettledSubAgentStatus(status: SubAgentActivity['status']): boolean {
 /** Collect every unique sub-agent mentioned across a thread's messages with latest status & timestamps. */
 export function collectThreadSubAgents(messages: readonly ChatMessage[]): ThreadSubAgentEntry[] {
   const latest = new Map<string, ThreadSubAgentEntry>()
+  const representedTools = new Set<string>()
 
   const merge = (agent: SubAgentActivity, timestamp?: number): void => {
+    if (!agent.id.startsWith('tool:') && agent.sourceToolId) representedTools.add(agent.sourceToolId)
     const existing = latest.get(agent.id)
     if (existing && isSettledSubAgentStatus(existing.agent.status)
       && !agent.live && (agent.status === 'running' || agent.status === 'starting')) {
@@ -351,12 +359,6 @@ export function collectThreadSubAgents(messages: readonly ChatMessage[]): Thread
     }
   }
 
-  const representedTools = new Set(
-    [...latest.values()]
-      .filter((entry) => !entry.agent.id.startsWith('tool:'))
-      .map((entry) => entry.agent.sourceToolId)
-      .filter(Boolean)
-  )
   for (const [id, entry] of latest) {
     if (id.startsWith('tool:') && entry.agent.sourceToolId && representedTools.has(entry.agent.sourceToolId)) {
       latest.delete(id)

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
 import WorkspaceImageViewer from './WorkspaceImageViewer.vue'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import {
@@ -57,27 +58,35 @@ function loadStoredWidth(): number {
   }
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   tabs: FileViewerTab[]
   activeTabId: string
   workspace?: string
   width?: number
-}>()
+  maximized?: boolean
+}>(), { maximized: undefined })
 
 const emit = defineEmits<{
   selectTab: [id: string]
   closeTab: [id: string]
   openPath: [href: string, workspace?: string]
-  resize: [width: number]
+  resize: [width: number, phase?: DockResizePhase]
+  'update:maximized': [maximized: boolean]
   close: []
 }>()
 
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panelRef = computed(() => panelShell.value?.element)
 const contentRef = ref<HTMLElement | null>(null)
-const panelWidth = ref(loadStoredWidth())
-const isMaximized = ref(false)
-const resizing = ref(false)
+const panelWidth = ref(props.width ?? loadStoredWidth())
+const standaloneResizeWidth = ref<number | null>(null)
+const standaloneMaximized = ref(false)
+const isMaximized = computed(() => props.maximized ?? standaloneMaximized.value)
+
+function setMaximized(value: boolean): void {
+  if (props.maximized === undefined) standaloneMaximized.value = value
+  else emit('update:maximized', value)
+}
 const copiedPath = ref(false)
 
 interface TabState {
@@ -90,10 +99,6 @@ interface TabState {
 const tabStates = ref<Record<string, TabState>>({})
 const pdfObjectUrls = new Map<string, string>()
 
-let resizeStartX = 0
-let resizeStartWidth = 0
-let resizeRafId: number | null = null
-let pendingWidth = panelWidth.value
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 const loadGeneration = new Map<string, number>()
 
@@ -108,10 +113,11 @@ const activePayload = computed(() => {
 })
 
 const effectiveWidth = computed(() => {
+  if (props.width !== undefined) return props.width
   if (isMaximized.value && typeof window !== 'undefined') {
     return Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(window.innerWidth * 0.68)))
   }
-  return props.width ?? panelWidth.value
+  return standaloneResizeWidth.value ?? panelWidth.value
 })
 
 const breadcrumbs = computed(() => {
@@ -353,73 +359,31 @@ function saveWidth(width: number): void {
   }
 }
 
-function stopResize(): void {
-  if (!resizing.value) return
-  resizing.value = false
-  if (resizeRafId !== null) {
-    cancelAnimationFrame(resizeRafId)
-    resizeRafId = null
-  }
-  saveWidth(pendingWidth)
-  emit('resize', pendingWidth)
-  window.removeEventListener('pointermove', handleResize)
-  window.removeEventListener('pointerup', stopResize)
-  window.removeEventListener('pointercancel', stopResize)
-  document.body.classList.remove('is-resizing-git-panel')
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--file-viewer-width', `${effectiveWidth.value}px`)
+const { resizing, startResize, resetPanelWidth } = useWorkspaceDockResize({
+  element: () => panelRef.value,
+  defaultWidth: DEFAULT_PANEL_WIDTH,
+  closeBelow: MIN_PANEL_WIDTH - 60,
+  close: () => emit('close'),
+  resize(width, phase) {
+    if (props.width !== undefined) {
+      emit('resize', width, phase)
+      return
     }
-  })
-}
-
-function handleResize(event: PointerEvent): void {
-  if (!resizing.value) return
-  isMaximized.value = false
-  const maxWidth = Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85)))
-  const nextWidth = Math.round(resizeStartWidth + resizeStartX - event.clientX)
-  if (nextWidth <= MIN_PANEL_WIDTH - 60) {
-    stopResize()
-    emit('close')
-    return
-  }
-  const clamped = Math.min(maxWidth, Math.max(MIN_PANEL_WIDTH, nextWidth))
-  pendingWidth = clamped
-  if (panelRef.value) {
-    panelRef.value.style.setProperty('--file-viewer-width', `${clamped}px`)
-  }
-  if (resizeRafId === null) {
-    resizeRafId = requestAnimationFrame(() => {
-      resizeRafId = null
-      panelWidth.value = pendingWidth
-    })
-  }
-}
-
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0) return
-  event.preventDefault()
-  resizing.value = true
-  resizeStartX = event.clientX
-  resizeStartWidth = panelRef.value?.getBoundingClientRect().width || panelWidth.value
-  pendingWidth = resizeStartWidth
-  document.body.classList.add('is-resizing-git-panel')
-  window.addEventListener('pointermove', handleResize)
-  window.addEventListener('pointerup', stopResize)
-  window.addEventListener('pointercancel', stopResize)
-}
-
-function resetWidth(): void {
-  isMaximized.value = false
-  pendingWidth = DEFAULT_PANEL_WIDTH
-  saveWidth(DEFAULT_PANEL_WIDTH)
-  emit('resize', DEFAULT_PANEL_WIDTH)
-  void nextTick(() => {
-    if (panelRef.value) {
-      panelRef.value.style.setProperty('--file-viewer-width', `${effectiveWidth.value}px`)
+    if (phase === 'cancel') {
+      standaloneResizeWidth.value = null
+      return
     }
-  })
-}
+    standaloneMaximized.value = false
+    const limit = Math.max(MIN_PANEL_WIDTH, Math.floor(window.innerWidth * 0.85))
+    const clamped = Math.min(MAX_PANEL_WIDTH, limit, Math.max(MIN_PANEL_WIDTH, width))
+    if (phase === 'preview') standaloneResizeWidth.value = clamped
+    else {
+      saveWidth(clamped)
+      standaloneResizeWidth.value = null
+      emit('resize', clamped)
+    }
+  }
+})
 
 function handleKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && !event.defaultPrevented && panelRef.value?.getClientRects().length && props.tabs.length > 0) {
@@ -471,7 +435,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  stopResize()
   if (copiedTimer) clearTimeout(copiedTimer)
   for (const key of [...pdfObjectUrls.keys()]) {
     revokePdfUrl(key)
@@ -491,7 +454,7 @@ onBeforeUnmount(() => {
     resize-label="调整文件预览宽度"
     @close="emit('close')"
     @resize-start="startResize"
-    @resize-reset="resetWidth"
+    @resize-reset="resetPanelWidth"
   >
     <template #header>
       <div class="file-viewer-tab-strip" role="tablist" aria-label="已打开的文件">
@@ -525,7 +488,7 @@ onBeforeUnmount(() => {
           class="icon-button-mini"
           :title="isMaximized ? '还原宽度' : '加宽预览'"
           :aria-label="isMaximized ? '还原宽度' : '加宽预览'"
-          @click="isMaximized = !isMaximized"
+          @click="setMaximized(!isMaximized)"
         >
           <Minimize2 v-if="isMaximized" :size="14" />
           <Maximize2 v-else :size="14" />

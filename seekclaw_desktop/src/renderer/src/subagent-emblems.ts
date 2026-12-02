@@ -39,9 +39,10 @@ export function buildFlowerPath(
 }
 
 export const SUBAGENT_EMBLEMS: readonly SubAgentEmblemSpec[] = [
-  { color: '#4c8bf5', path: buildFlowerPath(4, 6.3, 2.7, 1.35, 0) },
-  { color: '#f59331', path: buildFlowerPath(8, 6.4, 3.6, 1.35, 0) },
   { color: '#8b5cf6', path: buildFlowerPath(6, 6.3, 3.2, 1.35, 0) },
+  { color: '#ec4899', path: buildFlowerPath(5, 6.3, 3.1, 1.35, -90) },
+  { color: '#f59331', path: buildFlowerPath(8, 6.4, 3.6, 1.35, 0) },
+  { color: '#4c8bf5', path: buildFlowerPath(4, 6.3, 2.7, 1.35, 0) },
   { color: '#10b981', path: buildFlowerPath(4, 6.3, 2.7, 1.35, 45) }
 ]
 

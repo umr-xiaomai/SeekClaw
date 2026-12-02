@@ -204,6 +204,7 @@ export class DaemonClient extends EventEmitter {
       clearTimeout(request.idleTimer)
       request.idleTimer = undefined
     }
+    delete message.requestMethod
     const requestMethod = request?.method ?? this.localAcpRequests.get(message.id)
     const event = requestMethod ? { ...message, requestMethod } : message
     const question = parseQuestionRequest(event)

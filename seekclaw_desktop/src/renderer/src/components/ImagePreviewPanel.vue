@@ -1,29 +1,21 @@
 <script setup lang="ts">
+import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
 import { Image } from '@lucide/vue'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { DEFAULT_IMAGE_PREVIEW_WIDTH, MAX_IMAGE_PREVIEW_WIDTH, MIN_IMAGE_PREVIEW_WIDTH } from '../image-preview'
+import { DEFAULT_IMAGE_PREVIEW_WIDTH } from '../image-preview'
 import WorkspaceImageViewer from './WorkspaceImageViewer.vue'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 
 const props = defineProps<{ src: string; name: string; width: number }>()
-const emit = defineEmits<{ close: []; resize: [width: number] }>()
+const emit = defineEmits<{ close: []; resize: [width: number, phase?: DockResizePhase] }>()
 const panel = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const closeLabel = '关闭图片预览 (Esc)'
 
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0 || !panel.value?.element) return
-  event.preventDefault()
-  const handle = event.currentTarget as HTMLElement
-  const startX = event.clientX
-  const startWidth = panel.value.element.getBoundingClientRect().width
-  const maxWidth = Math.min(MAX_IMAGE_PREVIEW_WIDTH, Math.max(MIN_IMAGE_PREVIEW_WIDTH, Math.floor(window.innerWidth * .85)))
-  handle.setPointerCapture(event.pointerId)
-  const move = (pointer: PointerEvent) => {
-    emit('resize', Math.min(maxWidth, Math.max(MIN_IMAGE_PREVIEW_WIDTH, startWidth + startX - pointer.clientX)))
-  }
-  handle.addEventListener('pointermove', move)
-  handle.addEventListener('lostpointercapture', () => handle.removeEventListener('pointermove', move), { once: true })
-}
+const { startResize, resetPanelWidth } = useWorkspaceDockResize({
+  element: () => panel.value?.element,
+  defaultWidth: DEFAULT_IMAGE_PREVIEW_WIDTH,
+  resize: (width, phase) => emit('resize', width, phase)
+})
 
 function onEscape(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || event.defaultPrevented || !panel.value?.element?.getClientRects().length) return
@@ -44,7 +36,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onEscape))
 <template>
   <WorkspaceSidePanel ref="panel" class="image-preview-panel" :style="{ '--workspace-panel-width': `${props.width}px` }"
     aria-label="图片预览" :close-label="closeLabel" resize-label="调整图片预览宽度"
-    @close="emit('close')" @resize-start="startResize" @resize-reset="emit('resize', DEFAULT_IMAGE_PREVIEW_WIDTH)">
+    @close="emit('close')" @resize-start="startResize" @resize-reset="resetPanelWidth">
     <template #header>
       <Image :size="16" class="image-preview-icon" aria-hidden="true" />
       <h2 :title="name">{{ name }}</h2>

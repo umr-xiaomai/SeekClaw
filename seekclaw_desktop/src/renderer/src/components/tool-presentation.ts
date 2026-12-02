@@ -1,7 +1,7 @@
 import type { ToolActivity } from '../types'
 import { countDiffLines, parseUnifiedDiff } from '../diff-parser'
 
-type ToolKind = 'shell' | 'edit' | 'read' | 'search' | 'image' | 'browser' | 'plan' | 'mcp' | 'artifact' | 'other'
+type ToolKind = 'shell' | 'edit' | 'read' | 'search' | 'image' | 'capture' | 'browser' | 'plan' | 'mcp' | 'artifact' | 'other'
 
 const commandSessionNames = new Set(['exec_command', 'command_session', 'write_stdin'])
 const shellNames = new Set(['bash', 'cmd', 'powershell', 'sh', 'terminal', ...commandSessionNames])
@@ -43,7 +43,8 @@ export function toolKind(tool: ToolActivity): ToolKind {
   if (tool.diff || fileToolNames.has(name)) return 'edit'
   if (readToolNames.has(name)) return 'read'
   if (searchToolNames.has(name)) return 'search'
-  if (['view_image', 'capture_screen'].includes(name)) return 'image'
+  if (name === 'view_image') return 'image'
+  if (name === 'capture_screen') return 'capture'
   if (['browser', 'web_fetch'].includes(name)) return 'browser'
   if (['update_plan', 'plan'].includes(name)) return 'plan'
   if (name.startsWith('mcp__') || name === 'tool_search') return 'mcp'
@@ -158,7 +159,7 @@ export interface DisplayToolActivity extends ToolActivity {
   explorationAttempts?: readonly ToolActivity[]
 }
 
-function explorationPath(path: string, workspace?: string): string {
+function canonicalToolPath(path: string, workspace?: string): string {
   let raw = path.replace(/\\/g, '/')
   const root = /^(?:[a-z]:\/|\/|ssh:\/\/[^/]+\/)/i
   if (!root.test(raw) && workspace && !/^(?:[a-z]:|~\/)/i.test(raw)) {
@@ -188,7 +189,7 @@ function explorationKey(tool: ToolActivity, workspace?: string): string | undefi
   const args = jsonObject(tool.input) ?? jsonObject(tool.detail)
   if (kind === 'read') {
     const path = tool.filePath || firstText(args, ['path', 'file_path', 'file'])
-    return path ? `read:${explorationPath(path, workspace)}` : undefined
+    return path ? `read:${canonicalToolPath(path, workspace)}` : undefined
   }
   if (kind !== 'search' || !args) return undefined
   const name = tool.name.toLowerCase()
@@ -197,7 +198,7 @@ function explorationKey(tool: ToolActivity, workspace?: string): string | undefi
   if (name !== 'web_search') {
     for (const key of ['path', 'file_path', 'file', 'directory', 'dir']) {
       const path = normalized[key]
-      if (typeof path === 'string' && path) normalized[key] = explorationPath(path, workspace)
+      if (typeof path === 'string' && path) normalized[key] = canonicalToolPath(path, workspace)
     }
   }
   return `${name}:${JSON.stringify(normalized, stableSearchArguments)}`
@@ -245,6 +246,8 @@ export function explorationAttemptRange(tool: ToolActivity): string {
 
 function completedEditPath(tool: ToolActivity): string {
   if (tool.state !== 'done' || toolKind(tool) !== 'edit') return ''
+  // A multi-file patch cannot stand in for the history of any one file.
+  if (tool.diff && /^diff --git [^\n]*\n[\s\S]*?^diff --git /m.test(tool.diff)) return ''
   if (tool.filePath) return tool.filePath
   if (tool.diff) {
     const files = parseUnifiedDiff(tool.diff)
@@ -254,13 +257,14 @@ function completedEditPath(tool: ToolActivity): string {
   return firstText(jsonObject(tool.input) ?? jsonObject(tool.detail), ['path', 'file_path', 'file'])
 }
 
-export function groupCompletedFileEdits(tools: readonly ToolActivity[]): Map<string, DisplayToolActivity | null> {
+export function groupCompletedFileEdits(
+  tools: readonly ToolActivity[], workspace?: string
+): Map<string, DisplayToolActivity | null> {
   const byPath = new Map<string, { path: string; edits: ToolActivity[] }>()
   for (const tool of tools) {
     const path = completedEditPath(tool)
     if (!path) continue
-    const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
-    const key = /^(?:[a-z]:\/|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized
+    const key = canonicalToolPath(path, workspace)
     const group = byPath.get(key)
     if (group) group.edits.push(tool)
     else byPath.set(key, { path, edits: [tool] })
@@ -289,7 +293,8 @@ const labels: Record<ToolKind, readonly [string, string, string]> = {
   edit: ['正在编辑', '已编辑', '编辑失败'],
   read: ['正在读取', '已读取', '读取失败'],
   search: ['正在搜索', '已搜索', '搜索失败'],
-  image: ['正在查看图像', '已查看图像', '查看失败'],
+  image: ['正在查看图像', '已查看图像', '查看图像失败'],
+  capture: ['正在截图', '已截图', '截图失败'],
   browser: ['正在检查页面', '已检查页面', '浏览失败'],
   plan: ['正在更新计划', '已更新计划', '计划更新失败'],
   mcp: ['正在调用 MCP', '已调用 MCP', 'MCP 调用失败'],
@@ -329,6 +334,7 @@ export function preparingToolLabel(toolName?: string): string {
     case 'read': return '正在准备读取文件…'
     case 'search': return '正在准备搜索…'
     case 'image': return '正在准备查看图像…'
+    case 'capture': return '正在准备截图…'
     case 'browser': return '正在准备浏览操作…'
     case 'plan': return '正在准备更新计划…'
     case 'mcp': return '正在准备调用 MCP…'

@@ -10,7 +10,7 @@ import icon from '../../resources/logo.png?asset'
 import type { AppInfo, DaemonMessage, DaemonRequestOptions, OpenLinkResult, RevertDiffItem } from '../shared/ipc.js'
 import { isExecutableLinkPath, resolveMarkdownLinkTarget } from '../shared/markdown-links.js'
 import { readLocalLinkPreview } from './file-preview.js'
-import { ConversationBrowser } from './conversation-browser.js'
+import { BrowserConversationActivity, ConversationBrowser } from './conversation-browser.js'
 import type { BrowserApprovalDecision, BrowserApprovalRequest, BrowserCommand, BrowserPanelLayout } from '../shared/browser.js'
 import { isAcpMethod, stampClientSurface } from '../shared/acp.js'
 import { DaemonClient } from './daemon-client.js'
@@ -31,6 +31,7 @@ import {
 
 const desktopPaths = configureDesktopPaths(app)
 const daemon = new DaemonClient(desktopPaths.daemonEndpoint)
+const browserConversationActivity = new BrowserConversationActivity()
 const pendingApprovals = new PendingApprovalCache()
 const pendingBrowserApprovals = new Map<string, (decision: BrowserApprovalDecision) => void>()
 let mainWindow: BrowserWindow | null = null
@@ -361,7 +362,8 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/browser-window.cjs'),
       rendererFile: join(__dirname, '../renderer/index.html'),
       rendererUrl: is.dev ? process.env.ELECTRON_RENDERER_URL : undefined
-    }
+    },
+    browserConversationActivity
   )
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
@@ -715,7 +717,9 @@ function registerIpc(): void {
       return response
     })
 
-  daemon.on('event', (message) => {
+  daemon.on('event', (message: DaemonMessage) => {
+    const changedSession = browserConversationActivity.observe(message)
+    if (changedSession) conversationBrowser?.publishConversationActivity([changedSession])
     if (message.event === 'browser.cancel') {
       if (typeof message.details?.requestId === 'string') conversationBrowser?.cancel(message.details.requestId)
       return
@@ -760,7 +764,14 @@ function registerIpc(): void {
     lanWebServer.broadcastDaemonEvent(message)
   })
   daemon.on('state', (state) => {
-    if (!state.connected) { pendingApprovals.clear(); browserConnectionGeneration++; browserAttachment = null; conversationBrowser?.cancelAgentRequests() }
+    if (!state.connected) {
+      pendingApprovals.clear()
+      browserConnectionGeneration++
+      browserAttachment = null
+      const changedSessions = browserConversationActivity.clear()
+      conversationBrowser?.publishConversationActivity(changedSessions)
+      conversationBrowser?.cancelAgentRequests()
+    }
     mainWindow?.webContents.send('daemon:state', state)
     lanWebServer.broadcastDaemonState(state)
   })

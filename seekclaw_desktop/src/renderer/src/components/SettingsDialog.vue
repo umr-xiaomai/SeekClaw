@@ -53,9 +53,10 @@ import {
   type McpScope,
   type McpServerSummary
 } from '../mcp-form'
+import { buildProviderUpsertPayload } from '../provider-form'
 import McpEditorDialog from './McpEditorDialog.vue'
 import type { ModelDetailConfig } from './ModelConfigModal.vue'
-import ProviderEditorDialog from './ProviderEditorDialog.vue'
+import ProviderEditorDialog, { type ProviderFormValue } from './ProviderEditorDialog.vue'
 import SelectMenu from './SelectMenu.vue'
 import {
   filterMemories,
@@ -65,7 +66,10 @@ import {
   saveActiveMemoryGroupKey,
   type MemoryGroup
 } from './memory-groups'
-import type { ProjectItem } from '../types'
+import type { ProjectItem, SettingsSection, SettingsWorkspacePage, ThreadItem } from '../types'
+import ArchivedTasksDialog from './ArchivedTasksDialog.vue'
+import CustomizationPage from './CustomizationPage.vue'
+import ScheduledTasksDialog from './ScheduledTasksDialog.vue'
 import TwoPaneLayout from './TwoPaneLayout.vue'
 import UsageDashboard from './UsageDashboard.vue'
 import type {
@@ -78,8 +82,6 @@ import type { WebServerConfig, WebServerHost, WebServerStatus } from '@shared/we
 import type { SshConnectionInfo, SshTestResult } from '../../../shared/ssh'
 import { renderQrData } from '../qr-svg'
 import SshConnectionDialog from './SshConnectionDialog.vue'
-
-type SettingsSection = 'general' | 'appearance' | 'models' | 'mcp' | 'skills' | 'diagnostics' | 'connections' | 'remote' | 'advanced'
 
 interface ProviderInfo {
   id: string
@@ -97,22 +99,6 @@ interface ProviderInfo {
   proxy?: string
   promptCaching: boolean
   active: boolean
-}
-
-interface ProviderFormValue {
-  id: string
-  name: string
-  kind: 'openai' | 'anthropic'
-  baseUrl: string
-  modelListUrl: string
-  apiKey: string
-  models: string
-  modelDetails?: ModelDetailConfig[]
-  enabled: boolean
-  priority: number
-  timeoutSeconds: number
-  proxy: string
-  promptCaching: boolean
 }
 
 interface ModelInfo {
@@ -183,9 +169,10 @@ const props = defineProps<{
   hideSessionStatsToggle?: boolean
   daemonConnected: boolean
   acpStatus?: AcpStatus
-  initialSection?: SettingsSection
+  activeSection: SettingsSection
   workspacePath?: string
-  projects?: ProjectItem[]
+  projects: ProjectItem[]
+  threads: ThreadItem[]
 }>()
 
 const emit = defineEmits<{
@@ -197,14 +184,20 @@ const emit = defineEmits<{
   changeZoomFactor: [factor: number]
   changeShowSessionStats: [visible: boolean]
   openWorkspace: []
-  openWorkspacePage: [page: (typeof workspacePages)[number]['id'], returnSection: SettingsSection]
+  selectSection: [section: SettingsSection]
+  selectThread: [id: string]
+  restoreTask: [thread: ThreadItem]
+  deleteTask: [thread: ThreadItem]
+  deleteArchivedTasks: []
   runtimeChanged: []
   sshChanged: []
   acpChanged: [status: AcpStatus]
 }>()
 
 const localAcpSettings = __SEEKCLAW_ENABLE_ACP__ && Boolean(window.seekclaw.acp)
-const section = ref<SettingsSection>('general')
+const section = computed(() => normalizedSection(props.activeSection))
+const workspaceExpanded = ref(true)
+const visitedWorkspacePages = ref(new Set<SettingsWorkspacePage>())
 const loading = ref(false)
 const networkEnabled = ref(true)
 const crossSessionMemoryEnabled = ref(false)
@@ -243,7 +236,6 @@ const usageLoading = ref(false)
 const usageError = ref<string>()
 const diagnosticsActive = computed(() => props.open && props.page !== 'extensions' && section.value === 'diagnostics')
 let usageFetchSequence = 0
-const selectedModel = ref('')
 const providerEditorOpen = ref(false)
 const mcpEditorOpen = ref(false)
 const editingMcpServer = ref<McpServerSummary | null>(null)
@@ -257,12 +249,6 @@ const providerForm = reactive<ProviderFormValue>({
 })
 
 const activeModel = computed(() => models.value.find((model) => model.active))
-const modelOptions = computed(() => models.value.map((model) => ({
-  value: model.ref,
-  label: model.ref,
-  description: `${model.contextWindow.toLocaleString()} 上下文${model.contextWindowSource === 'estimate' ? '（估算值）' : ''} · ${model.provider}`,
-  disabled: !model.providerEnabled
-})))
 
 const sections: Array<{ id: SettingsSection; label: string; icon: typeof Settings2 }> = [
   { id: 'general', label: '常规', icon: Settings2 },
@@ -280,7 +266,8 @@ const workspacePages = [
   { id: 'customization', label: '自定义', icon: SlidersHorizontal },
   { id: 'scheduled', label: '计划任务', icon: CalendarClock },
   { id: 'archived', label: '归档任务', icon: Archive }
-] as const
+] as const satisfies ReadonlyArray<{ id: SettingsWorkspacePage; label: string; icon: typeof Settings2 }>
+const workspacePage = computed(() => workspacePages.find(item => item.id === section.value)?.id)
 
 // --- SSH Connections State & Logic ---
 const sshConnections = ref<SshConnectionInfo[]>([])
@@ -650,7 +637,8 @@ function stepZoom(direction: 1 | -1): void {
 
 const pageTitle = computed(() => props.page === 'extensions' ? 'MCP 与技能' : '设置')
 const sectionTitle = computed(() =>
-  section.value === 'mcp' ? 'MCP 服务器' : sections.find((item) => item.id === section.value)?.label ?? pageTitle.value
+  section.value === 'mcp' ? 'MCP 服务器'
+    : sections.find(item => item.id === section.value)?.label ?? workspacePages.find(item => item.id === section.value)?.label ?? pageTitle.value
 )
 const visibleSections = computed(() =>
   props.page === 'extensions'
@@ -685,7 +673,7 @@ function showPath(path: string): void {
 }
 
 async function loadCurrentSection(): Promise<void> {
-  if (!props.open || section.value === 'diagnostics') return
+  if (!props.open || workspacePage.value || section.value === 'diagnostics') return
   if (section.value === 'remote') {
     loading.value = true
     error.value = ''
@@ -1029,7 +1017,6 @@ async function loadModels(): Promise<void> {
   ])
   providers.value = providerData
   models.value = modelData
-  selectedModel.value = modelData.find((model) => model.active)?.ref ?? modelData[0]?.ref ?? ''
 }
 
 function normalizeLegacyUsageCounts(item: LegacyUsageCounts) {
@@ -1136,30 +1123,7 @@ function editProvider(provider: ProviderInfo): void {
 async function saveProvider(value: ProviderFormValue): Promise<void> {
   beginAction('provider.save')
   try {
-    const { apiKey, ...provider } = value
-    const parameters: Record<string, unknown> = {
-      ...provider,
-      models: value.models.split(/\r?\n|,/).map((model) => model.trim()).filter(Boolean),
-      modelDetails: (value.modelDetails ?? []).map((model) => ({
-        ...model,
-        reasoning: undefined,
-        contextWindow: model.contextWindowAuto === false ? model.contextWindow : undefined,
-        maxOutput: model.maxOutputAuto === false ? model.maxOutput : undefined,
-        effectiveContextWindow: undefined,
-        effectiveMaxOutput: undefined,
-        contextWindowSource: undefined,
-        maxOutputSource: undefined,
-        catalogCapabilities: model.catalogCapabilities ? { ...model.catalogCapabilities } : model.catalogCapabilities,
-        capabilities: model.capabilities ? {
-          ...model.capabilities,
-          supportedReasoningLevels: model.capabilities.supportedReasoningLevels
-            ? [...model.capabilities.supportedReasoningLevels]
-            : model.capabilities.supportedReasoningLevels
-        } : undefined
-      }))
-    }
-    if (apiKey.trim()) parameters.apiKey = apiKey.trim()
-    else if (editingProviderId.value) parameters.clearApiKey = true
+    const parameters = buildProviderUpsertPayload(value, editingProviderId.value)
     await window.seekclaw.daemon.request('provider.upsert', parameters)
     providerEditorOpen.value = false
     await loadModels()
@@ -1222,35 +1186,6 @@ async function removeProvider(provider: ProviderInfo): Promise<void> {
     await window.seekclaw.daemon.request('provider.remove', { id: provider.id })
     await loadModels()
     emit('runtimeChanged')
-  } catch (reason) {
-    fail(reason)
-  } finally {
-    endAction()
-  }
-}
-
-async function switchModel(): Promise<void> {
-  if (!selectedModel.value) return
-  beginAction('model.switch')
-  try {
-    await window.seekclaw.daemon.request('model.switch', { model: selectedModel.value })
-    await loadModels()
-    emit('runtimeChanged')
-  } catch (reason) {
-    fail(reason)
-  } finally {
-    endAction()
-  }
-}
-
-async function testModel(): Promise<void> {
-  if (!selectedModel.value) return
-  beginAction('model.test')
-  try {
-    const result = await requestJson<{ success: boolean; detail: string; latencyMs: number }>('model.test', { model: selectedModel.value })
-    const message = `${result.success ? '模型可用' : '模型不可用'} · ${Math.round(result.latencyMs)} ms · ${result.detail}`
-    if (result.success) notice.value = message
-    else error.value = message
   } catch (reason) {
     fail(reason)
   } finally {
@@ -1384,22 +1319,18 @@ function normalizedSection(value?: SettingsSection): SettingsSection {
   return value ?? 'general'
 }
 
-watch(() => props.open, (open) => {
-  if (!open) return
-  section.value = normalizedSection(props.initialSection)
+watch([() => props.open, section], ([open]) => {
+  if (!open) {
+    visitedWorkspacePages.value.clear()
+    return
+  }
+  if (workspacePage.value) {
+    workspaceExpanded.value = true
+    visitedWorkspacePages.value.add(workspacePage.value)
+    return
+  }
   void loadCurrentSection()
 }, { immediate: true })
-watch(() => props.initialSection, (value) => {
-  if (!props.open || !value) return
-  section.value = normalizedSection(value)
-  void loadCurrentSection()
-})
-watch(() => props.page, () => {
-  if (!props.open) return
-  section.value = normalizedSection(props.initialSection)
-  void loadCurrentSection()
-})
-watch(section, () => { void loadCurrentSection() })
 watch([diagnosticsActive, () => props.daemonConnected], ([active, connected], [wasActive]) => {
   if (!active || (wasActive && !connected)) {
     invalidateUsage()
@@ -1479,17 +1410,25 @@ onBeforeUnmount(() => {
           <div class="settings-nav-list">
             <button v-for="item in visibleSections" :key="item.id" class="settings-nav-item"
               :class="{ active: section === item.id }" :title="item.label" :aria-label="item.label"
-              :aria-current="section === item.id ? 'page' : undefined" @click="section = item.id">
+              :aria-current="section === item.id ? 'page' : undefined" @click="emit('selectSection', item.id)">
               <component :is="item.icon" :size="17" />
               <span>{{ item.label }}</span>
             </button>
             <template v-if="page !== 'extensions'">
-              <div class="settings-nav-group-title">工作区</div>
-              <button v-for="item in workspacePages" :key="item.id" class="settings-nav-item" type="button"
-                @click="emit('openWorkspacePage', item.id, section)">
-                <component :is="item.icon" :size="17" aria-hidden="true" />
-                <span>{{ item.label }}</span>
+              <button class="settings-nav-item settings-workspace-toggle" type="button" aria-controls="settings-workspace-pages"
+                :aria-expanded="workspaceExpanded" @click="workspaceExpanded = !workspaceExpanded">
+                <Folder :size="17" aria-hidden="true" />
+                <span>工作区</span>
+                <ChevronRight class="settings-workspace-chevron" :size="14" aria-hidden="true" />
               </button>
+              <div v-show="workspaceExpanded" id="settings-workspace-pages" class="settings-workspace-pages">
+                <button v-for="item in workspacePages" :key="item.id" class="settings-nav-item" type="button"
+                  :class="{ active: section === item.id }" :aria-current="section === item.id ? 'page' : undefined"
+                  @click="emit('selectSection', item.id)">
+                  <component :is="item.icon" :size="17" aria-hidden="true" />
+                  <span>{{ item.label }}</span>
+                </button>
+              </div>
             </template>
           </div>
         </nav>
@@ -1500,7 +1439,18 @@ onBeforeUnmount(() => {
       </template>
 
       <div class="settings-main">
-      <div class="settings-content">
+      <div v-show="workspacePage" class="settings-workspace-content">
+        <CustomizationPage v-if="visitedWorkspacePages.has('customization')" v-show="workspacePage === 'customization'"
+          :open="true" embedded :active="workspacePage === 'customization'" :daemon-connected="daemonConnected" :workspace-path="workspacePath" />
+        <ScheduledTasksDialog v-if="visitedWorkspacePages.has('scheduled')" v-show="workspacePage === 'scheduled'"
+          :open="true" embedded :active="workspacePage === 'scheduled'" :projects="projects" :threads="threads"
+          @close="emit('close')" />
+        <ArchivedTasksDialog v-if="visitedWorkspacePages.has('archived')" v-show="workspacePage === 'archived'"
+          :open="true" embedded :active="workspacePage === 'archived'" :projects="projects" :threads="threads"
+          @close="emit('close')" @select-thread="emit('selectThread', $event)" @restore-task="emit('restoreTask', $event)"
+          @delete-task="emit('deleteTask', $event)" @delete-all="emit('deleteArchivedTasks')" />
+      </div>
+      <div v-if="!workspacePage" class="settings-content">
         <div v-if="loading" class="settings-loading">
           <LoaderCircle class="spin" :size="20" /> 正在加载
         </div>
@@ -1798,20 +1748,6 @@ onBeforeUnmount(() => {
               <Plus :size="15" /> 模型提供商
             </button>
           </div>
-
-          <section class="settings-group compact-group">
-            <div class="settings-row">
-              <div><strong>活动模型</strong><small>{{ activeModel ? `${activeModel.contextWindow.toLocaleString()} 上下文${activeModel.contextWindowSource === 'estimate' ? '（估算值）' : ''}` :
-                '无可用模型' }}</small></div>
-              <div class="row-actions model-actions">
-                <SelectMenu v-model="selectedModel" class="settings-select model-select" :options="modelOptions"
-                  label="活动模型" :menu-min-width="330" />
-                <button class="secondary-button" :disabled="!selectedModel" @click="testModel">测试</button>
-                <button class="secondary-button primary-action" :disabled="!selectedModel"
-                  @click="switchModel">使用</button>
-              </div>
-            </div>
-          </section>
 
           <section class="provider-switch-list" aria-label="提供商列表">
             <div v-if="providers.length === 0" class="empty-settings">尚未配置提供商</div>
@@ -2457,6 +2393,35 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.settings-nav .settings-workspace-toggle {
+  margin-block-start: 8px;
+}
+
+.settings-workspace-chevron {
+  margin-inline-start: auto;
+}
+
+.settings-workspace-toggle[aria-expanded='true'] .settings-workspace-chevron {
+  transform: rotate(90deg);
+}
+
+.settings-workspace-pages {
+  display: grid;
+  gap: 3px;
+  margin-inline-start: 17px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--workspace-divider);
+}
+
+.settings-workspace-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .settings-dialog .settings-group.remote-access-card {
   padding: 10px 16px;
 }

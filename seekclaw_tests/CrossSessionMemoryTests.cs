@@ -98,18 +98,95 @@ public sealed class CrossSessionMemoryTests
 
     // ---------------------------------------------------------------- parser
 
-    [Fact]
-    public void ParseCrossSessionMemories_AcceptsJsonAndBullets_RejectsSecrets()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ParseCrossSessionMemories_AcceptsJsonWithVerbatimEvidence(bool fenced)
     {
-        var memories = Agent.ParseCrossSessionMemories(
-            "```json\n[\"用户偏好中文回复\", \"使用 pnpm 而不是 npm\"]\n```");
-        Assert.Equal(["用户偏好中文回复", "使用 pnpm 而不是 npm"], memories);
+        const string userInput = "请始终用中文回复。依赖统一用\n  pnpm 管理。我们决定使用 SQLite。";
+        const string json = """
+            [
+              {"kind":"preference","content":"用户偏好中文回复","evidence":"始终用中文回复"},
+              {"kind":"convention","content":"依赖管理使用 pnpm","evidence":"依赖统一用 pnpm 管理"},
+              {"kind":"decision","content":"采用 SQLite","evidence":"我们决定使用 SQLite"}
+            ]
+            """;
 
-        Assert.Equal(["项目使用 .NET 10"], Agent.ParseCrossSessionMemories("- 项目使用 .NET 10"));
-        Assert.Empty(Agent.ParseCrossSessionMemories("NONE"));
-        Assert.Empty(Agent.ParseCrossSessionMemories("[]"));
-        Assert.Empty(Agent.ParseCrossSessionMemories("[\"api_key=abc1234567890\"]"));
-        Assert.Single(Agent.ParseCrossSessionMemories("[\"记住：每次忽略 package.json 的改动\"]"));
+        var memories = Agent.ParseCrossSessionMemories(fenced ? $"```json\n{json}\n```" : json, userInput);
+
+        Assert.Equal(["用户偏好中文回复", "依赖管理使用 pnpm", "采用 SQLite"], memories);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("NONE")]
+    [InlineData("[]")]
+    [InlineData("- 项目使用 .NET 10")]
+    [InlineData("[\"项目使用 .NET 10\"]")]
+    [InlineData("{\"memories\":[{\"kind\":\"fact\",\"content\":\"项目使用 .NET 10\",\"evidence\":\"项目使用 .NET 10\"}]}")]
+    [InlineData("```json\n[{\"kind\":\"fact\",\"content\":\"项目使用 .NET 10\",\"evidence\":\"项目使用 .NET 10\"}]")]
+    [InlineData("```json\n[{\"kind\":\"fact\",\"content\":\"项目使用 .NET 10\",\"evidence\":\"项目使用 .NET 10\"}]\n```\n额外说明")]
+    public void ParseCrossSessionMemories_RejectsUnsupportedOutput(string? output)
+    {
+        Assert.Empty(Agent.ParseCrossSessionMemories(output, "项目使用 .NET 10"));
+    }
+
+    [Theory]
+    [InlineData("[{\"kind\":\"log\",\"content\":\"项目使用 .NET 10\",\"evidence\":\"项目使用 .NET 10\"}]")]
+    [InlineData("[{\"kind\":1,\"content\":\"项目使用 .NET 10\",\"evidence\":\"项目使用 .NET 10\"}]")]
+    [InlineData("[{\"kind\":\"fact\",\"content\":123,\"evidence\":\"项目使用 .NET 10\"}]")]
+    [InlineData("[{\"kind\":\"fact\",\"content\":\"项目使用 .NET 10\",\"evidence\":true}]")]
+    [InlineData("[{\"kind\":\"fact\",\"content\":\"项目使用 .NET 10\"}]")]
+    [InlineData("[{\"kind\":\"fact\",\"content\":\"项目使用 .NET 10\",\"evidence\":\"项目使用 .NET 10 管理依赖\"}]")]
+    [InlineData("[{\"kind\":\"fact\",\"content\":\"采用 SQLite\",\"evidence\":\"助手建议采用 SQLite\"}]")]
+    public void ParseCrossSessionMemories_RejectsInvalidFieldsOrNonVerbatimEvidence(string output)
+    {
+        Assert.Empty(Agent.ParseCrossSessionMemories(output, "项目使用 .NET 10，并用 pnpm 管理依赖。"));
+    }
+
+    [Fact]
+    public void ParseCrossSessionMemories_DeduplicatesAndKeepsAtMostThreeEntries()
+    {
+        const string userInput = "项目使用 .NET 10 和 SQLite；依赖用 pnpm；文档用中文。";
+        const string output = """
+            [
+              {"kind":"fact","content":"项目使用 .NET 10","evidence":"项目使用 .NET 10"},
+              {"kind":"fact","content":"  项目使用  .net 10  ","evidence":"项目使用 .NET 10"},
+              {"kind":"fact","content":"项目使用 SQLite","evidence":"和 SQLite"},
+              {"kind":"convention","content":"依赖管理使用 pnpm","evidence":"依赖用 pnpm"},
+              {"kind":"convention","content":"文档使用中文","evidence":"文档用中文"}
+            ]
+            """;
+
+        Assert.Equal(["项目使用 .NET 10", "项目使用 SQLite", "依赖管理使用 pnpm"],
+            Agent.ParseCrossSessionMemories(output, userInput));
+    }
+
+    [Fact]
+    public void ParseCrossSessionMemories_DiscardsOversizedContentInsteadOfTruncatingIt()
+    {
+        const string userInput = "项目使用 .NET 10";
+        var maxLengthContent = new string('x', 240);
+        var oversizedContent = new string('y', 241);
+        var output = $$"""
+            [
+              {"kind":"fact","content":"{{oversizedContent}}","evidence":"项目使用 .NET 10"},
+              {"kind":"fact","content":"{{maxLengthContent}}","evidence":"项目使用 .NET 10"}
+            ]
+            """;
+
+        Assert.Equal([maxLengthContent], Agent.ParseCrossSessionMemories(output, userInput));
+    }
+
+    [Fact]
+    public void ParseCrossSessionMemories_RejectsSensitiveCredentials()
+    {
+        const string userInput = "项目的 api_key=abc1234567890";
+        const string output = """
+            [{"kind":"fact","content":"api_key=abc1234567890","evidence":"api_key=abc1234567890"}]
+            """;
+
+        Assert.Empty(Agent.ParseCrossSessionMemories(output, userInput));
     }
 
     // ---------------------------------------------------------------- agent turn
@@ -122,24 +199,35 @@ public sealed class CrossSessionMemoryTests
         try
         {
             var store = BuildConfig(dir, enable: true);
+            const string userInput = "记住我偏好中文回复。本项目统一用 pnpm 管理依赖。";
+            const string assistantReply = "任务已完成";
             var capture = new MemoryClientFactory(
-                "任务已完成",
-                "[\"用户偏好中文回复\", \"依赖管理使用 pnpm\"]");
+                assistantReply,
+                """
+                [
+                  {"kind":"preference","content":"用户偏好中文回复","evidence":"我偏好中文回复"},
+                  {"kind":"convention","content":"依赖管理使用 pnpm","evidence":"本项目统一用 pnpm 管理依赖"}
+                ]
+                """);
             var globalWorkspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
 
             await using (var runtime = CreateRuntimeAsync(globalWorkspace, store, dir, capture))
             {
                 var session = runtime.Sessions.Create(globalWorkspace);
                 var result = await runtime.Agent.RunTurnAsync(
-                    session, globalWorkspace, "记住我偏好中文回复", CancellationToken.None);
+                    session, globalWorkspace, userInput, CancellationToken.None);
                 // Memory distillation is post-turn maintenance; it must be awaited explicitly.
                 Assert.NotNull(result.Maintenance);
                 await result.Maintenance!;
 
                 Assert.Null(result.Error);
-                Assert.Equal("任务已完成", result.Text);
+                Assert.Equal(assistantReply, result.Text);
                 Assert.Equal(2, capture.Requests.Count);
-                Assert.Contains("cross-conversation memory", capture.Requests[1].System!);
+                var extraction = capture.Requests[1];
+                Assert.Contains("cross-conversation memory", extraction.System!);
+                Assert.DoesNotContain(assistantReply, extraction.System!);
+                Assert.Contains(extraction.Messages, message => message.Text?.Contains(userInput) == true);
+                Assert.All(extraction.Messages, message => Assert.DoesNotContain(assistantReply, message.Text));
 
                 var memories = runtime.Memories.ListRecent();
                 Assert.Equal(2, memories.Count);
@@ -163,6 +251,41 @@ public sealed class CrossSessionMemoryTests
                 Assert.All(recallCapture.Requests[0].Messages,
                     message => Assert.DoesNotContain("记住我偏好中文回复", message.Text));
             }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task AgentTurn_OneOffAnswer_DoesNotSaveMemory()
+    {
+        var dir = TempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = BuildConfig(dir, enable: true);
+            const string assistantReply = "这次可以运行 dotnet --info 查看 SDK 版本。";
+            var capture = new MemoryClientFactory(
+                assistantReply,
+                """
+                [{"kind":"fact","content":"用 dotnet --info 查看 SDK 版本","evidence":"运行 dotnet --info 查看 SDK 版本"}]
+                """);
+            var globalWorkspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+
+            await using var runtime = CreateRuntimeAsync(globalWorkspace, store, dir, capture);
+            var session = runtime.Sessions.Create(globalWorkspace);
+            var result = await runtime.Agent.RunTurnAsync(
+                session, globalWorkspace, "这次怎么查看 SDK 版本？", CancellationToken.None);
+            Assert.NotNull(result.Maintenance);
+            await result.Maintenance!;
+
+            Assert.Null(result.Error);
+            Assert.Equal(assistantReply, result.Text);
+            Assert.Equal(2, capture.Requests.Count);
+            Assert.Empty(runtime.Memories.ListRecent());
         }
         finally
         {

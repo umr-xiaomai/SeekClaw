@@ -493,7 +493,11 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         var metadata = new JsonObject { ["vendor"] = "test" };
         var connection = await StartServerAsync((_, _, _, _) =>
         {
-            _runtime!.Events.Publish(new ToolCallCompletedEvent("call", "test_tool", true, "summary", TimeSpan.FromMilliseconds(12))
+            _runtime!.Events.Publish(new ToolCallStartedEvent("call", "test_tool", "summary")
+            {
+                ToolBatchId = "internal:ultra:authored-batch",
+            });
+            _runtime.Events.Publish(new ToolCallCompletedEvent("call", "test_tool", true, "summary", TimeSpan.FromMilliseconds(12))
             {
                 Output = output,
                 Content = richContent ? content : null,
@@ -505,6 +509,9 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         });
 
         await connection.SendAsync(1, "chat", new JsonObject { ["message"] = "run a tool" });
+        var start = await connection.ReadUntilAsync(item => item["event"]!.GetValue<string>() == "tool_start");
+        Assert.Equal("call", start["details"]!["callId"]!.GetValue<string>());
+        Assert.Equal("internal:ultra:authored-batch", start["details"]!["batchId"]!.GetValue<string>());
         var response = await connection.ReadUntilAsync(item => item["event"]!.GetValue<string>() == "tool_done");
         Assert.Equal("summary", response["data"]!.GetValue<string>());
         var details = response["details"]!.AsObject();
@@ -1316,38 +1323,68 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task ImageOnlyChat_AcceptsMultipleValidatedAttachments()
+    public async Task ImageOnlyChat_SendsAndPersistsUserAttachmentsWithoutViewedMarkers()
     {
-        var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var connection = await StartServerAsync((_, _, message, _) =>
+        const int requestId = 40;
+        var providers = new StubTitleProviders(new LlmCompletion { Text = "ok", FinishReason = "stop" });
+        providers.ReleaseTurn.SetResult();
+        var connection = await StartServerAsync(null, providers: providers);
+        var workspace = _runtime!.Workspace;
+        var session = _runtime.Sessions.Create(workspace);
+        _runtime.Sessions.UpdateMetadata(workspace, session.Header.Id, title: "Image test");
+        ChatImageAttachment[] attachments =
+        [
+            new("one", "one.png", "image/png", "AQID", 3),
+            new("two", "two.webp", "image/webp", "BAUG", 3),
+        ];
+
+        await connection.SendAsync(requestId, "chat", new JsonObject
         {
-            Assert.Equal("", message);
-            invoked.SetResult();
-            return Task.FromResult(new AgentTurnResult("ok", false, null));
+            ["sessionId"] = session.Header.Id,
+            ["workspace"] = workspace.Root,
+            ["images"] = new JsonArray(attachments.Select(image => (JsonNode)new JsonObject
+            {
+                ["id"] = image.Id,
+                ["name"] = image.Name,
+                ["mediaType"] = image.MediaType,
+                ["data"] = image.Data,
+            }).ToArray()),
         });
 
-        await connection.SendAsync(40, "chat", new JsonObject
+        // The daemon drains turn events before sending the terminal response.
+        var eventNames = new List<string>();
+        var terminal = await connection.ReadUntilAsync(response =>
         {
-            ["images"] = new JsonArray(
-                new JsonObject
-                {
-                    ["id"] = "one",
-                    ["name"] = "one.png",
-                    ["mediaType"] = "image/png",
-                    ["data"] = "AQID",
-                },
-                new JsonObject
-                {
-                    ["id"] = "two",
-                    ["name"] = "two.webp",
-                    ["mediaType"] = "image/webp",
-                    ["data"] = "BAUG",
-                })
+            if (response["id"]!.GetValue<long>() != requestId) return false;
+            var name = response["event"]!.GetValue<string>();
+            eventNames.Add(name);
+            return name is "done" or "error" or "cancelled";
         });
+        Assert.Equal("done", terminal["event"]!.GetValue<string>());
+        Assert.Equal("ok", terminal["data"]!.GetValue<string>());
 
-        var response = await connection.ReadAsync();
-        Assert.Equal("done", response["event"]!.GetValue<string>());
-        await invoked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var request = await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var userInput = Assert.Single(request.Messages, message => message.Role == ChatRole.User);
+        Assert.Equal("", userInput.Text);
+        Assert.Equal(attachments, userInput.Images);
+
+        var saved = _runtime.Sessions.Load(workspace, session.Header.Id)!;
+        Assert.Collection(saved.Messages,
+            user =>
+            {
+                Assert.Equal(ChatRole.User, user.Role);
+                Assert.Equal("", user.Text);
+                Assert.Equal(attachments, user.Images);
+            },
+            assistant =>
+            {
+                Assert.Equal(ChatRole.Assistant, assistant.Role);
+                Assert.Equal("ok", assistant.Text);
+                Assert.Null(assistant.Images);
+            });
+        Assert.Multiple(
+            () => Assert.DoesNotContain("image_view", eventNames),
+            () => Assert.All(saved.Messages, message => Assert.Null(message.ViewedImages)));
     }
 
     [Fact]

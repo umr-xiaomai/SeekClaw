@@ -12,12 +12,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ProjectItem, ThreadItem } from '../types'
 import TwoPaneLayout from './TwoPaneLayout.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   open: boolean
+  embedded?: boolean
+  active?: boolean
   backLabel?: string
   projects: ProjectItem[]
   threads: ThreadItem[]
-}>()
+}>(), { active: true })
 
 const emit = defineEmits<{
   close: []
@@ -32,6 +34,13 @@ type TaskFilter = 'all' | 'global' | 'project'
 const query = ref('')
 const taskFilter = ref<TaskFilter>('all')
 const projectFilter = ref('all')
+const archiveScope = computed<string | null>({
+  get: () => taskFilter.value === 'all' ? null : taskFilter.value === 'global' ? '' : projectFilter.value,
+  set: (value) => {
+    taskFilter.value = value === null ? 'all' : value === '' ? 'global' : 'project'
+    projectFilter.value = value || 'all'
+  }
+})
 
 const archivedThreads = computed(() => {
   const normalized = query.value.trim().toLocaleLowerCase()
@@ -78,7 +87,7 @@ const projectGroupsWithCount = computed(() => {
       path: project.path,
       count
     }
-  }).filter((item) => item.count > 0)
+  }).filter((item) => item.count > 0 || (props.embedded && item.id === archiveScope.value))
 })
 
 const activeCategoryTitle = computed(() => {
@@ -97,7 +106,7 @@ function formatDate(timestamp: number): string {
 }
 
 function closeOnEscape(event: KeyboardEvent): void {
-  if (props.open && event.key === 'Escape') emit('close')
+  if (props.open && props.active && !event.defaultPrevented && event.key === 'Escape') emit('close')
 }
 
 watch(() => props.open, (open) => {
@@ -113,8 +122,12 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
 </script>
 
 <template>
-  <div v-if="open" class="archived-tasks-workbench embedded-page workspace-destination" role="region" aria-labelledby="archived-title">
+  <div v-show="open" class="archived-tasks-workbench embedded-page workspace-destination"
+    :class="{ 'is-embedded': embedded }" role="region" :aria-label="embedded ? '归档任务' : undefined"
+    :aria-labelledby="embedded ? undefined : 'archived-title'">
     <TwoPaneLayout
+      v-if="open"
+      :embedded="embedded"
       storage-key="seekclaw-archived-sidebar-width"
       :default-width="275"
       :min-width="200"
@@ -203,6 +216,27 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
         <span class="archived-count-tag">{{ archivedThreads.length }} 个任务</span>
       </template>
 
+      <template #embedded-controls>
+        <div class="archived-embedded-controls">
+          <select v-model="archiveScope" aria-label="按项目筛选归档任务">
+            <option :value="null">全部任务（{{ archivedCount }}）</option>
+            <option value="">未绑定项目（{{ globalArchivedCount }}）</option>
+            <option v-for="item in projectGroupsWithCount" :key="item.id" :value="item.id">
+              {{ item.name }}（{{ item.count }}）
+            </option>
+          </select>
+          <div class="archived-sidebar-search">
+            <Search :size="15" />
+            <input v-model="query" type="search" placeholder="搜索已归档..." aria-label="搜索已归档" />
+          </div>
+          <button type="button" class="archived-delete-all-btn" :disabled="archivedCount === 0"
+            title="全部永久删除" @click="emit('deleteAll')">
+            <Trash2 :size="15" />
+            <span>全部删除</span>
+          </button>
+        </div>
+      </template>
+
       <div class="archived-main">
         <div class="archived-list-scroll">
           <div v-if="archiveGroups.length === 0" class="archived-empty">
@@ -261,6 +295,53 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
   box-shadow: none;
   background: transparent;
   overflow: hidden;
+}
+
+.archived-tasks-workbench.is-embedded {
+  container: workbench-content / inline-size;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.is-embedded :deep(.two-pane-embedded),
+.is-embedded .archived-main {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.archived-embedded-controls {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px var(--workspace-inset) 12px;
+}
+
+.archived-embedded-controls select {
+  min-width: 0;
+  max-width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  color: var(--text);
+  background: var(--workspace-field);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control, 8px);
+  font: inherit;
+  font-size: 13px;
+}
+
+.archived-embedded-controls .archived-sidebar-search {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+}
+
+.archived-embedded-controls .archived-delete-all-btn {
+  width: auto;
+  margin-inline-start: auto;
 }
 
 .archived-nav {

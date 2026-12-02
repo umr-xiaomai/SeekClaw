@@ -4,7 +4,6 @@ using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime;
 using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
-using SeekClaw.Runtime.ComputerUse;
 using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Events;
@@ -29,9 +28,7 @@ public sealed class LifecycleIntegrationTests : IDisposable
     {
         const string args = """{"action":"drag","coordinate":[10,20],"to_coordinate":[30,40]}""";
         var client = new ReadFileClient("computer", args);
-        await using var runtime = Runtime(client);
-        await using var driver = ComputerDriverFactory.CreateDriver(new ComputerUseConfig { Driver = "vision" });
-        using var registration = runtime.Tools.Register(new ComputerTool(runtime.Prompts, driver, new ComputerUseConfig()));
+        await using var runtime = Runtime(client, computerUseDriver: "vision");
         var session = runtime.Sessions.Create(runtime.Workspace);
         var approvals = new List<ToolApprovalRequest>();
         runtime.Approvals.SetHandler((request, _) =>
@@ -309,9 +306,10 @@ public sealed class LifecycleIntegrationTests : IDisposable
         }
     }
 
-    private SeekClawRuntime Runtime(ILlmClientFactory client)
+    private SeekClawRuntime Runtime(ILlmClientFactory client, string? computerUseDriver = null)
     {
         var config = new ConfigStore(Path.Combine(_root, "config.json"), Path.Combine(_root, "state.json"));
+        if (computerUseDriver is not null) config.Config.ComputerUse.Driver = computerUseDriver;
         config.Config.Providers = [new ProviderConfig { Id = "test", Kind = "openai", BaseUrl = "https://example.invalid/v1", Models = [new ModelConfig { Id = "model", ContextWindow = 16000, MaxOutput = 256 }] }];
         config.Config.Provider = "test"; config.Config.Model = "model"; config.Config.Routing.Fallback = ["test/model"];
         config.Config.Mcp = new McpConfig();

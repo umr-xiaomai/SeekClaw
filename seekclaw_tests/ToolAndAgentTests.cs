@@ -74,7 +74,7 @@ public sealed class ToolAndAgentTests
     }
 
     [Fact]
-    public async Task TextOnlyTurn_DoesNotForceVision_WhenEarlierTurnHadImages()
+    public async Task ImageTextImageTurns_OnlySendCurrentImagesAndKeepHistoryTextStable()
     {
         var dir = Path.Combine(Path.GetTempPath(), "seekclaw-vision-test", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -104,23 +104,36 @@ public sealed class ToolAndAgentTests
                 services.AddSingleton(new CircuitBreaker(store.Config.Routing.Retry));
             });
 
-            // An earlier turn already attached an image to this session.
             var session = runtime.Sessions.Create(globalWorkspace);
-            runtime.Sessions.Append(session, ChatMessage.User(
-                "look at this screenshot",
-                [new ChatImageAttachment("img-1", "screen.png", "image/png", "AQID", 3)]));
-            runtime.Sessions.Append(session, ChatMessage.Assistant("I can see it."));
+            var firstImage = new ChatImageAttachment("img-1", "first.png", "image/png", "AQID", 3);
+            var secondImage = new ChatImageAttachment("img-2", "second.png", "image/png", "BAUG", 3);
 
-            // The follow-up is text only, so it must run on the active (non-vision) model
-            // instead of failing to resolve a vision candidate from stale history.
-            var result = await runtime.Agent.RunTurnAsync(
-                session, globalWorkspace, "now answer in text", CancellationToken.None);
-
-            Assert.Null(result.Error);
-            Assert.Equal("done", result.Text);
+            var first = await runtime.Agent.RunTurnAsync(
+                session, globalWorkspace, "look at this screenshot", CancellationToken.None, images: [firstImage]);
+            Assert.Null(first.Error);
             Assert.NotNull(capture.LastRequest);
-            // Earlier attachments are dropped instead of being re-uploaded on every follow-up.
-            Assert.DoesNotContain(capture.LastRequest!.Messages, message => message.Images is { Count: > 0 });
+            var firstMessages = capture.LastRequest.Messages;
+            Assert.Equal(firstImage, Assert.Single(firstMessages.SelectMany(message => message.Images ?? [])));
+
+            var text = await runtime.Agent.RunTurnAsync(
+                session, globalWorkspace, "now answer in text", CancellationToken.None);
+            Assert.Null(text.Error);
+            Assert.Equal("done", text.Text);
+            Assert.NotNull(capture.LastRequest);
+            var textMessages = capture.LastRequest.Messages;
+            Assert.DoesNotContain(textMessages, message => message.Images is { Count: > 0 });
+            Assert.Equal(firstMessages.Select(message => (message.Role, message.Text)),
+                textMessages.Take(firstMessages.Count).Select(message => (message.Role, message.Text)));
+
+            var second = await runtime.Agent.RunTurnAsync(
+                session, globalWorkspace, "look at this other screenshot", CancellationToken.None, images: [secondImage]);
+            Assert.Null(second.Error);
+            Assert.NotNull(capture.LastRequest);
+            var secondMessages = capture.LastRequest.Messages;
+            Assert.Equal(secondImage, Assert.Single(secondMessages.SelectMany(message => message.Images ?? [])));
+            Assert.Equal(textMessages.Select(message => (message.Role, message.Text)),
+                secondMessages.Take(textMessages.Count).Select(message => (message.Role, message.Text)));
+            Assert.Equal([firstImage, secondImage], session.Messages.SelectMany(message => message.Images ?? []));
         }
         finally
         {

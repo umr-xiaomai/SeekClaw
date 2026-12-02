@@ -17,12 +17,14 @@ import type { ProjectItem, ScheduledTaskInfo, ThreadItem } from '../types'
 import SelectMenu from './SelectMenu.vue'
 import TwoPaneLayout from './TwoPaneLayout.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   open: boolean
+  embedded?: boolean
+  active?: boolean
   backLabel?: string
   projects: ProjectItem[]
   threads?: ThreadItem[]
-}>()
+}>(), { active: true })
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -269,7 +271,13 @@ async function removeTask(task: ScheduledTaskInfo): Promise<void> {
 }
 
 function closeOnEscape(event: KeyboardEvent): void {
-  if (props.open && event.key === 'Escape') emit('close')
+  if (!props.open || !props.active || event.defaultPrevented || event.key !== 'Escape') return
+  if (props.embedded && editorOpen.value) {
+    event.preventDefault()
+    editorOpen.value = false
+    return
+  }
+  emit('close')
 }
 
 watch(() => props.open, (open) => {
@@ -280,7 +288,7 @@ watch(() => props.open, (open) => {
     statusFilter.value = 'all'
     void loadTasks()
   }
-})
+}, { immediate: true })
 
 onMounted(() => {
   document.addEventListener('keydown', closeOnEscape)
@@ -296,8 +304,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open" class="scheduled-tasks-workbench embedded-page workspace-destination" role="region" aria-label="计划任务">
+  <div v-show="open" class="scheduled-tasks-workbench embedded-page workspace-destination"
+    :class="{ 'is-embedded': embedded }" role="region" aria-label="计划任务">
     <TwoPaneLayout
+      v-if="open"
+      :embedded="embedded"
       storage-key="seekclaw-scheduled-sidebar-width"
       :default-width="275"
       :min-width="200"
@@ -386,8 +397,21 @@ onBeforeUnmount(() => {
         <span v-if="!editorOpen" class="scheduled-count-tag">{{ filteredTasks.length }} 个任务</span>
       </template>
 
+      <template #embedded-controls>
+        <div v-if="!editorOpen" class="scheduled-embedded-controls">
+          <select v-model="statusFilter" aria-label="按状态筛选计划任务">
+            <option value="all">全部任务（{{ tasks.length }}）</option>
+            <option value="enabled">运行中（{{ enabledCount }}）</option>
+            <option value="disabled">已暂停（{{ disabledCount }}）</option>
+          </select>
+          <button type="button" class="secondary-button compact" :disabled="loading" @click="newTask">
+            <Plus :size="14" /> 新建任务
+          </button>
+        </div>
+      </template>
+
       <div class="scheduled-main">
-        <div v-if="!editorOpen" class="scheduled-content-header">
+        <div v-if="!embedded && !editorOpen" class="scheduled-content-header">
           <div class="scheduled-header-actions">
             <button class="secondary-button compact" :disabled="loading" @click="newTask">
               <Plus :size="14" /> 新建任务
@@ -399,7 +423,7 @@ onBeforeUnmount(() => {
           <div v-if="notice" class="scheduled-tasks-notice" role="status">{{ notice }}</div>
           <div v-if="error" class="scheduled-tasks-error" role="alert">{{ error }}</div>
 
-          <div v-if="loading" class="scheduled-tasks-loading" role="status">
+          <div v-if="loading && (!embedded || !editorOpen)" class="scheduled-tasks-loading" role="status">
             <LoaderCircle class="spin" :size="20" /> 正在加载
           </div>
 
@@ -471,12 +495,14 @@ onBeforeUnmount(() => {
               </label>
               <label class="span-2">
                 <span>执行位置</span>
-                <SelectMenu v-model="form.workspace" :options="workspaceOptions" label="执行位置" :menu-min-width="300" />
+                <SelectMenu v-model="form.workspace" :options="workspaceOptions" label="执行位置" :menu-min-width="300"
+                  :disabled="!active" />
               </label>
               <label class="span-2">
                 <span>频率</span>
                 <div class="scheduled-cron-row">
-                  <SelectMenu v-model="selectedPreset" :options="cronPresets" label="频率" :menu-min-width="260" />
+                  <SelectMenu v-model="selectedPreset" :options="cronPresets" label="频率" :menu-min-width="260"
+                    :disabled="!active" />
                   <input v-if="customCron" v-model="form.cron" class="scheduled-cron-input"
                     placeholder="分 时 日 月 周，如 0 9 * * 1" spellcheck="false" />
                 </div>
@@ -487,11 +513,11 @@ onBeforeUnmount(() => {
               </label>
               <label class="span-2">
                 <span>对话上下文</span>
-                <SelectMenu v-model="form.sessionId" :options="conversationOptions" label="对话上下文" />
+                <SelectMenu v-model="form.sessionId" :options="conversationOptions" label="对话上下文" :disabled="!active" />
               </label>
               <label class="span-2">
                 <span>通知</span>
-                <SelectMenu v-model="form.notificationPolicy" :options="notificationOptions" label="通知策略" />
+                <SelectMenu v-model="form.notificationPolicy" :options="notificationOptions" label="通知策略" :disabled="!active" />
               </label>
               <label class="scheduled-enabled-row span-2">
                 <span><strong>启用</strong><small>关闭后保留任务但不再自动执行</small></span>
@@ -525,6 +551,42 @@ onBeforeUnmount(() => {
   box-shadow: none;
   background: transparent;
   overflow: hidden;
+}
+
+.scheduled-tasks-workbench.is-embedded {
+  container: workbench-content / inline-size;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.is-embedded :deep(.two-pane-embedded),
+.is-embedded .scheduled-main {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.scheduled-embedded-controls {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px var(--workspace-inset) 12px;
+}
+
+.scheduled-embedded-controls select {
+  min-width: 0;
+  max-width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  color: var(--text);
+  background: var(--workspace-field);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control, 8px);
+  font: inherit;
+  font-size: 13px;
 }
 
 .scheduled-nav {

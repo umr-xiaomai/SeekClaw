@@ -12,6 +12,7 @@ import { groupCompletedFileEdits, toolLabel, toolTarget } from './tool-presentat
 const props = defineProps<{
   group: { id: string; agents: SubAgentActivity[] }
   disclosures?: ReadonlyMap<string, boolean>
+  emblemIndices?: ReadonlyMap<string, number>
 }>()
 
 const emit = defineEmits<{
@@ -35,8 +36,8 @@ function isSettled(agent: SubAgentActivity): boolean {
   return ['completed', 'failed', 'cancelled', 'interrupted'].includes(agent.status)
 }
 
-function isExpanded(id: string, defaultValue: boolean): boolean {
-  return props.disclosures?.get(id) ?? localDisclosures.get(id) ?? defaultValue
+function isExpanded(id: string): boolean {
+  return props.disclosures?.get(id) ?? localDisclosures.get(id) ?? false
 }
 
 function setDisclosure(id: string, value: boolean): void {
@@ -44,7 +45,20 @@ function setDisclosure(id: string, value: boolean): void {
   emit('setDisclosure', id, value)
 }
 
-const groupExpanded = computed(() => isExpanded(props.group.id, props.group.agents.some(isActive)))
+function agentDisclosureId(agent: SubAgentActivity): string {
+  return `${props.group.id}:agent:${agent.id}${agent.runId ? `:${agent.runId}` : ''}`
+}
+
+const activeAgents = computed(() => props.group.agents.filter(isActive))
+
+watch(() => new Map(props.group.agents.map(agent => [agentDisclosureId(agent), isSettled(agent)])),
+  (settled, previous) => {
+    for (const [id, terminal] of settled) {
+      if (terminal && previous.get(id) === false && isExpanded(id)) setDisclosure(id, false)
+    }
+  }, { flush: 'sync' })
+
+const groupExpanded = computed(() => isExpanded(props.group.id))
 const needsClock = computed(() => groupExpanded.value && props.group.agents.some(agent =>
   isActive(agent) && agent.startedAt !== undefined && Number.isFinite(agent.startedAt)
 ))
@@ -96,23 +110,62 @@ function currentProgress(agent: SubAgentActivity): string {
   return label
 }
 
+function agentTitle(agent: SubAgentActivity): string {
+  return agent.name?.trim() || agent.task?.trim() || subAgentName(agent)
+}
+
+function joinNames(names: readonly string[]): string {
+  return names.length <= 1 ? names.join('') : `${names.slice(0, -1).join('、')} 和 ${names.at(-1)}`
+}
+
+// Approximate one CJK glyph as two Latin characters to keep the label compact before CSS ellipsis.
+function nameWidth(character: string): number {
+  return /^[\x00-\x7F]$/.test(character) ? 1 : 2
+}
+
+const nameLimit = 16
+function compactName(name: string): string {
+  let result = ''
+  let width = 0
+  for (const character of name) {
+    width += nameWidth(character)
+    if (width > nameLimit) return `${result}…`
+    result += character
+  }
+  return result
+}
+
+const allNames = computed(() => joinNames(props.group.agents.map(agentTitle)))
+const activeLabel = computed(() => {
+  const names = activeAgents.value.map(agentTitle)
+  const exceedsBudget = names.length >= 2 && names.length <= 3
+    && [...joinNames(names)].reduce((width, char) => width + nameWidth(char), 0) > 40
+  if (names.length >= 4 || exceedsBudget) {
+    return { names: names.slice(0, 2).map(compactName).join('、'), count: ` 等 ${names.length} 个智能体` }
+  }
+  return { names: joinNames(names.map(compactName)), count: '' }
+})
+
 const summary = computed(() => {
+  const total = props.group.agents.length
+  const settled = props.group.agents.filter(isSettled).length
+  if (activeAgents.value.length) {
+    return `正在工作${settled ? `（已完成 ${settled}/${total}）` : ''}`
+  }
+
   const counts = new Map<string, number>()
   for (const agent of props.group.agents) {
-    const status = isActive(agent) ? 'active' : agent.status === 'running' || agent.status === 'starting' ? 'started' : agent.status
+    const status = agent.status === 'running' || agent.status === 'starting' ? 'started' : agent.status
     counts.set(status, (counts.get(status) ?? 0) + 1)
   }
-  const subject = `${props.group.agents.length} 个智能体`
-  const active = counts.get('active')
-  if (active) return `${subject} · ${active} 个运行中`
-
+  const subject = `${total} 个智能体`
   const terminalLabels = [['failed', '失败'], ['cancelled', '取消'], ['interrupted', '中断']] as const
   const countLabels = (labels: readonly (readonly [string, string])[]) => labels.flatMap(([status, label]) => {
     const count = counts.get(status)
     return count ? [`${count} 个${label}`] : []
   })
   const exceptions = countLabels(terminalLabels)
-  if (props.group.agents.every(isSettled)) {
+  if (settled === total) {
     return `${subject} 已完成${exceptions.length ? `（${exceptions.join('，')}）` : ''}`
   }
 
@@ -125,9 +178,9 @@ const summary = computed(() => {
 const agents = computed(() => {
   const indices = collectSubAgentEmblemIndices(props.group.agents)
   return props.group.agents.map(agent => {
-    const id = `${props.group.id}:agent:${agent.id}${agent.runId ? `:${agent.runId}` : ''}`
+    const id = agentDisclosureId(agent)
     const active = isActive(agent)
-    const expanded = isExpanded(id, active)
+    const expanded = isExpanded(id)
     const steps = expanded ? (agent.steps ?? []).map(step =>
       !active && step.state === 'running' ? { ...step, state: 'interrupted' as const } : step
     ) : []
@@ -137,10 +190,10 @@ const agents = computed(() => {
       id,
       active,
       expanded,
-      title: agent.name?.trim() || agent.task?.trim() || subAgentName(agent),
+      title: agentTitle(agent),
       model: agent.model?.trim() ? formatModelName(agent.model) : '',
       status: active && agent.status === 'running' ? '运行中' : subAgentStatusLabel(agent),
-      emblem: subAgentEmblem(agent.id, indices),
+      emblem: subAgentEmblem(agent.id, props.emblemIndices?.has(agent.id) ? props.emblemIndices : indices),
       canOpen: !agent.id.startsWith('tool:'),
       progress: expanded ? currentProgress(agent) : '',
       output: expanded && isSettled(agent) ? agent.output?.trim() : '',
@@ -163,15 +216,19 @@ function toggleAgent(entry: (typeof agents.value)[number]): void {
 
 <template>
   <div v-if="agents.length" class="subagent-execution-group">
-    <button type="button" class="execution-toggle execution-group-header" :aria-expanded="groupExpanded"
+    <button type="button" class="execution-toggle execution-group-header" :aria-expanded="groupExpanded" :title="allNames"
       @click="setDisclosure(group.id, !groupExpanded)">
       <span class="execution-emblems" aria-hidden="true">
-        <svg v-for="entry in agents.slice(0, 4)" :key="entry.id" viewBox="0 0 16 16" width="16" height="16"
+        <svg v-for="entry in agents" :key="entry.id" viewBox="0 0 16 16" width="16" height="16"
           class="execution-emblem" :class="{ 'is-active': entry.active }">
           <path :d="entry.emblem.path" :fill="entry.emblem.color" fill-rule="evenodd" />
         </svg>
       </span>
-      <span>{{ summary }}</span>
+      <span class="execution-group-text">
+        <span v-if="activeLabel.names" class="execution-group-names">{{ activeLabel.names }}</span>
+        <span v-if="activeLabel.count" class="execution-group-count">{{ activeLabel.count }}</span>
+        <span class="execution-group-summary">{{ summary }}</span>
+      </span>
       <ChevronRight :size="14" class="execution-chevron" aria-hidden="true" />
     </button>
     <div v-if="groupExpanded" class="execution-agent-list">
@@ -198,7 +255,7 @@ function toggleAgent(entry: (typeof agents.value)[number]): void {
         </div>
         <div v-if="entry.expanded && (entry.steps.length || entry.progress || entry.output)" class="execution-agent-steps">
           <ToolCallRow v-for="step in entry.steps" :key="step.id" :tool="step"
-            :expanded="isExpanded(`${entry.id}:tool:${step.id}`, false)"
+            :expanded="isExpanded(`${entry.id}:tool:${step.id}`)"
             @update:expanded="setDisclosure(`${entry.id}:tool:${step.id}`, $event)"
             @open-sub-agent="emit('openSubAgent', $event)"
             @open-diff="(path, diff) => emit('openDiff', path, diff)"
@@ -217,6 +274,12 @@ function toggleAgent(entry: (typeof agents.value)[number]): void {
 .execution-toggle:hover, .execution-open-session:hover { background: var(--chat-control-hover); color: var(--text); }
 .execution-toggle:focus-visible, .execution-open-session:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .execution-group-header { max-width: 100%; margin-inline-start: -5px; }
+.execution-group-text { display: flex; align-items: center; min-width: 0; overflow: hidden; }
+.execution-group-names, .execution-group-count, .execution-group-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Give the names only the space left after the count and summary. */
+.execution-group-names { flex: 1 1 0; }
+.execution-group-count { white-space: pre; }
+.execution-group-summary:not(:first-child) { margin-inline-start: 6px; }
 .execution-emblems { display: inline-flex; align-items: center; gap: 1px; flex: none; }
 .execution-emblem, .execution-chevron { flex: none; }
 .execution-chevron { opacity: .55; transition: transform 160ms ease, opacity 160ms ease; }

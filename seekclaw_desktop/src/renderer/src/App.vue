@@ -15,14 +15,12 @@ import {
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { AppearanceTheme, AppInfo, DaemonMessage, DaemonState } from '../../shared/ipc'
-import { displaySessionTitle } from './session-title'
+import { setInputSessionTitle, showsSessionTitleSkeleton } from './session-title'
 import { acpModeChoices, decodeAcpSession, decodeAcpStatus, decodeAcpUsage, isAcpMode, resolveAcpMode, type AcpContextUsage, type AcpHistoryPreview, type AcpMode, type AcpSessionOptions, type AcpStatus } from '../../shared/acp'
 import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type UserQuestion } from '../../shared/user-questions'
 import AppTitleBar from './components/AppTitleBar.vue'
 import ActivityBar from './components/ActivityBar.vue'
 import AboutDialog from './components/AboutDialog.vue'
-import ArchivedTasksDialog from './components/ArchivedTasksDialog.vue'
-import ScheduledTasksDialog from './components/ScheduledTasksDialog.vue'
 import Composer from './components/Composer.vue'
 import { useAcpQuota } from './optional-acp'
 import ComposerProjectSelector from './components/ComposerProjectSelector.vue'
@@ -50,6 +48,7 @@ import {
 } from './image-preview'
 import FileViewerPanel from './components/FileViewerPanel.vue'
 import WorkspaceSidePanel from './components/WorkspaceSidePanel.vue'
+import type { DockResizePhase } from './workspace-dock-resize'
 import { createConversationSidePanels, type SidePanel, type SidePanelWidthKind } from './conversation-side-panel'
 import { SIDE_LINK_OPEN_REQUEST, type SideLinkOpenRequest } from './side-link-preview'
 import { resolveMarkdownLinkTarget } from '../../shared/markdown-links'
@@ -57,7 +56,6 @@ import { computeThreePaneLayout, DESKTOP_SIDEBAR_WIDTH, loadDesktopSidebarWidth 
 import ConversationToolbar from './components/ConversationToolbar.vue'
 import { livePanelTarget } from './browser-result'
 import type { BrowserApprovalDecision, BrowserApprovalRequest, ConversationBrowserState } from '../../shared/browser'
-import CustomizationPage from './components/CustomizationPage.vue'
 import EditMessageDialog from './components/EditMessageDialog.vue'
 import GitWorkspacePanel from './components/GitWorkspacePanel.vue'
 import { createToolDiffPreview, type ToolDiffPreview } from './conversation-diffs'
@@ -85,7 +83,7 @@ import { collectThreadSubAgents, type ThreadSubAgentEntry } from './subagent-act
 import { isForbiddenProjectPath } from './project-paths'
 import { retryRuntimeConnection, RUNTIME_RECONNECT_ATTEMPTS } from './runtime-reconnect'
 import { ReasoningLevel } from './types'
-import type { ChatMessage, ConversationWidget, FileAttachment, ImageAttachment, ProjectItem, QueuedMessage, SubAgentActivity, ThreadItem, ThreadStats, ToolActivity } from './types'
+import type { ChatMessage, ConversationWidget, FileAttachment, ImageAttachment, ProjectItem, QueuedMessage, SettingsSection, SubAgentActivity, ThreadItem, ThreadStats, ToolActivity } from './types'
 import {
   formatModelName,
   formatPromptWithFiles,
@@ -131,6 +129,7 @@ import {
   projectConversationItems,
   projectConversationTurns
 } from './conversation-process'
+import { conversationSubAgentEmblemIndices } from './subagent-groups'
 import { computeConversationVirtualWindow, correctConversationMeasurement } from './conversation-virtual'
 
 const PROJECTS_STORAGE_KEY = 'seekclaw-projects-v2'
@@ -155,8 +154,7 @@ const appInfo = ref<AppInfo>({
   documentsPath: '',
   userProfilePath: ''
 })
-type SettingsWorkspacePage = 'customization' | 'archived' | 'scheduled'
-type AppPage = 'main' | 'settings' | 'extensions' | SettingsWorkspacePage
+type AppPage = 'main' | 'settings'
 
 const sidebarOpen = useSidebarVisibility()
 const activePage = ref<AppPage>('main')
@@ -199,6 +197,7 @@ function handleSidebarResetWidth(): void {
 const aboutOpen = ref(false)
 const sidePanels = createConversationSidePanels()
 const browserState = shallowRef<ConversationBrowserState | null>(null)
+const browserScopesWithPanelTabs = new Set<string>()
 const imagePreviews = shallowReactive(new Map<string, ImagePreviewRequest>())
 const imagePreviewPanel = ref<InstanceType<typeof ImagePreviewPanel> | null>(null)
 const panelWidths: Record<SidePanelWidthKind, { storageKey: string; width: number; min: number; max?: number }> = {
@@ -218,14 +217,26 @@ for (const panel of Object.values(panelWidths)) {
   } catch { }
 }
 
-function resizeSidePanel(key: string, kind: SidePanelWidthKind, width: number): void {
+const sidePanelWidthPreview = shallowRef<{ key: string; kind: SidePanelWidthKind; width: number } | null>(null)
+const filePanelMaximized = ref(false)
+
+function resizeSidePanel(key: string, kind: SidePanelWidthKind, width: number, phase: DockResizePhase): void {
+  if (key !== sidePanelKey.value || kind !== activeRightPanelMeta.value?.kind) return
+  if (phase === 'cancel') {
+    sidePanelWidthPreview.value = null
+    return
+  }
   if (!Number.isFinite(width)) return
   const panel = panelWidths[kind]
-  const widthLimit = kind === 'image' ? Infinity : window.innerWidth * (kind === 'git' ? 0.9 : 0.85)
-  const max = Math.min(panel.max ?? 1400, Math.max(panel.min, Math.floor(widthLimit)))
-  const next = Math.min(max, Math.max(panel.min, Math.round(width)))
+  const next = Math.min(panel.max ?? 1400, Math.max(panel.min, Math.round(width)))
+  if (phase === 'preview') {
+    sidePanelWidthPreview.value = { key, kind, width: next }
+    return
+  }
+  if (kind === 'file') filePanelMaximized.value = false
   const widths = sidePanels.get(key).widths
-  if (next !== (widths[kind] ?? panel.width)) sidePanels.update(key, { widths: { ...widths, [kind]: next } })
+  if (next !== widths[kind]) sidePanels.update(key, { widths: { ...widths, [kind]: next } })
+  sidePanelWidthPreview.value = null
 }
 const browserError = ref('')
 const browserApprovalQueue = ref<BrowserApprovalRequest[]>([])
@@ -243,11 +254,22 @@ async function decideBrowserApproval(decision: BrowserApprovalDecision): Promise
   browserApprovalQueue.value = browserApprovalQueue.value.filter((item) => item.id !== decision.id)
   await window.seekclaw.browser.decideApproval?.(decision).catch(() => undefined)
 }
-function closeConversationBrowser(): void {
-  if (activeSidePanel.value?.kind === 'browser') closeConversationSidePanels()
+function closeConversationBrowser(key = sidePanelKey.value): void {
+  if (sidePanels.get(key).panel?.kind !== 'browser') return
+  if (key === sidePanelKey.value && !imagePreview.value) {
+    closeConversationSidePanels()
+  } else {
+    sidePanels.close(key)
+  }
 }
 
 function handleBrowserState(state: ConversationBrowserState): void {
+  // Track panel tabs per browser scope so a close can land after switching conversations.
+  if (state.tabs.length) {
+    browserScopesWithPanelTabs.add(state.scope)
+  } else if (browserScopesWithPanelTabs.delete(state.scope)) {
+    closeConversationBrowser(`session:${state.sessionId}`)
+  }
   if (state.sessionId !== activeThread.value?.sessionId) return
   ++browserStateSequence
   browserState.value = state
@@ -293,6 +315,15 @@ async function openLiveBrowserFromResult(): Promise<void> {
   showConversationBrowser(state)
 }
 
+async function toggleConversationBrowser(): Promise<void> {
+  const panel = activeSidePanel.value
+  if (!imagePreview.value && (panel?.kind === 'browser' || panel?.kind === 'browser-result')) {
+    closeConversationSidePanels()
+    return
+  }
+  await openConversationBrowser()
+}
+
 async function openConversationBrowser(): Promise<void> {
   const thread = activeThread.value
   if (!thread) return
@@ -314,10 +345,12 @@ async function openConversationBrowser(): Promise<void> {
   }
 }
 
-const settingsSection = ref<'general' | 'appearance' | 'models' | 'mcp' | 'skills' | 'diagnostics' | 'connections' | 'remote' | 'advanced'>('general')
-const settingsReturnSection = ref<typeof settingsSection.value | null>(null)
-const workspaceBackLabel = computed(() => settingsReturnSection.value ? '返回设置' : undefined)
-const extensionsSection = ref<'mcp' | 'skills'>('mcp')
+const settingsSection = ref<SettingsSection>('general')
+const titleBarPage = computed(() => {
+  if (activePage.value !== 'settings') return activePage.value
+  const section = settingsSection.value
+  return section === 'customization' || section === 'scheduled' || section === 'archived' ? section : 'settings'
+})
 const taskSettingsThreadId = ref('')
 const worktreeBusy = ref(false)
 const worktreeError = ref('')
@@ -510,13 +543,15 @@ const sidePanelKey = computed(() => activeThread.value
 const activeSidePanel = computed(() => sidePanels.get(sidePanelKey.value).panel)
 const panelResize = computed(() => {
   const key = sidePanelKey.value
+  const resize = (kind: SidePanelWidthKind) => (width: number, phase: DockResizePhase = 'commit') =>
+    resizeSidePanel(key, kind, width, phase)
   return {
-    browser: (width: number) => resizeSidePanel(key, 'browser', width),
-    subagent: (width: number) => resizeSidePanel(key, 'subagent', width),
-    artifact: (width: number) => resizeSidePanel(key, 'artifact', width),
-    file: (width: number) => resizeSidePanel(key, 'file', width),
-    image: (width: number) => resizeSidePanel(key, 'image', width),
-    git: (width: number) => resizeSidePanel(key, 'git', width)
+    browser: resize('browser'),
+    subagent: resize('subagent'),
+    artifact: resize('artifact'),
+    file: resize('file'),
+    image: resize('image'),
+    git: resize('git')
   }
 })
 const imagePreview = computed(() => imagePreviews.get(sidePanelKey.value))
@@ -571,7 +606,10 @@ watch(() => [activeThread.value?.sessionId, daemonState.value.connected] as cons
   }
   if (id && connected) {
     const state = await window.seekclaw.browser.state(id).catch(() => null)
-    if (sequence === browserStateSequence) browserState.value = state
+    if (sequence === browserStateSequence) {
+      if (state) handleBrowserState(state)
+      else browserState.value = null
+    }
   }
 })
 const activeModel = computed(() => activeThread.value?.modelRef ?? defaultModel.value)
@@ -865,7 +903,7 @@ const composerCaption = computed(() => {
 const settingsThread = computed(() => threads.value.find((thread) => thread.id === taskSettingsThreadId.value))
 const settingsProject = computed(() => projects.value.find((project) => project.id === settingsThread.value?.projectId))
 const conversationTitle = computed(() =>
-  (activeThread.value && displaySessionTitle(activeThread.value, acpEnabled.value)) || activeProject.value?.name || '任务')
+  activeThread.value?.title || activeProject.value?.name || '任务')
 const conversationProjectName = computed(() => activeThread.value ? activeProject.value?.name : undefined)
 const conversationFullTitle = computed(() => conversationProjectName.value
   ? `${conversationProjectName.value} / ${conversationTitle.value}`
@@ -1454,57 +1492,14 @@ async function handleCreateProjectSubmitted(payload: { name: string; path: strin
   await refreshProjectSessions(project).catch(() => undefined)
 }
 
-function openSettings(section: typeof settingsSection.value = 'general'): void {
+function openSettings(section: SettingsSection = 'general'): void {
   activePropertiesProject.value = null
   taskSettingsThreadId.value = ''
-  settingsReturnSection.value = null
   settingsSection.value = section
   activePage.value = 'settings'
 }
 
-const customizationTab = ref<'plugins' | 'skills'>('plugins')
-
-function openCustomization(tab: 'plugins' | 'skills' = 'plugins'): void {
-  settingsReturnSection.value = null
-  activePropertiesProject.value = null
-  taskSettingsThreadId.value = ''
-  customizationTab.value = tab
-  activePage.value = 'customization'
-}
-
-function openExtensions(section: 'mcp' | 'skills' = 'mcp'): void {
-  openCustomization(section === 'skills' ? 'skills' : 'plugins')
-}
-
-function openArchivedTasks(): void {
-  settingsReturnSection.value = null
-  activePropertiesProject.value = null
-  taskSettingsThreadId.value = ''
-  activePage.value = 'archived'
-}
-
-function openScheduledTasks(): void {
-  settingsReturnSection.value = null
-  activePropertiesProject.value = null
-  taskSettingsThreadId.value = ''
-  activePage.value = 'scheduled'
-}
-
-function openSettingsWorkspacePage(page: SettingsWorkspacePage, returnSection: typeof settingsSection.value): void {
-  if (page === 'customization') openCustomization()
-  else if (page === 'scheduled') openScheduledTasks()
-  else openArchivedTasks()
-  settingsReturnSection.value = returnSection
-}
-
-function closeSettingsWorkspacePage(): void {
-  const returnSection = settingsReturnSection.value
-  if (returnSection) openSettings(returnSection)
-  else closePage()
-}
-
 function closePage(): void {
-  settingsReturnSection.value = null
   activePage.value = 'main'
 }
 
@@ -1605,8 +1600,7 @@ async function branchFromMessage(message: ChatMessage): Promise<void> {
     transcriptIndex: newSessionId ? m.transcriptIndex : undefined,
     tools: m.tools?.map((t) => ({ ...t })),
     images: m.images ? [...m.images] : undefined,
-    files: m.files ? [...m.files] : undefined,
-    viewedImages: m.viewedImages ? [...m.viewedImages] : undefined
+    files: m.files ? [...m.files] : undefined
   }))
 
   const newThreadId = newSessionId
@@ -1846,6 +1840,7 @@ async function selectThread(id: string): Promise<void> {
   await scrollToBottom(false, true)
 }
 
+const timelineEmblemIndices = computed(() => conversationSubAgentEmblemIndices(activeThread.value?.messages ?? []))
 const conversationItems = computed(() => {
   const thread = activeThread.value
   return projectConversationItems(thread?.messages ?? [], {
@@ -2487,8 +2482,11 @@ async function runMessageTurn(
   if (acpOptions) thread.titleGenerating = false
   if (!acpOptions && !resumeGoal && (thread.titleSource === 'pending' || thread.titleSource === 'input'
     || (turnStartIndex === 0 && thread.title === '新任务'))) {
-    thread.titleSource = 'pending'
-    thread.title = '未命名任务'
+    if (thread.titleSource !== 'input') {
+      thread.titleSource = 'pending'
+      thread.title = '未命名任务'
+    }
+    setInputSessionTitle(thread)
     thread.titleGenerating = true
   }
   thread.running = true
@@ -2518,7 +2516,8 @@ async function runMessageTurn(
       thread.hasStarted = false
       sessionCreated = true
     }
-    const saveInitialTitle = acpOptions ? thread.titleSource === 'manual' : thread.titleSource !== 'pending'
+    const saveInitialTitle = acpOptions ? thread.titleSource === 'manual'
+      : thread.titleSource !== 'pending' && thread.titleSource !== 'input'
     if (sessionCreated && saveInitialTitle) {
       await window.seekclaw.daemon.request('session.update', {
         id: thread.sessionId,
@@ -3434,13 +3433,8 @@ const appBodyWidth = ref(typeof window !== 'undefined' ? Math.max(320, window.in
 let appBodyResizeObserver: ResizeObserver | null = null
 
 function measureAppBodyWidth(): void {
-  const el = appBodyRef.value
-  const measured = el ? el.clientWidth : 0
-  if (measured > 0) {
-    appBodyWidth.value = measured
-  } else if (typeof window !== 'undefined') {
-    appBodyWidth.value = Math.max(320, window.innerWidth)
-  }
+  const width = appBodyRef.value?.clientWidth ?? 0
+  if (width > 0) appBodyWidth.value = width
 }
 
 const browserPanelOpen = computed(() => activePage.value === 'main' && activeSidePanel.value?.kind === 'browser')
@@ -3461,9 +3455,25 @@ const activeRightPanelMeta = computed(() => {
   else if (filePanel.value) kind = 'file'
   else if (gitPanel.value && (gitPanel.value.diff || activeProject.value)) kind = 'git'
   else return null
-  const panel = panelWidths[kind]
-  return { preferred: sidePanels.get(sidePanelKey.value).widths[kind] ?? panel.width, min: kind === 'git' ? 200 : panel.min }
+  return { kind, min: kind === 'git' ? 200 : panelWidths[kind].min }
 })
+
+const preferredRightPanelWidth = computed(() => {
+  const kind = activeRightPanelMeta.value?.kind
+  if (!kind) return 0
+  const key = sidePanelKey.value
+  const preview = sidePanelWidthPreview.value
+  if (preview?.key === key && preview.kind === kind) return preview.width
+  return sidePanels.get(key).widths[kind] ?? panelWidths[kind].width
+})
+
+watch([sidePanelKey, () => activeSidePanel.value?.kind, () => artifactPreview.value?.artifact.id,
+  () => activeRightPanelMeta.value?.kind, browserOccupiesChat], () => {
+  sidePanelWidthPreview.value = null
+}, { flush: 'sync' })
+watch([sidePanelKey, () => Boolean(filePanel.value)], () => {
+  filePanelMaximized.value = false
+}, { flush: 'sync' })
 
 const threePaneLayout = computed(() =>
   computeThreePaneLayout({
@@ -3471,7 +3481,8 @@ const threePaneLayout = computed(() =>
     sidebarOpen: sidebarOpen.value,
     preferredSidebarWidth: sidebarWidth.value,
     rightPanelOpen: Boolean(activeRightPanelMeta.value) && !browserOccupiesChat.value,
-    preferredRightWidth: activeRightPanelMeta.value?.preferred ?? 0,
+    preferredRightWidth: preferredRightPanelWidth.value,
+    widenRightPanel: activeRightPanelMeta.value?.kind === 'file' && filePanelMaximized.value && !sidePanelWidthPreview.value,
     minRightWidth: activeRightPanelMeta.value?.min ?? 300
   })
 )
@@ -3520,10 +3531,7 @@ onMounted(async () => {
   await runReconnectCycle()
   measureAppBodyWidth()
   if (typeof ResizeObserver !== 'undefined' && appBodyRef.value) {
-    appBodyResizeObserver = new ResizeObserver((entries) => {
-      const width = Math.round(entries[0]?.contentRect.width ?? 0)
-      if (width > 0) appBodyWidth.value = width
-    })
+    appBodyResizeObserver = new ResizeObserver(measureAppBodyWidth)
     appBodyResizeObserver.observe(appBodyRef.value)
   }
   window.addEventListener('resize', measureAppBodyWidth)
@@ -3567,10 +3575,10 @@ watch(theme, applyTheme)
 <template>
   <div class="app-shell" :class="{ 'app-shell--standalone': activePage !== 'main', 'app-shell--dock-open': Boolean(activeRightPanelMeta) }">
     <AppTitleBar :compact-navigation="activePage !== 'main' || !effectiveSidebarOpen"
-      :current-page="activePage" :project-path="globalTaskActive ? undefined : activeProject?.path"
+      :current-page="titleBarPage" :project-path="globalTaskActive ? undefined : activeProject?.path"
       :zoom-factor="zoomFactor" @change-zoom-factor="applyZoomFactor"
-      @open-chat="closePage" @open-archived="openArchivedTasks" @open-scheduled-tasks="openScheduledTasks"
-      @open-customization="openCustomization('plugins')"
+      @open-chat="closePage" @open-archived="openSettings('archived')" @open-scheduled-tasks="openSettings('scheduled')"
+      @open-customization="openSettings('customization')"
       @toggle-sidebar="handleToggleSidebar" @new-task="newTask(selectedProjectId || undefined)"
       @open-workspace="openWorkspace" @show-project="showActiveProject" @open-settings="openSettings('general')"
       @focus-composer="composer?.focus()" @open-terminal="openProjectTerminal" @open-git-changes="openGitPanel('diff')"
@@ -3593,7 +3601,6 @@ watch(theme, applyTheme)
               :projects-ready="projectsReady"
               :threads="threads"
               :active-thread-id="activeThreadId"
-              :show-provisional-titles="acpEnabled"
               :is-manually-compacting="threadId => Boolean(pendingManualCompaction(threadId))"
               :width="effectiveSidebarWidth"
               @new-task="newTask"
@@ -3639,7 +3646,7 @@ watch(theme, applyTheme)
                 <span class="conversation-title-project-name">{{ conversationProjectName }}</span>
                 <span class="conversation-title-separator" aria-hidden="true">/</span>
               </span>
-              <span v-if="!acpEnabled && activeThread?.titleGenerating" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
+              <span v-if="!acpEnabled && activeThread && showsSessionTitleSkeleton(activeThread)" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
               <strong v-else>{{ conversationTitle }}</strong>
             </div>
             <ConversationToolbar
@@ -3661,7 +3668,7 @@ watch(theme, applyTheme)
               @open-terminal="openProjectTerminal"
               @open-changes="openGitPanel('diff')"
               @open-history="openGitPanel('history')"
-              @open-browser="openConversationBrowser"
+              @open-browser="toggleConversationBrowser"
               @open-task-settings="openTaskSettings()"
               @toggle-sidebar="handleToggleSidebar"
               @reconnect="reconnectDaemon"
@@ -3700,7 +3707,7 @@ watch(theme, applyTheme)
                     :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
                     data-compaction-source="manual" />
                 </template>
-                <ConversationProcess :turn="turn" :image-sources="activeImageSources"
+                <ConversationProcess :turn="turn" :image-sources="activeImageSources" :emblem-indices="timelineEmblemIndices"
                   :context-compaction="automaticCompaction" :hidden-footer-message-id="hiddenCompactionFooterId"
                   :session-id="activeThread.sessionId" :workspace="activeProject?.path"
                   :execution-workspace="activeThread.executionWorkspace"
@@ -3903,10 +3910,11 @@ watch(theme, applyTheme)
             :key="sidePanelKey"
             :agent="activeSubAgent"
             :agents="activeThreadSubAgents"
+            :parent-emblem-indices="timelineEmblemIndices"
             :session-id="activeThread.sessionId"
             :workspace="activeProject?.path"
             :width="effectiveRightPanelWidth"
-            :on-resize="panelResize.subagent"
+            @resize="panelResize.subagent"
             @select-agent="openSubAgent"
             @close="closeConversationSidePanels"
             @open-browser-result="(tool, sessionId) => openBrowserResult(tool, sessionId ?? null)"
@@ -3916,7 +3924,7 @@ watch(theme, applyTheme)
         </Transition>
         <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
           :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat"
-          :suspended="Boolean(imagePreview)" @changed="handleBrowserState" :on-resize="panelResize.browser"
+          :conversation-running="busy" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="panelResize.browser"
           @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
           <template #leading>
             <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"
@@ -3933,19 +3941,21 @@ watch(theme, applyTheme)
         <Transition name="side-panel">
           <BrowserResultPanel v-if="activePage === 'main' && browserResult" :key="sidePanelKey"
             :tool="browserResult.tool" :width="effectiveRightPanelWidth" :live-available="Boolean(liveBrowserResult)"
-            :on-resize="panelResize.browser" @close="closeConversationSidePanels" @open-live="openLiveBrowserFromResult" />
+            @resize="panelResize.browser" @close="closeConversationSidePanels" @open-live="openLiveBrowserFromResult" />
         </Transition>
         <ArtifactPreviewDialog v-if="activePage === 'main' && artifactPreview"
           :key="`${sidePanelKey}:${artifactPreview.sessionId}:${artifactPreview.artifact.id}`" :artifact="artifactPreview.artifact"
           :session-id="artifactPreview.sessionId" :workspace="artifactPreview.workspace" :width="effectiveRightPanelWidth"
-          :on-resize="panelResize.artifact" @close="closeArtifactPreview" />
+          @resize="panelResize.artifact" @close="closeArtifactPreview" />
         <Transition name="side-panel">
           <FileViewerPanel v-if="activePage === 'main' && filePanel" :key="sidePanelKey"
             :tabs="filePanel.tabs"
             :active-tab-id="filePanel.activeTabId"
             :workspace="activeProject?.path"
             :width="effectiveRightPanelWidth"
-            :on-resize="panelResize.file"
+            :maximized="filePanelMaximized"
+            @update:maximized="filePanelMaximized = $event"
+            @resize="panelResize.file"
             @select-tab="selectFileViewerTab"
             @close-tab="closeFileViewerTab"
             @open-path="(href, ws) => openFileInSideViewer(href, ws)"
@@ -3954,26 +3964,16 @@ watch(theme, applyTheme)
         </Transition>
         <ImagePreviewPanel v-if="activePage === 'main' && imagePreview" ref="imagePreviewPanel" :key="sidePanelKey"
           :src="imagePreview.src" :name="imagePreview.name" :width="effectiveRightPanelWidth"
-          :on-resize="panelResize.image" @close="closeImagePreview" />
+          @resize="panelResize.image" @close="closeImagePreview" />
         <GitWorkspacePanel v-if="activePage === 'main' && gitPanel && (gitPanel.diff || gitPanelProject)" :key="sidePanelKey"
           :open="true" :project="gitPanelProject" :initial-tab="gitPanel.tab" :diff-override="gitPanel.diff"
           :width="effectiveRightPanelWidth" @close="dismissGitPanel" @select-tab="selectGitPanelTab"
-          :on-resize="panelResize.git" @open-terminal="openProjectTerminal" />
+          @resize="panelResize.git" @open-terminal="openProjectTerminal" />
       </div>
     </div>
 
 
-    <CustomizationPage
-      :open="activePage === 'customization'"
-      :initial-tab="customizationTab"
-      :daemon-connected="daemonState.connected"
-      :workspace-path="currentWorkspacePath"
-      :back-label="workspaceBackLabel"
-      @close="closeSettingsWorkspacePage"
-    />
-
-    <SettingsDialog :open="activePage === 'settings' || activePage === 'extensions'"
-      :page="activePage === 'extensions' ? 'extensions' : 'settings'" :theme="theme"
+    <SettingsDialog :open="activePage === 'settings'" :theme="theme"
       :accent-color="accentColor"
       :font-family="fontFamily"
       :mono-font-family="monoFontFamily"
@@ -3981,28 +3981,22 @@ watch(theme, applyTheme)
       :show-session-stats="showSessionStats" :hide-session-stats-toggle="acpEnabled"
       :acp-status="acpStatus" @acp-changed="applyAcpSettingsStatus"
       :daemon-connected="daemonState.connected"
-      :initial-section="activePage === 'settings' ? settingsSection : extensionsSection"
+      :active-section="settingsSection"
       :workspace-path="currentWorkspacePath"
-      :projects="projects"
+      :projects="projects" :threads="threads"
       @close="closePage"
-      @open-workspace-page="openSettingsWorkspacePage"
+      @select-section="settingsSection = $event"
+      @select-thread="selectArchivedThread" @restore-task="restoreTask" @delete-task="deleteTask"
+      @delete-archived-tasks="deleteArchivedTasks"
       @change-theme="applyTheme"
       @change-accent-color="applyAccentColor"
       @change-font-family="applyFontFamily"
       @change-mono-font-family="applyMonoFontFamily"
       @change-zoom-factor="applyZoomFactor"
       @change-show-session-stats="applyShowSessionStats"
-       @open-workspace="openWorkspace"
+      @open-workspace="openWorkspace"
       @runtime-changed="refreshRuntimeState"
       @ssh-changed="loadSshConnections" />
-
-    <ScheduledTasksDialog :open="activePage === 'scheduled'" :projects="projects" :threads="threads"
-      :back-label="workspaceBackLabel" @close="closeSettingsWorkspacePage" />
-
-    <ArchivedTasksDialog :open="activePage === 'archived'" :projects="projects" :threads="threads"
-      :back-label="workspaceBackLabel" @close="closeSettingsWorkspacePage"
-      @select-thread="selectArchivedThread" @restore-task="restoreTask" @delete-task="deleteTask"
-      @delete-all="deleteArchivedTasks" />
       </div>
     </div>
 

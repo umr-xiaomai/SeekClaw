@@ -3,6 +3,7 @@ import { onBeforeUnmount, ref } from 'vue'
 
 const props = withDefaults(
   defineProps<{
+    embedded?: boolean
     storageKey?: string
     defaultWidth?: number
     minWidth?: number
@@ -122,7 +123,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="two-pane-layout" :class="{ 'two-pane-layout--with-chrome': $slots.heading }">
+  <div v-if="embedded" class="two-pane-embedded">
+    <slot name="embedded-controls" />
+    <slot />
+  </div>
+  <div v-else class="two-pane-layout" :class="{ 'two-pane-layout--with-chrome': $slots.heading }">
     <aside ref="sidebar" class="two-pane-sidebar" :style="{ width: `${currentWidth}px` }" :aria-label="ariaLabel">
       <div v-if="$slots.back" class="workspace-page-back">
         <slot name="back" />
@@ -149,6 +154,15 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.two-pane-embedded {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .two-pane-layout {
   container: workbench-layout / inline-size;
   display: flex;

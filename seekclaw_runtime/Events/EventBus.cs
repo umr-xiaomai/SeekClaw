@@ -23,6 +23,7 @@ public sealed class EventBus : IEventBus
 {
     private readonly Lock _gate = new();
     private readonly List<Subscription> _subscriptions = [];
+    private readonly List<DaemonEventSubscription> _daemonSubscriptions = [];
 
     public void Publish(RuntimeEvent evt)
     {
@@ -30,6 +31,8 @@ public sealed class EventBus : IEventBus
         {
             foreach (var sub in _subscriptions)
                 sub.Channel.Writer.TryWrite(evt);
+            for (var i = _daemonSubscriptions.Count - 1; i >= 0; i--)
+                if (!_daemonSubscriptions[i].TryPublish(evt)) _daemonSubscriptions.RemoveAt(i);
         }
     }
 
@@ -45,6 +48,20 @@ public sealed class EventBus : IEventBus
     {
         lock (_gate)
             _subscriptions.Remove(sub);
+    }
+
+    internal DaemonEventSubscription SubscribeDaemon(int capacity, Func<RuntimeEvent, bool>? filter = null)
+    {
+        var sub = new DaemonEventSubscription(this, capacity, filter);
+        lock (_gate)
+            _daemonSubscriptions.Add(sub);
+        return sub;
+    }
+
+    internal void Remove(DaemonEventSubscription sub)
+    {
+        lock (_gate)
+            _daemonSubscriptions.Remove(sub);
     }
 
     private sealed class Subscription(EventBus owner) : IEventSubscription

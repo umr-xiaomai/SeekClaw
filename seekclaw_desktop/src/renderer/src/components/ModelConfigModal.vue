@@ -62,19 +62,18 @@ const capacityError = ref('')
 const capacityLabels: Record<ModelCapacitySource, string> = {
   manual: '手动设置', detected: '供应商检测', builtin: '内置目录', estimate: '估算值'
 }
-function capacityHint(value?: number, source?: ModelCapacitySource): string {
-  return value && source ? `${value.toLocaleString()} · ${capacityLabels[source]}` : '保存后由 Runtime 解析'
-}
 
 const firstInput = ref<HTMLInputElement | null>(null)
+const contextWindowField = ref<HTMLLabelElement | null>(null)
+const maxOutputField = ref<HTMLLabelElement | null>(null)
 const defaultReasoning = ref('auto')
 const manualLevels = ref(false)
 const selectedLevels = ref<ReasoningLevel[]>([])
 const subAgentEligibility = ref('unset')
 const subAgentOptions = [
   { value: 'unset', label: '待确认' },
-  { value: 'enabled', label: '允许委派' },
-  { value: 'disabled', label: '禁止委派' }
+  { value: 'enabled', label: '可用作备选' },
+  { value: 'disabled', label: '不用作备选' }
 ]
 const defaultOptions = computed(() => [
   { value: 'auto', label: '跟随 Runtime 默认值' },
@@ -93,8 +92,12 @@ function close(): void {
 
 function handleSave(): void {
   const isValid = (value: number): boolean => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647
-  if (!form.contextWindowAuto && !isValid(form.contextWindow) || !form.maxOutputAuto && !isValid(form.maxOutput)) {
+  const invalidContext = !form.contextWindowAuto && !isValid(form.contextWindow)
+  const invalidOutput = !form.maxOutputAuto && !isValid(form.maxOutput)
+  if (invalidContext || invalidOutput) {
     capacityError.value = '请为手动容量字段输入有效的正整数。'
+    const field = invalidContext ? contextWindowField : maxOutputField
+    void nextTick(() => field.value?.control?.focus())
     return
   }
   capacityError.value = ''
@@ -182,105 +185,101 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
           </header>
 
           <div class="model-config-body">
-            <section class="model-form-section">
-              <div class="model-section-heading">
-                <strong>基本信息</strong>
-              </div>
-              <div class="model-form-grid two-columns">
-                <label class="form-field">
-                  <FieldLabel en="Model ID" zh="模型 ID" help="模型的原生唯一标识符，不可修改。" required />
-                  <input
-                    :value="form.id"
-                    class="form-input"
-                    disabled
-                  />
-                </label>
-                <label class="form-field">
-                  <FieldLabel en="Display Alias" zh="显示别名" help="在任务会话与模型切换器中展示的易读别名；留空则直接展示模型原生 ID。" />
-                  <input
-                    ref="firstInput"
-                    v-model="form.alias"
-                    class="form-input"
-                    placeholder="可选，例如 快速模型 / Flash"
-                    autocomplete="off"
-                  />
-                </label>
-              </div>
-            </section>
+            <div class="model-identity">
+              <label class="form-field">
+                <FieldLabel en="Model ID" zh="模型 ID" help="模型的原生唯一标识符，不可修改。" required />
+                <input :value="form.id" class="form-input" readonly tabindex="-1" />
+              </label>
+              <label class="form-field">
+                <FieldLabel en="Display Alias" zh="显示别名" help="在任务会话与模型切换器中展示的易读别名；留空则直接展示模型原生 ID。" />
+                <input
+                  ref="firstInput"
+                  v-model="form.alias"
+                  class="form-input"
+                  placeholder="可选，例如 快速模型 / Flash"
+                  autocomplete="off"
+                />
+              </label>
+            </div>
 
-            <section class="model-form-section">
-              <div class="model-section-heading">
-                <strong>Token 与上下文参数</strong>
-              </div>
-              <div class="model-form-grid two-columns">
-                <label class="form-field">
+            <div class="model-parameters">
+              <section class="model-capacity" aria-labelledby="model-capacity-title">
+                <h3 id="model-capacity-title">容量参数 <small>Tokens</small></h3>
+
+                <div class="capacity-card">
                   <FieldLabel
                     en="Context Window"
-                    zh="上下文长度 (Tokens)"
-                    help="单次会话支持的最大上下文 Token 总量。可直接输入数值，或点击右侧下拉箭头选择常用预设值。"
+                    zh="上下文长度"
+                    help="会话上下文的 Token 上限。可输入数值或从下拉菜单选预设。"
                     required
                   />
-                  <span class="limit-mode"><input v-model="form.contextWindowAuto" type="checkbox"> 自动
-                    <small>{{ capacityHint(model.effectiveContextWindow, model.contextWindowSource) }}</small></span>
-                  <ComboboxInput
-                    v-if="!form.contextWindowAuto"
-                    v-model="form.contextWindow"
-                    :options="tokenPresets"
-                    placeholder="例如 1000000"
-                  />
-                </label>
-                <label class="form-field">
+                  <label class="config-check capacity-auto">
+                    <input v-model="form.contextWindowAuto" type="checkbox" aria-label="自动解析上下文长度"> 自动
+                  </label>
+                  <div v-if="form.contextWindowAuto" class="capacity-reading">
+                    <strong v-if="model.effectiveContextWindow">{{ model.effectiveContextWindow.toLocaleString() }}</strong>
+                    <small>{{ model.contextWindowSource ? capacityLabels[model.contextWindowSource] : '保存后由 Runtime 重新解析' }}</small>
+                  </div>
+                  <label v-else ref="contextWindowField" class="capacity-entry">
+                    <span class="sr-only">上下文长度 (Tokens)</span>
+                    <ComboboxInput v-model="form.contextWindow" :options="tokenPresets" placeholder="例如 1000000" />
+                  </label>
+                </div>
+
+                <div class="capacity-card">
                   <FieldLabel
                     en="Max Output"
-                    zh="最大输出 (Tokens)"
-                    help="模型单次响应允许输出的最大 Token 数量。可直接输入数值，或点击右侧下拉箭头选择常用预设值。"
+                    zh="最大输出"
+                    help="单次回复的 Token 上限。可输入数值或从下拉菜单选预设。"
                     required
                   />
-                  <span class="limit-mode"><input v-model="form.maxOutputAuto" type="checkbox"> 自动
-                    <small>{{ capacityHint(model.effectiveMaxOutput, model.maxOutputSource) }}</small></span>
-                  <ComboboxInput
-                    v-if="!form.maxOutputAuto"
-                    v-model="form.maxOutput"
-                    :options="tokenPresets"
-                    placeholder="例如 128000"
-                  />
-                </label>
-              </div>
-              <p v-if="capacityError" class="model-context-hint" role="alert">{{ capacityError }}</p>
-              <small class="model-context-hint">当会话估算 Tokens 接近该上下文长度时，运行时会自动压缩较早的历史消息。</small>
-            </section>
+                  <label class="config-check capacity-auto">
+                    <input v-model="form.maxOutputAuto" type="checkbox" aria-label="自动解析最大输出"> 自动
+                  </label>
+                  <div v-if="form.maxOutputAuto" class="capacity-reading">
+                    <strong v-if="model.effectiveMaxOutput">{{ model.effectiveMaxOutput.toLocaleString() }}</strong>
+                    <small>{{ model.maxOutputSource ? capacityLabels[model.maxOutputSource] : '保存后由 Runtime 重新解析' }}</small>
+                  </div>
+                  <label v-else ref="maxOutputField" class="capacity-entry">
+                    <span class="sr-only">最大输出 (Tokens)</span>
+                    <ComboboxInput v-model="form.maxOutput" :options="tokenPresets" placeholder="例如 128000" />
+                  </label>
+                </div>
 
-            <section class="model-form-section">
-              <div class="model-section-heading">
-                <strong>思考能力</strong>
-              </div>
-              <div class="model-form-grid">
-                <div class="form-field">
+                <p v-if="capacityError" class="model-context-hint capacity-error" role="alert">{{ capacityError }}</p>
+                <small class="model-context-hint">当会话估算 Tokens 接近该上下文长度时，运行时会自动压缩较早的历史消息。</small>
+              </section>
+
+              <section class="model-reasoning" aria-labelledby="model-reasoning-title">
+                <h3 id="model-reasoning-title">思考能力</h3>
+                <div class="reasoning-select-row">
                   <span class="reasoning-field-label">默认思考强度</span>
                   <SelectMenu v-model="defaultReasoning" :options="defaultOptions" label="默认思考强度" />
                 </div>
-                <fieldset class="reasoning-fieldset">
-                  <legend class="reasoning-field-label">支持的普通档</legend>
-                  <small class="model-context-hint">{{ resolvedSource }}：{{ resolvedLevelLabels }}</small>
-                  <label class="reasoning-check">
-                    <input v-model="manualLevels" type="checkbox" /> 手动声明普通档
-                  </label>
+                <fieldset class="reasoning-fieldset" aria-describedby="model-reasoning-source">
+                  <legend class="sr-only">支持的普通档</legend>
+                  <div class="reasoning-level-heading">
+                    <span class="reasoning-field-label" aria-hidden="true">支持的普通档</span>
+                    <label class="config-check">
+                      <input v-model="manualLevels" type="checkbox" /> 手动声明普通档
+                    </label>
+                  </div>
+                  <small id="model-reasoning-source" class="model-context-hint">{{ resolvedSource }}：{{ resolvedLevelLabels }}</small>
                   <div v-if="manualLevels" class="reasoning-checks">
-                    <label v-for="level in ordinaryReasoningOptions" :key="level.value" class="reasoning-check">
+                    <label v-for="level in ordinaryReasoningOptions" :key="level.value" class="config-check">
                       <input v-model="selectedLevels" type="checkbox" :value="level.value" />
                       {{ level.label }}
                     </label>
                   </div>
                 </fieldset>
-                <div class="form-field">
-                  <span class="reasoning-field-label">Ultra 子代理候选</span>
+                <div class="reasoning-select-row reasoning-delegation">
+                  <span class="reasoning-field-label">作为 Ultra 备选模型</span>
                   <SelectMenu v-model="subAgentEligibility" :options="subAgentEligibility === 'unset' ? subAgentOptions : subAgentOptions.slice(1)"
-                    label="Ultra 子代理候选" />
+                    label="作为 Ultra 备选模型" />
                 </div>
-              </div>
-            </section>
-
-
+                <small class="model-context-hint">会话选用 Ultra 时，必须并行委托多个子代理。</small>
+              </section>
+            </div>
           </div>
 
           <footer class="model-config-footer">
@@ -300,11 +299,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 
 <style scoped>
 .model-config-backdrop {
-  position: fixed;
   z-index: 210;
-  inset: 0;
-  display: grid;
-  place-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   padding: 20px;
   background: rgb(0 0 0 / 36%);
   backdrop-filter: blur(3px);
@@ -313,8 +310,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 .model-config-dialog {
   display: flex;
   flex-direction: column;
-  width: min(100%, 580px);
-  max-height: min(760px, calc(100dvh - 40px));
+  width: min(100%, 720px);
+  min-width: 0;
+  max-height: min(100%, 760px);
   background: var(--modal-surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-dialog, 16px);
@@ -322,13 +320,18 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
   overflow: hidden;
 }
 
-.model-config-header {
+.model-config-header,
+.model-config-footer {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
-  padding: 18px 24px;
-  background: transparent;
+  gap: 8px 16px;
+  padding-inline: 20px;
+}
+
+.model-config-header {
+  padding-block: 12px 8px;
 }
 
 .model-config-header h2 {
@@ -340,69 +343,94 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 }
 
 .model-config-body {
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
-  padding: 4px 24px 20px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
-  background: transparent;
+  padding: 4px 20px 16px;
+  overflow: auto;
+  scroll-padding-block: 8px;
 }
 
-.model-form-section {
-  display: flex;
-  flex-direction: column;
-}
-
-.model-section-heading {
-  display: flex;
-  align-items: baseline;
-  margin-bottom: 12px;
-}
-
-.model-section-heading strong {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.model-form-grid {
+.model-identity,
+.model-parameters {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 14px 16px;
-  width: 100%;
+  align-items: start;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
 }
 
-.model-form-grid.two-columns {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.model-identity {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.model-parameters {
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  padding-top: 12px;
+}
+
+.model-capacity,
+.model-reasoning {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+
+.model-reasoning {
+  padding-inline-start: 16px;
+  border-inline-start: 1px solid var(--border);
+}
+
+.model-parameters h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-bold);
+}
+
+.model-parameters h3 small {
+  margin-inline-start: 4px;
+  color: var(--text-muted);
+  font-size: var(--text-xs-plus);
+  font-weight: normal;
 }
 
 .form-field {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
+  display: grid;
+  gap: 5px;
   min-width: 0;
-  width: 100%;
 }
 
-.form-field.full-width {
-  grid-column: 1 / -1;
+/* Keep help within its label column, even while the tooltip is hidden. */
+.model-config-body :deep(.bilingual-field-label) {
+  position: relative;
+  min-width: 0;
+}
+
+.model-config-body :deep(.field-tooltip) {
+  position: static;
+}
+
+.model-config-body :deep(.field-tooltip-bubble) {
+  box-sizing: border-box;
+  left: auto;
+  inset-inline-start: 0;
+  max-width: min(280px, 100%);
+  overflow-wrap: anywhere;
 }
 
 .form-input {
-  width: 100%;
   box-sizing: border-box;
-  min-height: 38px;
-  padding: 8px 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 10px;
   color: var(--text);
   background: transparent;
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: var(--radius-control, 8px);
   outline: none;
-  font-size: 13px;
-  font-family: inherit;
+  font: inherit;
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
@@ -415,16 +443,87 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
-.form-input:disabled {
+.form-input[readonly] {
   color: var(--text-muted);
-  background: var(--surface-hover);
-  cursor: not-allowed;
+  background: var(--surface-subtle);
   border-color: var(--border);
+}
+
+.capacity-card {
+  --capacity-card-inline-padding: 10px;
+  --capacity-card-block-padding: 7px;
+  --capacity-card-header-height: 26px;
+  position: relative;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  padding: var(--capacity-card-block-padding) var(--capacity-card-inline-padding);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control, 8px);
+  background: var(--surface-subtle);
+}
+
+.capacity-card :deep(.bilingual-field-label) {
+  position: static;
+}
+
+.capacity-card :deep(.field-tooltip-bubble) {
+  inset-block-start: calc(var(--capacity-card-block-padding) + var(--capacity-card-header-height));
+  inset-inline-start: var(--capacity-card-inline-padding);
+  max-width: min(280px, calc(100% - 2 * var(--capacity-card-inline-padding)));
+}
+
+.capacity-auto {
+  justify-self: end;
+  min-height: var(--capacity-card-header-height);
+}
+
+.capacity-reading,
+.capacity-entry {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.capacity-reading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-height: 23px;
+}
+
+.capacity-reading strong {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.capacity-reading small,
+.model-context-hint {
+  color: var(--text-muted);
+  font-size: var(--text-xs-plus);
+  line-height: 1.5;
+}
+
+.model-context-hint {
+  display: block;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.capacity-error {
+  color: var(--danger);
+}
+
+.reasoning-select-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 4px 8px;
 }
 
 .reasoning-field-label {
   color: var(--text);
-  font-size: 13px;
   font-weight: 500;
 }
 
@@ -435,100 +534,82 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
   border: 0;
 }
 
-.reasoning-fieldset legend {
-  margin-bottom: 8px;
-  padding: 0;
+.reasoning-level-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 8px;
 }
 
 .reasoning-checks {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 12px;
-  padding: 10px 12px;
+  gap: 1px 6px;
+  margin-top: 5px;
+  padding: 4px 8px;
   background: var(--surface-subtle);
   border-radius: var(--radius-control, 8px);
 }
 
-.reasoning-check {
-  display: flex;
+.config-check {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-height: 26px;
   cursor: pointer;
 }
 
-.reasoning-check input {
+.config-check input {
+  flex: none;
   width: 15px;
   height: 15px;
   margin: 0;
   accent-color: var(--accent);
 }
 
-.model-context-hint {
-  display: block;
-  margin-top: 8px;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-
-.limit-mode {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-  min-height: 38px;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.limit-mode input {
-  width: 15px;
-  height: 15px;
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-.limit-mode input:focus-visible {
+.config-check input:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
-.limit-mode small {
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
+.reasoning-delegation {
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
 }
 
 .model-config-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 24px 20px;
   flex-wrap: wrap;
-  background: transparent;
+  padding-block: 10px 12px;
+  border-top: 1px solid var(--border);
 }
 
 .model-config-footer > span {
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: var(--text-xs-plus);
 }
 
 .footer-buttons {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
+  margin-inline-start: auto;
 }
 
-@media (max-width: 560px) {
+@media (max-width: 600px) {
   .model-config-backdrop { padding: 12px; }
-  .model-config-dialog { max-height: calc(100dvh - 24px); }
-  .model-config-header { padding: 18px; }
-  .model-config-body { padding: 0 18px 18px; }
-  .model-config-footer { padding: 12px 18px 18px; }
-  .model-form-grid.two-columns { grid-template-columns: minmax(0, 1fr); }
-  .model-config-footer > span { flex-basis: 100%; }
-  .footer-buttons { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+  .model-config-header, .model-config-footer { padding-inline: 14px; }
+  .model-config-body { padding-inline: 14px; }
+  .model-parameters { grid-template-columns: minmax(0, 1fr); }
+  .model-reasoning {
+    padding: 12px 0 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 420px) {
+  .model-identity, .reasoning-select-row { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

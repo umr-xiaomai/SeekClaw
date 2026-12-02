@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime;
@@ -64,8 +65,21 @@ public sealed class AgentModelBindingTests : IDisposable
         }
 
         Assert.Null((await pending).Error);
-        Assert.Equal(expected, Assert.Single(factory.Requests).ReasoningLevel);
+        var parentRequests = expected == ReasoningLevel.Ultra
+            ? factory.Requests.Where(request => request.MainContext is not null).ToArray()
+            : [Assert.Single(factory.Requests)];
+        Assert.Equal(expected == ReasoningLevel.Ultra ? 2 : 1, parentRequests.Length);
+        Assert.All(parentRequests, request =>
+        {
+            Assert.Equal(expected, request.ReasoningLevel);
+            Assert.Equal("first", request.Provider.Id);
+            Assert.Equal("preferred", request.Model.Id);
+        });
+        Assert.Equal("first/preferred", session.Header.ModelRef);
         Assert.Equal(ReasoningLevel.Low, session.Header.ReasoningLevel);
+        var durable = runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!;
+        Assert.Equal("first/preferred", durable.Header.ModelRef);
+        Assert.Equal(ReasoningLevel.Low, durable.Header.ReasoningLevel);
     }
 
     [Theory]
@@ -132,14 +146,15 @@ public sealed class AgentModelBindingTests : IDisposable
 
     private sealed class Client(Action<LlmRequest> onSend) : ILlmClientFactory, ILlmClient
     {
-        public List<LlmRequest> Requests { get; } = [];
+        private readonly ConcurrentQueue<LlmRequest> _requests = new();
+        public IReadOnlyList<LlmRequest> Requests => _requests.ToArray();
         public string Kind => "openai";
         public ILlmClient GetClient(string kind) => this;
         public async IAsyncEnumerable<LlmStreamEvent> StreamAsync(LlmRequest request, [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.Yield();
             ct.ThrowIfCancellationRequested();
-            Requests.Add(request);
+            _requests.Enqueue(request);
             onSend(request);
             yield return new LlmCompleted(new LlmCompletion { Text = "Answer", FinishReason = "stop" });
         }

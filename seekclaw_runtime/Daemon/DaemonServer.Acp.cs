@@ -359,7 +359,7 @@ public sealed partial class DaemonServer
             details["backend"] = "acp";
             using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(context.ConnectionCt);
             writeTimeout.CancelAfter(TimeSpan.FromSeconds(5));
-            await WriteAsync(context.Writer, context.WriterGate, id, name, data, writeTimeout.Token, session.Header.Id, details).ConfigureAwait(false);
+            await WriteAsync(context.Writer, id, name, data, writeTimeout.Token, session.Header.Id, details).ConfigureAwait(false);
         }
 
         async Task ShowUpdate(JsonElement parameters, CancellationToken _)
@@ -424,7 +424,7 @@ public sealed partial class DaemonServer
             var data = input.ValueKind == JsonValueKind.Undefined ? "{}" : input.GetRawText();
             var request = new ToolApprovalRequest(session.Header.Id, id.ToString(), "acp:" + toolId, title, data,
                 title, mode == "plan" ? AgentMode.Plan : AgentMode.Manual, true, false, false);
-            var decision = await RequestToolApprovalAsync(request, id, session.Header.Id, context.Writer, context.WriterGate,
+            var decision = await RequestToolApprovalAsync(request, id, session.Header.Id, context.Writer,
                 context.PendingApprovals, context.ConnectionCt, approvalCt, backend: "acp").ConfigureAwait(false);
             return decision.Approved ? allowId : denyId;
         }

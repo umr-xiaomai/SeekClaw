@@ -12,6 +12,7 @@ import type {
   BrowserPresentation,
   ConversationBrowserState
 } from '../shared/browser.js'
+import type { DaemonMessage } from '../shared/ipc.js'
 import type { RemoteBrowserFrame, RemoteBrowserInput } from '../shared/web-server.js'
 import {
   browserCursorHideScript,
@@ -327,6 +328,48 @@ function resolveKeySpec(rawKey: string, extraModifiers?: string[]): { key: KeyDe
   return { key: desc, modifiers, editingCommand }
 }
 
+const conversationMethods = new Set(['chat', 'agent.runTurn', 'agent/runTurn'])
+const conversationTerminalEvents = new Set(['done', 'error', 'cancelled', 'result'])
+
+export class BrowserConversationActivity {
+  private readonly turns = new Map<number, string>()
+  private readonly sessionCounts = new Map<string, number>()
+
+  isRunning(sessionId: string): boolean {
+    return this.sessionCounts.has(sessionId)
+  }
+
+  observe({ id, event, requestMethod, sessionId }: DaemonMessage): string | undefined {
+    if (!Number.isSafeInteger(id) || id <= 0 || !requestMethod || !conversationMethods.has(requestMethod)) return
+
+    if (conversationTerminalEvents.has(event)) {
+      const owner = this.turns.get(id)
+      if (!owner) return
+      this.turns.delete(id)
+      const remaining = this.sessionCounts.get(owner)! - 1
+      if (remaining > 0) {
+        this.sessionCounts.set(owner, remaining)
+        return
+      }
+      this.sessionCounts.delete(owner)
+      return owner
+    }
+
+    if (typeof sessionId !== 'string' || !sessionId || this.turns.has(id)) return
+    const previous = this.sessionCounts.get(sessionId) ?? 0
+    this.turns.set(id, sessionId)
+    this.sessionCounts.set(sessionId, previous + 1)
+    return previous === 0 ? sessionId : undefined
+  }
+
+  clear(): string[] {
+    const runningSessions = [...this.sessionCounts.keys()]
+    this.turns.clear()
+    this.sessionCounts.clear()
+    return runningSessions
+  }
+}
+
 /** Real Chromium views, with browser-local input. No OS input injection or window activation. */
 export class ConversationBrowser {
   private readonly sessions = new Map<string, BrowserSession>()
@@ -341,8 +384,16 @@ export class ConversationBrowser {
     private readonly window: BrowserWindow,
     private readonly changed: (state: ConversationBrowserState) => void,
     private readonly approvalHandler?: BrowserApprovalHandler,
-    private readonly windowOptions?: BrowserWindowOptions
+    private readonly windowOptions?: BrowserWindowOptions,
+    private readonly conversationActivity = new BrowserConversationActivity()
   ) {}
+
+  publishConversationActivity(sessionIds: Iterable<string>): void {
+    const changed = new Set(sessionIds)
+    for (const owner of this.sessions.values()) {
+      if (changed.has(owner.sessionId)) this.publish(owner)
+    }
+  }
 
   private async askApproval(owner: BrowserSession, req: BrowserApprovalRequest): Promise<BrowserApprovalDecision> {
     if (!this.approvalHandler || this.disposed) {
@@ -449,6 +500,7 @@ export class ConversationBrowser {
       sessionId: owner.sessionId,
       paused: owner.paused,
       busy: owner.busy,
+      conversationRunning: this.conversationActivity.isRunning(owner.sessionId),
       activeTabId: presentation ? owner.selected[presentation] : this.agentTab(owner)?.id,
       tabCount: owner.tabs.size,
       tabs: [...owner.tabs.values()].filter(tab => !presentation || tab.presentation === presentation).map(tab => {

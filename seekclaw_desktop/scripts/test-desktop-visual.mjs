@@ -18,6 +18,10 @@ const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
 const onlyNextTurnReasoning = process.env.SEEKCLAW_VISUAL_ONLY_NEXT_TURN_REASONING === '1'
 const onlyReasoningSlider = process.env.SEEKCLAW_VISUAL_ONLY_REASONING_SLIDER === '1'
 const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
+const onlyBrowser = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER === '1'
+const onlyWorkspaceSettings = process.env.SEEKCLAW_VISUAL_ONLY_WORKSPACE_SETTINGS === '1'
+const onlySplitPane = process.env.SEEKCLAW_VISUAL_ONLY_SPLIT_PANE === '1'
+const splitPaneModel = 'fixture/gpt-6.2-sol'
 const input = '帮我检查桌面端响应式布局。'
 const reply = '视觉验收摘要'
 const sessionTitle = '检查桌面端响应式布局'
@@ -27,6 +31,7 @@ const fixtureVersion = '9.42.17'
 const models = [
   'fixture/aurora-standard', 'fixture/aurora-fast', 'fixture/team/aurora-pro', 'fixture/aurora-image',
   ...Array.from({ length: 12 }, (_, i) => `fixture/scroll-model-${String(i + 1).padStart(2, '0')}`),
+  ...(onlySplitPane ? [splitPaneModel] : []),
 ]
 const [standardModel, fastModel, proModel, imageModel] = models
 const catalogLevels = {
@@ -34,6 +39,7 @@ const catalogLevels = {
   [fastModel]: { ordinaryLevels: ['low', 'high'], catalogDefault: 'low' },
   [proModel]: { ordinaryLevels: ['high', 'xhigh'], catalogDefault: 'xhigh' },
   [imageModel]: { ordinaryLevels: [], catalogDefault: null },
+  [splitPaneModel]: { ordinaryLevels: ['low', 'medium', 'high', 'xhigh'], catalogDefault: 'medium' },
 }
 const modelId = ref => ref.slice(ref.indexOf('/') + 1)
 const modelName = ref => ref === proModel ? 'Aurora Pro' : modelId(ref)
@@ -247,6 +253,49 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     [saved.id, { header: saved, messages: transcript, global: false }],
     [other.id, { header: other, messages: transcript, global: true }],
   ])
+  const splitSession = {
+    ...saved, id: 'split-pane-fixture', title: '文件预览与长会话验收',
+    modelRef: splitPaneModel, reasoningLevel: 'ultra', updatedAt: '2026-01-04T20:00:00.000Z',
+  }
+  const splitPreview = 'settings-workspace-preview.html'
+  const splitPreviewHtml = '<!doctype html><meta charset="utf-8"><h1>Offline workspace preview</h1>'
+  const splitLog = 'FixtureSuite_' + '0123456789abcdef'.repeat(200)
+  const splitMarkers = { ordinary: '普通图文消息', log: '长测试日志', tail: '打开离线工作区预览' }
+  const previewReads = []
+  if (onlySplitPane) {
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHKsAAAAASUVORK5CYII='
+    const images = ['布局截图甲.png', '布局截图乙.png'].map((name, index) => ({
+      id: `split-image-${index}`, name, mediaType: 'image/png', data, sizeBytes: Buffer.from(data, 'base64').length,
+    }))
+    const earlierTurns = Array.from({ length: 64 }, (_, index) => [
+      { role: 'user', text: `布局验收 ${index + 1}` },
+      { role: 'assistant', text: `这是前面的常规对话 ${index + 1}。\n\n继续检查聊天和工作区的布局。` },
+    ]).flat()
+    const mixedTurns = [
+      { role: 'user', text: '请检查普通段落在分栏中的布局。' },
+      { role: 'assistant', text: `### ${splitMarkers.ordinary}\n\n普通文本和列表应保持可读。\n\n- 控件布局\n- 聊天滚动` },
+      { role: 'user', text: '请确认以下不换行的测试标识。\n\n' + splitLog },
+      { role: 'assistant', text: [`### ${splitMarkers.log}`, '', '```text', splitLog, 'PASS: 126 layout tests', '```'].join('\n') },
+      { role: 'user', text: '检查这两张验收图片。', images },
+      { role: 'assistant', text: '已核对两张布局图，图文和测试日志应共享同一聊天列。' },
+      { role: 'user', text: '打开工作区设置的 HTML 预览。' },
+      { role: 'assistant', text: `### ${splitMarkers.tail}\n\n[${splitPreview}](./${splitPreview})` },
+    ]
+    sessions.set(splitSession.id, { header: splitSession, messages: [...earlierTurns, ...mixedTurns], global: false })
+    handle('app:read-link-preview', (href, requestedWorkspace) => {
+      assert.equal(href, './' + splitPreview)
+      assert.equal(requestedWorkspace, workspace)
+      previewReads.push(href)
+      return {
+        ok: true, kind: 'html', path: join(workspace, splitPreview), name: splitPreview, ext: '.html',
+        language: 'html', content: splitPreviewHtml, sizeBytes: Buffer.byteLength(splitPreviewHtml),
+      }
+    })
+  }
+  const archivedFixture = { ...other, id: 'archived-fixture', title: '示例归档任务', archived: true }
+  if (onlyWorkspaceSettings) sessions.set(archivedFixture.id, {
+    header: archivedFixture, messages: [{ role: 'assistant', text: '### 已归档的对话内容' }], global: true,
+  })
   const compactSession = {
     ...saved, id: 'compaction-fixture-session', title: '上下文压缩验收任务',
     updatedAt: '2026-01-03T10:00:00.000Z'
@@ -325,7 +374,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (method === 'acp.historyPreview') return result(params.sessionId === freshAcpSessionId
       ? { required: false }
       : { required: true, text: '用户：离线历史预览', revision: 'fixture-revision' })
-    if (method === 'agent.mode.get') return { data: 'ask' }
+    if (method === 'agent.mode.get') return { data: onlySplitPane ? 'full' : 'ask' }
     if (method === 'model.catalog') {
       return result(models.map(ref => ({
         ref, provider: 'fixture', id: modelId(ref), displayName: modelName(ref),
@@ -361,7 +410,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.ok(session, 'Unknown fixture session ' + params.id)
       if (method === 'session.get') return result({
         ...session.header, messages: session.messages,
-        contextUsage: params.id === saved.id ? contextUsage : null,
+        contextUsage: params.id === splitSession.id
+          ? { ...contextUsage, modelRef: splitPaneModel, boundModelRef: splitPaneModel, usedTokens: 36096 }
+          : params.id === saved.id ? contextUsage : null,
         turnUsage: params.id === saved.id ? savedTurnUsage : null
       })
       if (onlyNextTurnReasoning && params.id === saved.id && params.reasoningLevel !== undefined) {
@@ -506,11 +557,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   let folderPickerCalls = 0
   handle('app:select-workspace', () => { folderPickerCalls++; return pickedWorkspace })
   const browserOrigin = 'https://browser-fixture.invalid'
-  const browserFavicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#335bbe"/></svg>')
+  const browserFavicon = color => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="${color}"/></svg>`)
   const blankBrowserTab = { url: 'about:blank', loading: false, canGoBack: false, canGoForward: false }
   const browserTabs = ['页面一', '页面二'].map((title, index) => ({
     ...blankBrowserTab, id: `fixture-tab-${index + 1}`, title, url: `${browserOrigin}/page-${index + 1}`,
-    faviconUrl: browserFavicon, agentControlled: index === 0, canGoBack: index === 0,
+    faviconUrl: browserFavicon(index === 0 ? '#335bbe' : '#216d55'), agentControlled: index === 0, canGoBack: index === 0,
   }))
   const newBrowserTab = { ...blankBrowserTab, id: 'fixture-tab-new', title: '新页面' }
   const browserScope = 'visual-fixture-browser'
@@ -519,6 +570,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const externalBrowserLinks = []
   const browserDecisions = []
   let browserOverlay = false
+  const browserOverlays = []
   let browserLayout = null
   const browserLayouts = []
   handle('browser:state', id => browserState?.sessionId === id ? browserState : null)
@@ -526,7 +578,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.equal(sessionId, saved.id)
     return browserState ??= {
       scope: browserScope, sessionId, tabs: browserTabs,
-      activeTabId: browserTabs[0].id, paused: false, busy: true
+      activeTabId: browserTabs[0].id, paused: false, busy: true, conversationRunning: false
     }
   })
   handle('browser:command', (scope, command) => {
@@ -557,7 +609,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     return { ok: true, kind: 'external', target: href }
   })
   handle('browser:approval-decide', decision => { browserDecisions.push(decision) })
-  handle('browser:overlay', visible => { browserOverlay = visible })
+  handle('browser:overlay', visible => {
+    browserOverlay = visible
+    browserOverlays.push(visible)
+  })
   handle('browser:layout', layout => {
     browserLayout = layout
     browserLayouts.push(layout)
@@ -856,21 +911,84 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
 
     await click(selectors.settings)
     const appearance = 'button[aria-label="外观"]'
+    const toggle = '.settings-workspace-toggle'
+    const page = '#settings-workspace-pages .settings-nav-item'
+    const heading = '.settings-workbench .workspace-page-title'
     await click(appearance)
-    for (const [label, workbench] of [
+    await click(toggle)
+    assert.equal(await visible(page), false, 'Workspace submenu collapses')
+    await click(toggle)
+
+    for (const [label, content] of [
       ['自定义', '.customization-workbench'],
       ['计划任务', '.scheduled-tasks-workbench'],
       ['归档任务', '.archived-tasks-workbench'],
     ]) {
-      await click('.settings-nav-item', label)
-      const back = `${workbench} button[aria-label="返回设置"]`
-      await until(() => findText(back, '返回设置'), `${label} provides a return to settings`)
-      await click(back)
-      await until(() => visible(`${appearance}[aria-current="page"]`), `${label} returns to Appearance`)
+      await click(page, label)
+      await until(() => visible(`.settings-workbench ${content}`), `${label} is embedded in Settings`)
+      assert.ok(await findText(heading, label))
+      assert.ok(await findText(`${page}[aria-current="page"]`, label))
+      assert.equal(await evaluate(() => [...document.querySelectorAll('.workspace-destination .two-pane-sidebar')]
+        .filter(sidebar => sidebar.getClientRects().length).length), 1)
     }
+
+    await click(page, '自定义')
+    await click('.customization-tabs [role="tab"]', '技能')
+    await until(() => visible('.customization-workbench input[aria-label="搜索技能"]'), 'embedded skills tab keeps its search')
+    await click(page, '计划任务')
+    const newSchedule = '.scheduled-embedded-controls button:not(:disabled)'
+    const draft = '.scheduled-tasks-workbench input[placeholder="例如：每日代码检查"]'
+    await until(() => visible(newSchedule), 'schedule list is ready')
+    await click(newSchedule, '新建任务')
+    await click(draft)
+    await cdp('Input.insertText', { text: '离线计划草稿' })
+    await click(page, '归档任务')
+    const archiveSearch = '.archived-embedded-controls input[aria-label="搜索已归档"]'
+    await click(archiveSearch)
+    await cdp('Input.insertText', { text: '示例查询' })
+    await click(appearance)
+    assert.ok(await visible(`${appearance}[aria-current="page"]`))
+    await click(page, '归档任务')
+    assert.equal(await evaluate(s => document.querySelector(s).value, archiveSearch), '示例查询')
+    await click(page, '计划任务')
+    assert.equal(await evaluate(s => document.querySelector(s).value, draft), '离线计划草稿')
+    await pressEscape()
+    await until(async () => !(await visible(draft)) && await visible(newSchedule), 'Escape closes the draft editor inside Settings')
+    await click(page, '自定义')
+    assert.ok(await findText('.customization-tabs [aria-selected="true"]', '技能'))
+
     await click(selectors.closeSettings)
     await until(() => visible('.conversation-content h3'), 'settings returns to the conversation')
-    console.log('PASS: Settings footer version, three workbench links, and return to the originating section')
+    console.log('PASS: Settings footer, workspace submenu, shared navigation, and preserved drafts and filters')
+  }
+
+  async function narrowArchivedSettingsScenario() {
+    window.setContentSize(760, 680)
+    await until(() => evaluate(() => innerWidth <= 760), 'narrow settings window')
+    if (await visible(selectors.sidebar)) {
+      await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
+      await until(async () => !(await visible(selectors.sidebar)), 'compact application navigation')
+    }
+    await appMenuScenario('24-narrow-application-menu', '归档任务')
+    const archived = '.settings-workbench .archived-tasks-workbench'
+    await until(() => visible(archived), 'archive shortcut opens the Settings section')
+    assert.ok(await findText('#settings-workspace-pages [aria-current="page"]', '归档任务'))
+    await standaloneTop('narrow archived settings', { inlineHeadingDrag: false })
+    await layout('narrow archived settings', [
+      '.settings-workspace-toggle', `${archived} select`, `${archived} input[aria-label="搜索已归档"]`,
+    ])
+    await screenshot('25-narrow-archived-tasks')
+    if (onlyWorkspaceSettings) {
+      const task = `${archived} .archive-task-main`
+      await until(() => visible(task), 'archived task from the session list')
+      await click(task)
+      await until(() => findText('.conversation-content h3', '已归档的对话内容'), 'opening an archive task shows its conversation')
+      assert.equal(await visible('.settings-workbench'), false)
+      assert.ok(requests.some(({ method, params }) => method === 'session.get' && params?.id === archivedFixture.id))
+    } else {
+      await click(selectors.closeSettings)
+      await until(async () => !(await visible(archived)), 'archive Settings returns to chat')
+    }
   }
 
   async function settingsLegibility(scenario, image) {
@@ -1460,6 +1578,198 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('PASS: Composer context ring and project Token details')
   }
 
+  async function splitPaneScenario() {
+    const dock = '.file-viewer-panel'
+    const separator = `${dock} [role="separator"][aria-label="调整文件预览宽度"]`
+    const preview = `${dock} iframe[title="${splitPreview}"]`
+    const scroll = '.workspace-main .conversation-scroll'
+    const link = `.conversation-content a[href="./${splitPreview}"]`
+    const geometry = () => evaluate(dockSelector => {
+      const bounds = selector => {
+        const { left, right, width } = document.querySelector(selector).getBoundingClientRect()
+        return { left, right, width }
+      }
+      return {
+        chat: bounds('.workspace-main'), dock: bounds(dockSelector),
+        workspace: bounds('.workspace-content'),
+      }
+    }, dock)
+    const near = (actual, expected) => Math.abs(actual - expected) <= 1
+    const stable = (actual, expected) => Object.keys(expected).every(key =>
+      ['left', 'right', 'width'].every(edge => near(actual[key][edge], expected[key][edge])))
+    const checkDock = (boxes, label) => {
+      assert.ok(near(boxes.chat.right, boxes.dock.left) && near(boxes.dock.right, boxes.workspace.right),
+        `${label}: chat and preview must meet within the workspace: ${JSON.stringify(boxes)}`)
+      assert.ok(boxes.chat.width > 300 && boxes.dock.width > 300, `${label}: both panes must be visible`)
+    }
+    const nextFrame = () => evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))
+
+    await click('.thread-row', splitSession.title)
+    await until(() => findText('.conversation-content h3', splitMarkers.tail), 'split-pane fixture transcript reaches its last turn')
+    await click(link)
+    await until(async () => (await visible(preview)) && previewReads.length === 1, 'local markdown link opens the HTML file iframe through preload')
+    assert.equal(await evaluate(s => document.querySelector(s).srcdoc, preview), splitPreviewHtml)
+    await until(async () => near((await geometry()).dock.width, 560), 'file dock settles at its initial 560 px')
+    await nextFrame()
+    const original = await geometry()
+    checkDock(original, 'initial preview')
+
+    const failures = []
+    const start = await controlPoint(separator, undefined, true)
+    const delta = 96
+    const targetWidth = original.dock.width - delta
+    const end = { ...start, x: start.x + delta }
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', buttons: 1, clickCount: 1 })
+    try {
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...end, button: 'left', buttons: 1 })
+      await until(async () => near((await geometry()).dock.width, targetWidth), `hold pointer at ${targetWidth} px file dock while dragging`)
+      const dragging = await geometry()
+      checkDock(dragging, 'during drag')
+      assert.ok(near(dragging.chat.right, original.chat.right + delta), 'Chat expands by the same 96 px that the dock loses')
+    } catch (error) {
+      failures.push(error)
+    } finally {
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...end, button: 'left', buttons: 0, clickCount: 1 })
+    }
+    await nextFrame()
+    const released = await geometry()
+    if (!near(released.dock.width, targetWidth)) {
+      failures.push(new Error(`File dock snapped back after release. Expected ${targetWidth} px, measured ${released.dock.width} px`))
+    }
+    checkDock(released, 'after drag release')
+    const widthKey = `seekclaw-conversation-side-panel-v1:session:${splitSession.id}`
+    const preferredWidth = () => evaluate(key => JSON.parse(localStorage.getItem(key))?.widths.file, widthKey)
+    const stored = await preferredWidth()
+    if (stored !== targetWidth) {
+      failures.push(new Error(`Session must persist the ${targetWidth} px preferred width after release, found ${stored}`))
+    }
+
+    const readScroll = () => evaluate((scrollSelector, markers, log) => {
+      const viewport = document.querySelector(scrollSelector)
+      const view = viewport.getBoundingClientRect()
+      const inView = element => {
+        const rect = element.getBoundingClientRect()
+        return rect.bottom > view.top + 8 && rect.top < view.bottom - 8
+      }
+      const headers = [...viewport.querySelectorAll('h3')].filter(inView).map(node => node.textContent)
+      return {
+        top: viewport.scrollTop, virtualized: viewport.classList.contains('virtualized'),
+        ordinary: headers.includes(markers.ordinary),
+        images: [...viewport.querySelectorAll('.image-attachment img')]
+          .filter(img => inView(img) && img.complete && img.naturalWidth > 0).length,
+        log: [...viewport.querySelectorAll('pre')].some(pre => inView(pre) && pre.textContent.includes(log)),
+      }
+    }, scroll, splitMarkers, splitLog)
+    const encountered = new Set()
+    let state = await readScroll()
+    assert.ok(state.virtualized && state.top > 400, 'Transcript should be virtualized and start near its final turn')
+    const firstTop = state.top
+    const scrollPoint = await evaluate(s => {
+      const { left, top, width, height } = document.querySelector(s).getBoundingClientRect()
+      return { x: left + width / 2, y: top + height / 2 }
+    }, scroll)
+    async function wheel(deltaY) {
+      const previousTop = state.top
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...scrollPoint, deltaX: 0, deltaY })
+      await until(async () => Math.sign((await readScroll()).top - previousTop) === Math.sign(deltaY),
+        `wheel moves the real chat scroller ${deltaY < 0 ? 'up' : 'down'}`)
+      await nextFrame()
+      state = await readScroll()
+      for (const kind of ['ordinary', 'log', 'images']) {
+        if (kind === 'images' ? state.images >= 2 : state[kind]) encountered.add(kind)
+      }
+      const boxes = await geometry()
+      assert.ok(stable(boxes, released), `Chat and HTML preview boundaries shifted at scrollTop ${state.top}: ${JSON.stringify(boxes)}`)
+    }
+    try {
+      for (let step = 0; step < 12 && encountered.size < 3; step++) await wheel(-192)
+      assert.deepEqual([...encountered].sort(), ['images', 'log', 'ordinary'],
+        'Wheel scrolling encounters decoded image attachments, a visible unbroken test log and a visible ordinary message')
+      assert.ok(firstTop - state.top >= 384, 'Wheel scrolling travels across several portions of the transcript')
+      await wheel(192)
+      await wheel(192)
+      console.log(`PASS: wheel input encountered mixed transcript content and kept pane boundaries stable across ${Math.round(firstTop - state.top)} px of scrolling`)
+    } catch (error) {
+      failures.push(error)
+    }
+
+    await click('.thread-row', other.title)
+    await until(async () => !(await visible(dock)), 'another conversation disposes the file pane')
+    await click('.thread-row', splitSession.title)
+    await until(() => visible(preview), 'reopening the fixture conversation restores its selected HTML preview')
+    await nextFrame()
+    const reopened = await geometry()
+    if (!near(reopened.dock.width, targetWidth) || !stable(reopened, released)) {
+      failures.push(new Error(`Reopened file dock must retain ${targetWidth} px, measured ${reopened.dock.width} px`))
+    }
+
+    // The narrower toolbar is exercised separately from the drag and scroll geometry.
+    try {
+      const viewportWidth = 1120
+      window.setContentSize(viewportWidth, 880)
+      await until(() => evaluate(async (width, dockSelector) => {
+        const appBody = document.querySelector('.app-body')
+        const paneEdges = () => [appBody, document.querySelector('.workspace-main'), document.querySelector(dockSelector)]
+          .flatMap(node => { const { left, right } = node.getBoundingClientRect(); return [left, right] })
+        const first = paneEdges()
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const gridAnimating = appBody.getAnimations().some(animation =>
+          animation.transitionProperty === 'grid-template-columns' && animation.playState !== 'finished')
+        return innerWidth === width && !gridAnimating && paneEdges().every((edge, i) => Math.abs(edge - first[i]) < 0.5)
+      }, viewportWidth, dock), 'window resize and workspace grid transition settle before measuring Composer')
+      await until(() => visible('.trigger-reasoning-label'), 'Ultra reasoning label is present')
+      await evaluate(() => document.fonts.ready.then(() => true))
+      const composer = await evaluate((model, send) => {
+        const button = document.querySelector(model)
+        const name = button.querySelector('.trigger-model-name')
+        const effort = button.querySelector('.trigger-reasoning-label')
+        const context = document.querySelector('.composer-region .context-window-trigger')
+        const access = document.querySelector('.composer-region .composer-approval-pill')
+        const toolbar = button.closest('.composer-toolbar')
+        const leftGroup = toolbar.querySelector('.composer-toolbar-left')
+        const rightGroup = toolbar.querySelector('.composer-toolbar-right')
+        const optimize = rightGroup.querySelector('.composer-optimize-btn')
+        const box = node => node.getBoundingClientRect().toJSON()
+        const textBox = node => {
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          return range.getBoundingClientRect().toJSON()
+        }
+        return {
+          toolbar: box(toolbar), leftGroup: box(leftGroup), rightGroup: box(rightGroup),
+          minimumGap: parseFloat(getComputedStyle(toolbar).columnGap) || 0,
+          access: box(access), context: box(context), optimize: optimize?.getClientRects().length ? box(optimize) : null,
+          model: box(button), send: box(document.querySelector(send)), nameBox: box(name), nameText: textBox(name),
+          effortBox: box(effort), effortText: textBox(effort), modelName: name.textContent, effort: effort.textContent,
+          contextLabel: context.getAttribute('aria-label'), accessLabel: access.textContent.trim(),
+        }
+      }, selectors.model, selectors.send)
+      assert.equal(composer.modelName, modelName(splitPaneModel))
+      assert.equal(composer.effort, 'Ultra')
+      assert.match(composer.contextLabel, /71\.8%/)
+      assert.match(composer.accessLabel, /完全访问/)
+      const { toolbar, access, context, model, send, optimize, nameBox, nameText, effortBox, effortText } = composer
+      const clipped = Math.max(0, nameText.width - nameBox.width)
+      const availableGap = composer.rightGroup.left - composer.leftGroup.right - composer.minimumGap
+      // Group bounds account for every visible control, including prompt optimization.
+      assert.ok(availableGap >= 0 && availableGap + 1 >= clipped,
+        `Composer fixture must have room for the full model name: ${availableGap.toFixed(1)} px free, ${clipped.toFixed(1)} px clipped`)
+      const controls = [access, optimize, context, model, send].filter(Boolean)
+      assert.ok(controls.every((box, i) => box.width > 0 && box.height > 0 &&
+        box.left >= toolbar.left - 1 && box.right <= toolbar.right + 1 &&
+        (i === 0 || controls[i - 1].right <= box.left + 1)),
+      `Access, optimize, context, model and send must fit without overlapping: ${JSON.stringify(composer)}`)
+      assert.ok(effortText.width <= effortBox.width + 1 && effortText.right <= model.right + 1,
+        `The full effort label must remain visible: ${JSON.stringify(composer)}`)
+      assert.ok(clipped <= 1 && nameText.right <= effortBox.left + 1,
+        `Composer clips ${composer.modelName} by ${clipped.toFixed(1)} px despite ${availableGap.toFixed(1)} px free between toolbar groups`)
+    } catch (error) {
+      failures.push(error)
+    }
+    if (failures.length) throw new AggregateError(failures, 'Split-pane and Composer regressions')
+    console.log(`PASS: HTML file drag (${original.dock.width} → ${targetWidth} px), mixed transcript wheel scrolling, restored width and complete Composer controls`)
+  }
+
   async function browserSidebarScenario() {
     const panel = '[aria-label="会话浏览器"].workspace-dock'
     const git = '.git-panel'
@@ -1511,6 +1821,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const panel = selectors.browserPanel
     const collapse = selectors.browserCollapse
     const more = '.conversation-toolbar button[aria-label="更多操作"]'
+    const menu = '[role="menu"][aria-label="更多会话操作"]'
+    const toggleBrowser = () => click(`${menu} [role="menuitem"]`, '会话浏览器')
     const button = label => `${panel} button[aria-label="${label}"]`
     const add = button('新标签页')
     const expand = button('放大会话浏览器')
@@ -1527,14 +1839,19 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const style = getComputedStyle(document.querySelector(s))
       return Number(style.opacity) > 0 && style.pointerEvents !== 'none'
     }, close(item))
-    const hasFavicon = item => evaluate(s => {
+    const hasFavicon = item => evaluate((s, url) => {
       const image = document.querySelector(s + ' .browser-tab-favicon')
-      return Boolean(image?.complete && image.naturalWidth)
-    }, tab(item))
+      return Boolean(image?.complete && image.naturalWidth && image.getAttribute('src') === url)
+    }, tab(item), item.faviconUrl)
     const publish = patch => contents.send('browser:changed', browserState = { ...browserState, ...patch })
+    const menuReady = () => evaluate(s => {
+      const element = document.querySelector(s)
+      return Boolean(element && element.getClientRects().length && getComputedStyle(element).visibility === 'visible')
+    }, menu)
     const open = async () => {
       await click(more)
-      await click('[role="menu"][aria-label="更多会话操作"] [role="menuitem"]', '会话浏览器')
+      await until(menuReady, 'more conversation actions opens')
+      await toggleBrowser()
       await until(() => visible(panel), 'conversation browser opens')
     }
     const metrics = () => evaluate(s => {
@@ -1595,16 +1912,24 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await layout('conversation browser', [collapse, add, expand, tab(first), tab(second), address, external, selectors.composer])
     const browserFonts = await evaluate((...controls) => controls.map(s => getComputedStyle(document.querySelector(s)).fontFamily), tab(first), address)
     assert.ok(browserFonts.every(font => font.includes('HarmonyOS Sans SC')), 'Browser chrome uses HarmonyOS Sans SC')
-    await until(() => visible(`${tab(first)} .browser-tab-agent-icon`), 'AI cursor replaces the controlled tab favicon')
-    await until(() => hasFavicon(second), 'uncontrolled tab keeps its site favicon while the agent is busy')
-    assert.equal(await visible(`${tab(first)} .browser-tab-favicon`), false)
-    assert.equal(await visible(`${tab(second)} .browser-tab-agent-icon`), false)
+    const aiIcon = item => `${tab(item)} .browser-tab-agent-icon`
+    const checkFavicons = async label => {
+      for (const item of browserTabs) {
+        await until(() => hasFavicon(item), `${label}: ${item.title} shows its original favicon`)
+        assert.equal(await visible(aiIcon(item)), false, `${label}: ${item.title} has no AI icon`)
+      }
+    }
+    await checkFavicons('idle conversation with busy browser')
+    publish({ busy: false, conversationRunning: true })
+    for (const item of browserTabs) {
+      await until(() => visible(aiIcon(item)), `running conversation: ${item.title} shows an AI icon`)
+      assert.equal(await visible(`${tab(item)} .browser-tab-favicon`), false, `${item.title} has no favicon while the conversation runs`)
+    }
     await movePointer(collapse)
     await screenshot('22-wide-conversation-browser')
-    publish({ tabs: [{ ...first, agentControlled: false }, { ...second, agentControlled: true }] })
-    await until(() => hasFavicon(first), 'human takeover restores the same site favicon')
-    await until(() => visible(`${tab(second)} .browser-tab-agent-icon`), 'the other tab keeps its own agent status')
-    publish({ busy: false, tabs: [browserState.tabs[0], { ...second, faviconUrl: 'data:image/png;base64,AAAA' }] })
+    publish({ conversationRunning: false })
+    await checkFavicons('finished conversation')
+    publish({ tabs: [first, { ...second, faviconUrl: 'data:image/png;base64,AAAA' }] })
     await until(() => visible(`${tab(second)} .browser-tab-fallback-icon`), 'invalid favicon falls back to the browser glyph')
 
     await click(button('后退'))
@@ -1619,10 +1944,43 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => externalBrowserLinks.length === 1, 'external browser goes through the existing IPC')
     assert.deepEqual(externalBrowserLinks, [second.url])
 
+    await checkBrowserBounds('before opening more conversation actions')
+    assert.equal(browserOverlay, false)
+    const layoutBeforeMenu = browserLayout
+    const layoutsBeforeMenu = browserLayouts.length
+    const overlaysBeforeMenu = browserOverlays.length
+    const commandsBeforeMenu = browserCommands.length
+    await click(more)
+    await until(menuReady, 'more conversation actions opens beside the browser')
+    await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const menuOverlapsViewport = await evaluate((menuSelector, viewportSelector) => {
+      const menuRect = document.querySelector(menuSelector).getBoundingClientRect()
+      const viewportRect = document.querySelector(viewportSelector).getBoundingClientRect()
+      return menuRect.left < viewportRect.right && menuRect.right > viewportRect.left &&
+        menuRect.top < viewportRect.bottom && menuRect.bottom > viewportRect.top
+    }, menu, `${panel} .browser-viewport`)
+    assert.equal(menuOverlapsViewport, false, 'The fixture menu is outside the actual browser viewport')
+    assert.deepEqual(browserLayout, layoutBeforeMenu, 'Opening the menu keeps the native view visible at the same bounds')
+    assert.equal(browserOverlay, false, 'The non-overlapping menu does not set a browser overlay')
+    assert.ok(browserLayouts.slice(layoutsBeforeMenu).every(layout => layout?.visible), 'The native view never detaches while the menu is open')
+    assert.ok(browserOverlays.slice(overlaysBeforeMenu).every(visible => visible === false), 'The menu never activates the browser overlay')
+
+    await toggleBrowser()
+    await until(async () => !(await visible(panel)) && browserLayout === null && await visible(selectors.composer),
+      'selecting conversation browser from the open menu collapses the panel')
+    await open()
+    await checkBrowserBounds('reopened from more conversation actions')
+    assert.ok(await visible(tab(first)), 'Reopening retains the first tab')
+    assert.ok(await visible(`${tab(second)}[aria-selected="true"]`), 'Reopening retains the selected second tab')
+    assert.ok(await addressIs(second.url), 'Reopening retains the selected page URL')
+    assert.equal(browserCommands.length, commandsBeforeMenu, 'Toggling the panel leaves the original tabs open')
+
     await click(add)
     await until(async () => browserState.activeTabId === newBrowserTab.id && await visible(`${tab(newBrowserTab)}[aria-selected="true"]`), 'new tab is selected')
     await until(() => addressIs('') && browserLayout?.visible === false, 'blank tab hides the native view')
     assert.ok(await visible(`${tab(newBrowserTab)} .browser-tab-fallback-icon`))
+    assert.equal(await visible(`${tab(newBrowserTab)} .browser-tab-favicon`), false)
+    assert.equal(await visible(aiIcon(newBrowserTab)), false)
     assert.equal(await evaluate(s => document.querySelector(s).disabled, external), true)
     await click(address)
     await cdp('Input.insertText', { text: 'browser-fixture.invalid/new' })
@@ -1633,6 +1991,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.deepEqual(browserCommands.at(-1)?.command, { action: 'navigate', url: `${browserOrigin}/new` })
     await click(close(newBrowserTab))
     await until(() => addressIs(first.url), 'closing new tab returns to the original page')
+    assert.ok(await visible(panel) && await visible(tab(first)), 'Closing a non-final tab keeps the browser open')
 
     await click(selectors.search)
     await until(() => visible(selectors.searchPopover), 'search opens above the conversation browser')
@@ -1667,16 +2026,20 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.deepEqual(browserCommands.at(-1)?.command, { action: 'close', tab_id: second.id })
     assert.ok(await visible(tab(first)))
 
-    const splitWidth = (await metrics()).dock.width
+    const splitWidth = (await checkBrowserBounds('before dragging')).dock.width
+    const layoutsBeforeDrag = browserLayouts.length
     const { x, y } = await controlPoint(separator, undefined, true)
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
-    await until(() => browserLayout === null, 'the native view detaches before dragging can expose chat')
-    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + 56, y, button: 'left', buttons: 1 })
-    await until(async () => (await metrics()).dock.width < splitWidth - 40, 'drag shrinks the dock')
-    assert.equal(browserLayout, null, 'No stale native view covers the resized chat during the drag')
+    await until(() => visible(`${panel}.is-resizing`), 'the browser divider captures the pointer')
+    for (const offset of [-24, 24, 56]) {
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + offset, y, button: 'left', buttons: 1 })
+      await checkBrowserBounds(`while dragging (${offset}px)`, { width: splitWidth - offset })
+    }
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x + 56, y, button: 'left', clickCount: 1 })
     const draggedWidth = splitWidth - 56
     await checkBrowserBounds('after dragging', { width: draggedWidth })
+    assert.ok(browserLayouts.slice(layoutsBeforeDrag).every(layout => layout?.visible),
+      'Resizing keeps the browser view visible from pointer down through release')
 
     await evaluate(() => window.dispatchEvent(new CustomEvent('seekclaw:image-preview-open', {
       detail: {
@@ -1762,8 +2125,41 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(async () => await findText('.conversation-title strong', sessionTitle) &&
       await findText('.conversation-content h3', reply), 'original chat is ready after switching back')
     assert.equal(browserCommands.length, commandCount, 'Collapse and switching conversations do not close tabs')
+
+    const checkBrowserCollapsed = label => until(async () => !(await visible(collapse)) &&
+      browserLayout === null && await visible(selectors.composer), label)
+    await checkBrowserBounds('before closing the last tab in split mode', { width: draggedWidth })
+    await click(close(first))
+    await checkBrowserCollapsed('closing the last tab in split mode restores the conversation')
+    assert.equal(browserState.tabs.length, 0)
+
+    await open()
+    assert.ok(await visible(`${panel} .browser-empty`), 'Manually opening with zero tabs shows the empty browser')
+    assert.ok(await visible(address) && await visible(add), 'The empty browser offers navigation and new tabs')
+    await click(add)
+    await until(() => visible(tab(newBrowserTab)), 'a new tab opens from the empty browser')
+    await click(address)
+    await cdp('Input.insertText', { text: 'browser-fixture.invalid/reopened' })
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await until(() => addressIs(`${browserOrigin}/reopened`), 'the reopened browser navigates to a new URL')
+    await checkBrowserTransition('before closing the last tab in expanded mode', expand, { expanded: true })
+    await click(close(newBrowserTab))
+    await checkBrowserCollapsed('closing the last tab in expanded mode restores the conversation')
+    assert.equal(browserState.tabs.length, 0)
+
+    await open()
+    publish({ tabs: [first], activeTabId: first.id, tabCount: 2 })
+    await checkBrowserBounds('before changing conversation with a live tab', { width: draggedWidth })
+    await click('.thread-row', other.title)
+    await until(async () => await findText('.conversation-title strong', other.title) && browserLayout === null,
+      'the other conversation is active when the old tab closes')
+    publish({ tabs: [], activeTabId: undefined, tabCount: 1 })
+    await click('.thread-row', sessionTitle)
+    await until(() => findText('.conversation-title strong', sessionTitle), 'returning to the original conversation')
+    await checkBrowserCollapsed('the background session remembers the panel closed despite an independent window tab')
     assert.deepEqual(windowCloseRequests, [], 'Browser controls leave the window open')
-    console.log('PASS: browser chrome, per-tab icons, navigation, native bounds during restore and sidebar motion, approvals, resize and session isolation')
+    console.log('PASS: browser chrome, navigation, native bounds, approvals, resize, session isolation and last-tab collapse')
   }
 
   async function modelSelectionScenario() {
@@ -2441,9 +2837,15 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await window.loadFile(join(out, 'renderer', 'index.html'))
     // Capturing the fixture and dispatching CDP input also work with a hidden window.
     console.log('Desktop renderer loaded')
-    await until(() => findText('.thread-row', onlyAcp ? '未命名任务' : sessionTitle), 'fixture chat row')
+    await until(() => findText('.thread-row', onlyAcp ? acpLegacyTitle : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (onlySplitPane) {
+      activeScenario = 'file preview split pane and Composer'
+      await splitPaneScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
     if (onlyNextTurnReasoning) {
       activeScenario = 'next-turn reasoning selection'
       await nextTurnReasoningScenario()
@@ -2459,6 +2861,19 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (onlyBrowserSidebar) {
       activeScenario = 'conversation browser sidebar persistence'
       await browserSidebarScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyBrowser) {
+      activeScenario = 'conversation browser'
+      await browserScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyWorkspaceSettings) {
+      activeScenario = 'workspace pages in Settings'
+      await settingsFooterScenario()
+      await narrowArchivedSettingsScenario()
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
       return
     }
@@ -3105,13 +3520,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
       await until(async () => !(await visible(selectors.sidebar)), 'sidebar collapses for compact application navigation')
     }
-    await appMenuScenario('24-narrow-application-menu', '归档任务')
-    const archivedBack = '.archived-nav-header ' + selectors.closeSettings
-    await until(() => visible(archivedBack), 'archived tasks opens')
-    await standaloneTop('narrow archived tasks', { inlineHeadingDrag: false, back: archivedBack })
-    await screenshot('25-narrow-archived-tasks')
-    await click(archivedBack)
-    await until(async () => !(await visible(archivedBack)), 'archived tasks returns to chat')
+    await narrowArchivedSettingsScenario()
     assert.ok(requests.some(({ method }) => method === 'session.get'), 'Saved chat must go through real preload')
     assert.ok(requests.some(({ method, params }) => method === 'model.switch' && params?.model === models[1]), 'Model selection must reach fixture IPC')
     activeScenario = 'model selection, draft preferences and session scope'

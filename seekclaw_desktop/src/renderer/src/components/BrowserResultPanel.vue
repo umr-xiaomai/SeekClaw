@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import { ArrowUpRight, Globe2 } from '@lucide/vue'
 import { computed, ref } from 'vue'
@@ -6,42 +7,28 @@ import { browserResultFromTool } from '../browser-result'
 import type { ToolActivity } from '../types'
 
 const DEFAULT_WIDTH = 520
-const MIN_WIDTH = 320
-const MAX_WIDTH = 1400
 const props = withDefaults(defineProps<{ tool: ToolActivity; width?: number; liveAvailable?: boolean }>(), {
   width: DEFAULT_WIDTH,
   liveAvailable: false
 })
-const emit = defineEmits<{ close: []; openLive: []; resize: [width: number] }>()
+const emit = defineEmits<{ close: []; openLive: []; resize: [width: number, phase?: DockResizePhase] }>()
 const result = computed(() => browserResultFromTool(props.tool))
 const title = computed(() => result.value.title || '浏览器结果')
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panel = computed(() => panelShell.value?.element)
 
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0 || !panel.value) return
-  event.preventDefault()
-  const handle = event.currentTarget as HTMLElement
-  const startX = event.clientX
-  const startWidth = panel.value.getBoundingClientRect().width
-  const maxWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.floor(window.innerWidth * .85)))
-  handle.setPointerCapture(event.pointerId)
-  const move = (pointer: PointerEvent) => {
-    const width = Math.min(maxWidth, Math.max(MIN_WIDTH, startWidth + startX - pointer.clientX))
-    emit('resize', width)
-  }
-  const stop = () => {
-    handle.removeEventListener('pointermove', move)
-  }
-  handle.addEventListener('pointermove', move)
-  handle.addEventListener('lostpointercapture', stop, { once: true })
-}
+const { startResize, resetPanelWidth } = useWorkspaceDockResize({
+  element: () => panel.value,
+  defaultWidth: DEFAULT_WIDTH,
+  resize: (width, phase) => emit('resize', width, phase)
+})
+
 </script>
 
 <template>
   <WorkspaceSidePanel ref="panelShell" class="browser-result-panel" :style="{ '--workspace-panel-width': `${width}px` }"
     aria-label="浏览器结果" close-label="关闭浏览器结果" resize-label="调整浏览器结果宽度"
-    @close="emit('close')" @keydown.esc.stop="emit('close')" @resize-start="startResize" @resize-reset="emit('resize', DEFAULT_WIDTH)">
+    @close="emit('close')" @keydown.esc.stop="emit('close')" @resize-start="startResize" @resize-reset="resetPanelWidth">
     <template #header>
       <Globe2 :size="16" class="browser-result-icon" aria-hidden="true" />
       <h2 :title="title">{{ title }}</h2>
