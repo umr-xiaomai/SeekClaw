@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch, type CSSProperties } from 'vue'
 import type { ContextWindowView } from '../context-window'
+import { vAppOverlay } from '../app-overlay'
 import type { ContextImageOmissionReason } from '../types'
 
 const props = defineProps<{
@@ -185,7 +186,7 @@ onBeforeUnmount(detach)
   </button>
   <Teleport :to="workspace ?? 'body'">
     <Transition name="context-window-popover">
-      <section v-if="open" :id="popoverId" ref="panel" class="context-window-popover"
+      <section v-if="open" v-app-overlay="'floating'" :id="popoverId" ref="panel" class="context-window-popover"
         :class="{ 'is-workspace-anchored': workspace }" :style="position"
         role="dialog" aria-label="上下文用量" tabindex="-1">
         <header class="context-window-heading">

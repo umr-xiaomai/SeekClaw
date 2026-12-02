@@ -3,6 +3,7 @@ import { Save, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ordinaryReasoningOptions, type ModelReasoningCapabilities, type ResolvedModelReasoning } from '../model-reasoning'
 import { ReasoningLevel } from '../types'
+import AppOverlay from './AppOverlay.vue'
 import ComboboxInput, { ComboboxOption } from './ComboboxInput.vue'
 import FieldLabel from './FieldLabel.vue'
 import SelectMenu from './SelectMenu.vue'
@@ -166,7 +167,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 <template>
   <Teleport to="body">
     <Transition name="modal-fade">
-      <div v-if="open && model" class="modal-backdrop model-config-backdrop" @mousedown.self="close">
+      <AppOverlay kind="modal" v-if="open && model" class="modal-backdrop model-config-backdrop" @mousedown.self="close">
         <form
           class="model-config-dialog"
           role="dialog"
@@ -292,7 +293,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
             </div>
           </footer>
         </form>
-      </div>
+      </AppOverlay>
     </Transition>
   </Teleport>
 </template>

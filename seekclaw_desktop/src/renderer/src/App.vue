@@ -19,6 +19,7 @@ import {
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { AppearanceTheme, AppInfo, DaemonMessage, DaemonState } from '../../shared/ipc'
 import { setInputSessionTitle, showsSessionTitleSkeleton } from './session-title'
+import AppOverlay from './components/AppOverlay.vue'
 import {
   acpModeChoices, decodeAcpHistoryPreview, decodeAcpSession, decodeAcpStatus, decodeAcpUsage,
   isAcpHistoryConfirmationRequired, isAcpMode, resolveAcpMode,
@@ -518,7 +519,9 @@ const conversationLoadError = ref('')
 const conversationQuery = ref('')
 const searchHitId = ref('')
 const searchDialog = ref<InstanceType<typeof WorkspaceSearchDialog> | null>(null)
+const browserPanel = ref<InstanceType<typeof ConversationBrowserPanel> | null>(null)
 const searchOpen = ref(false)
+let pendingSearchOpen: AbortController | undefined
 // Keep the native browser view below the overlay until its exit transition finishes.
 const searchOverlayOpen = ref(false)
 const searchScope = ref<SearchScope>('global')
@@ -1917,22 +1920,33 @@ const conversationHits = computed(() => searchMessages(conversationTurns.value, 
 const searchHitIndex = computed(() => conversationHits.value.findIndex(result => result.id === searchHitId.value))
 const selectedSearchHitId = computed(() => searchQuery.value.trim() === conversationQuery.value ? searchHitId.value : '')
 
-function openSearch(scope: SearchScope, trigger?: HTMLElement): void {
+async function openSearch(scope: SearchScope, trigger?: HTMLElement): Promise<void> {
   if (searchOpen.value) {
     searchScope.value = scope
     searchDialog.value?.focusInput()
     return
   }
+  if (pendingSearchOpen) return
   searchReturnFocus = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   searchSelection = null
   searchQuery.value = scope === 'conversation' ? conversationQuery.value : ''
   searchScope.value = scope
+  const panel = browserPanel.value
+  if (panel) {
+    const pending = new AbortController()
+    pendingSearchOpen = pending
+    const showFrame = await panel.prepareOverlayFrame(pending.signal)
+    if (pendingSearchOpen !== pending) return
+    pendingSearchOpen = undefined
+    if (activePage.value !== 'main' || document.querySelector('dialog[open], [aria-modal="true"]')) return
+    showFrame?.()
+  }
   searchOverlayOpen.value = true
   searchOpen.value = true
 }
 
 function openGlobalSearch(event: MouseEvent): void {
-  openSearch('global', event.currentTarget as HTMLElement)
+  void openSearch('global', event.currentTarget as HTMLElement)
 }
 
 function handleSearchShortcut(event: KeyboardEvent): void {
@@ -1940,10 +1954,12 @@ function handleSearchShortcut(event: KeyboardEvent): void {
     || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f' || activePage.value !== 'main'
     || (!searchOpen.value && document.querySelector('dialog[open], [aria-modal="true"]'))) return
   event.preventDefault()
-  openSearch(canSearchConversation.value ? 'conversation' : 'global')
+  void openSearch(canSearchConversation.value ? 'conversation' : 'global')
 }
 
 function closeSearch(): void {
+  pendingSearchOpen?.abort()
+  pendingSearchOpen = undefined
   searchOpen.value = false
 }
 
@@ -3760,8 +3776,8 @@ watch(theme, applyTheme)
   <div class="app-shell" :class="{ 'app-shell--standalone': activePage !== 'main', 'app-shell--dock-open': Boolean(activeRightPanelMeta) }">
     <AppTitleBar :compact-navigation="activePage !== 'main' || !effectiveSidebarOpen"
       :current-page="titleBarPage" :project-path="globalTaskActive ? undefined : activeProject?.path"
-      :zoom-factor="zoomFactor" @change-zoom-factor="applyZoomFactor"
-      @open-chat="closePage" @open-archived="openSettings('archived')" @open-scheduled-tasks="openSettings('scheduled')"
+      :zoom-factor="zoomFactor" :prepare-browser-frame="signal => browserPanel?.prepareOverlayFrame(signal)"
+      @change-zoom-factor="applyZoomFactor" @open-chat="closePage" @open-archived="openSettings('archived')" @open-scheduled-tasks="openSettings('scheduled')"
       @open-customization="openSettings('customization')"
       @toggle-sidebar="handleToggleSidebar" @new-task="newTask(selectedProjectId || undefined)"
       @open-workspace="openWorkspace" @show-project="showActiveProject" @open-settings="openSettings('general')"
@@ -3816,7 +3832,8 @@ watch(theme, applyTheme)
             </Sidebar>
           </Transition>
       <Transition name="scrim-fade">
-        <button v-if="effectiveSidebarOpen" class="sidebar-scrim" type="button" title="关闭侧栏" aria-label="关闭侧栏" tabindex="-1" @click="hideSidebarFromControl" />
+        <AppOverlay v-if="effectiveSidebarOpen" as="button" kind="scrim" class="sidebar-scrim" type="button"
+          title="关闭侧栏" aria-label="关闭侧栏" tabindex="-1" @click="hideSidebarFromControl" />
       </Transition>
 
       <div class="workspace-content" :class="{ 'workspace-content--image-preview': imagePreview }">
@@ -4119,9 +4136,9 @@ watch(theme, applyTheme)
             @open-diff-preview="openDiffPreview"
           />
         </Transition>
-        <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
-          :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat"
-          :conversation-running="busy" :suspended="Boolean(imagePreview)" :search-overlay-open="searchOverlayOpen" @changed="handleBrowserState" @resize="panelResize.browser"
+        <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope" ref="browserPanel"
+          :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat" :search-overlay-open="searchOverlayOpen"
+          :conversation-running="busy" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="panelResize.browser"
           @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
           <template #leading>
             <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"

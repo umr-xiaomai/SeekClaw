@@ -14,6 +14,7 @@ import {
   type McpScope,
   type McpServerSummary
 } from '../mcp-form'
+import AppOverlay from './AppOverlay.vue'
 import SelectMenu from './SelectMenu.vue'
 
 const props = defineProps<{
@@ -121,7 +122,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 <template>
   <Teleport to="body">
     <Transition name="modal-fade">
-      <div v-if="open" class="modal-backdrop mcp-editor-backdrop" @mousedown.self="close">
+      <AppOverlay kind="modal" v-if="open" class="modal-backdrop mcp-editor-backdrop" @mousedown.self="close">
         <form class="mcp-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="mcp-editor-title" aria-describedby="mcp-editor-description" @submit.prevent="save">
           <header class="mcp-editor-header">
             <div>
@@ -231,7 +232,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
             </div>
           </footer>
         </form>
-      </div>
+      </AppOverlay>
     </Transition>
   </Teleport>
 </template>

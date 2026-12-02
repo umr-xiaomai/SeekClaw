@@ -702,6 +702,14 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     return { ok: true, kind: 'external', target: href }
   })
   handle('browser:approval-decide', decision => { browserDecisions.push(decision) })
+  const browserOverlayFrame = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQlVIBAACbAFSo0dzGAAAAAElFTkSuQmCC'
+  const browserOverlayCaptures = []
+  handle('browser:capture-overlay-frame', (scope, tabId) => {
+    browserOverlayCaptures.push({ scope, tabId, layout: browserLayout, overlay: browserOverlay })
+    assert.equal(scope, browserState?.scope, 'Capture targets the current browser scope')
+    assert.equal(tabId, browserState?.activeTabId, 'Capture targets the active browser tab')
+    return browserOverlayFrame
+  })
   handle('browser:overlay', visible => {
     browserOverlay = visible
     browserOverlays.push(visible)
@@ -2485,6 +2493,28 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const layoutsBeforeMenu = browserLayouts.length
     const overlaysBeforeMenu = browserOverlays.length
     const commandsBeforeMenu = browserCommands.length
+    const nextLayoutFrame = () => evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const overlapsBrowser = popup => evaluate((popupSelector, viewportSelector) => {
+      const overlay = document.querySelector(popupSelector).getBoundingClientRect()
+      const viewport = document.querySelector(viewportSelector).getBoundingClientRect()
+      return overlay.left < viewport.right && overlay.right > viewport.left &&
+        overlay.top < viewport.bottom && overlay.bottom > viewport.top
+    }, popup, `${panel} .browser-viewport`)
+    async function checkChatMenu(label, trigger, popup, closeMenu, drillDown) {
+      const layouts = browserLayouts.length
+      const overlays = browserOverlays.length
+      await click(trigger)
+      await until(() => visible(popup), `${label} opens`)
+      await nextLayoutFrame()
+      assert.equal(await overlapsBrowser(popup), false, `${label} fits beside the browser`)
+      if (drillDown) await drillDown()
+      await closeMenu()
+      await until(async () => !(await visible(popup)), `${label} closes`)
+      await nextLayoutFrame()
+      assert.ok(browserLayout?.visible && !browserOverlay, `${label} keeps the browser visible`)
+      assert.ok(browserLayouts.slice(layouts).every(layout => layout?.visible), `${label} never detaches the browser`)
+      assert.ok(browserOverlays.slice(overlays).every(overlay => !overlay), `${label} never activates a browser overlay`)
+    }
     await click(more)
     await until(menuReady, 'more conversation actions opens beside the browser')
     await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
@@ -2505,6 +2535,54 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       'selecting conversation browser from the open menu collapses the panel')
     await open()
     await checkBrowserBounds('reopened from more conversation actions')
+    const checkComposerMenus = async () => {
+      await checkChatMenu('attachment menu', '.composer-plus-btn', '.composer-plus-popover', pressEscape)
+      await checkChatMenu('approval mode', 'button[aria-label^="操作批准模式"]', '.approval-popover-card', pressEscape)
+      await checkChatMenu('reasoning menu', selectors.model, '.model-reasoning-popover', pressEscape, async () => {
+        await click('.intensity-model-link')
+        await until(() => visible('.model-reasoning-popover [role="listbox"]'), 'model list opens')
+        await nextLayoutFrame()
+        assert.equal(await overlapsBrowser('.model-reasoning-popover'), false)
+        await pressEscape()
+        await until(() => visible('.intensity-model-link'), 'Escape returns to reasoning intensity')
+      })
+    }
+    await checkComposerMenus()
+    await evaluate(viewportSelector => {
+      const { left, top } = document.querySelector(viewportSelector).getBoundingClientRect()
+      const menu = document.createElement('div')
+      menu.id = 'fixture-edge-menu'
+      menu.setAttribute('data-app-overlay', 'floating')
+      Object.assign(menu.style, {
+        position: 'fixed', left: `${left - 90}px`, top: `${top + 20}px`,
+        width: '80px', height: '36px', zIndex: '9999', background: 'white'
+      })
+      const item = document.createElement('button')
+      item.type = 'button'
+      item.textContent = '关闭菜单'
+      item.onclick = () => menu.remove()
+      menu.append(item)
+      document.body.append(menu)
+    }, `${panel} .browser-viewport`)
+    const edgeMenu = '#fixture-edge-menu'
+    await nextLayoutFrame()
+    assert.ok(browserLayout?.visible && !browserOverlay, 'A menu beside the viewport leaves the page visible')
+    await evaluate(s => { document.querySelector(s).style.transform = 'translateX(100px)' }, edgeMenu)
+    await until(() => browserOverlay && browserLayout?.visible === false, 'A menu crossing into the viewport hides the view')
+    await evaluate(s => {
+      const modal = document.createElement('div')
+      modal.id = 'fixture-second-overlay'
+      modal.setAttribute('data-app-overlay', 'modal')
+      Object.assign(modal.style, { position: 'fixed', left: '20px', top: '60px', width: '100px', height: '30px' })
+      document.body.append(modal)
+      document.querySelector(s).remove()
+    }, edgeMenu)
+    const secondOverlay = '#fixture-second-overlay'
+    await nextLayoutFrame()
+    assert.equal(await overlapsBrowser(secondOverlay), false, 'The test modal sits entirely outside the webpage')
+    assert.ok(browserOverlay && browserLayout?.visible === false, 'The modal keeps the page hidden after the floating menu closes')
+    await evaluate(s => document.querySelector(s).remove(), secondOverlay)
+    await until(() => browserLayout?.visible && !browserOverlay, 'Removing the final overlay restores the browser')
     assert.ok(await visible(tab(first)), 'Reopening retains the first tab')
     assert.ok(await visible(`${tab(second)}[aria-selected="true"]`), 'Reopening retains the selected second tab')
     assert.ok(await addressIs(second.url), 'Reopening retains the selected page URL')
@@ -2531,16 +2609,39 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await cdp('Emulation.setEmulatedMedia', { features: [
       { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' },
     ] })
+    await checkBrowserBounds('before opening unified search')
+    const layoutBeforeSearch = browserLayout
+    const capturesBeforeSearch = browserOverlayCaptures.length
+    const commandsBeforeSearch = browserCommands.length
+    const overlayFrame = `${panel} img.browser-overlay-frame`
+    const popupShowsFrame = popup => evaluate((popupSelector, frameSelector, src) => {
+      const image = document.querySelector(frameSelector)
+      return Boolean(document.querySelector(popupSelector)?.getClientRects().length &&
+        image?.clientWidth && image.clientHeight && image.checkVisibility() &&
+        image.src === src && image.complete && image.naturalWidth === 1 && image.naturalHeight === 1)
+    }, popup, overlayFrame, browserOverlayFrame)
+
     await click(selectors.search)
     await until(() => focusIs(selectors.searchInput), 'unified search opens above the conversation browser')
     await until(() => browserOverlay && browserLayout?.visible === false, 'search hides the native view')
+    await until(() => popupShowsFrame(selectors.searchDialog), 'search displays the decoded browser overlay frame')
+    assert.deepEqual(browserOverlayCaptures[capturesBeforeSearch], {
+      scope: browserScope, tabId: first.id, layout: layoutBeforeSearch, overlay: false,
+    }, 'Search requests the selected tab frame while the original native view is still visible')
     await until(() => evaluate(s => !document.querySelector(s)?.classList.contains('workspace-search-enter-active'), selectors.searchDialog),
       'search entrance animation finishes')
     await pressEscape()
-    assert.ok(await visible(`${selectors.searchDialog}.workspace-search-leave-active`), 'search animates out')
+    assert.ok(await popupShowsFrame(`${selectors.searchDialog}.workspace-search-leave-active`),
+      'Search retains the decoded browser frame during its exit animation')
     assert.ok(browserOverlay && browserLayout?.visible === false, 'search keeps the native view hidden during its exit')
-    await until(async () => !(await visible(selectors.searchDialog)) && !browserOverlay && browserLayout?.visible,
-      'search restores the native view after the exit animation')
+    await until(async () => !browserOverlay && browserLayout?.visible && await evaluate((dialog, frame) =>
+      !document.querySelector(dialog) && !document.querySelector(frame), selectors.searchDialog, overlayFrame),
+      'search removes the overlay frame and restores the native view after the exit animation')
+    assert.deepEqual(browserLayout, layoutBeforeSearch, 'Search restores the original native view bounds')
+    assert.ok(await visible(`${tab(first)}[aria-selected="true"]`) && await addressIs(first.url),
+      'Search restores the original browser tab and URL')
+    assert.equal(browserOverlayCaptures.length, capturesBeforeSearch + 1, 'Search retains a single captured frame')
+    assert.equal(browserCommands.length, commandsBeforeSearch, 'Search restores the browser without reloading it')
     await cdp('Emulation.setEmulatedMedia', { features: [
       { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' },
     ] })
@@ -2606,6 +2707,43 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.ok(await visible(selectors.sidebar), 'Expanded preview keeps the task sidebar')
     assert.equal(await visible(separator), false)
     await screenshot('26-wide-conversation-browser-expanded')
+
+    const appMenu = '[role="menu"][aria-label="应用菜单"]'
+    const fileItem = `${appMenu} [role="menuitem"][aria-haspopup="menu"]`
+    const fileSubmenu = '[role="menu"][aria-label="文件"]'
+    const layoutBeforeAppMenu = browserLayout
+    const capturesBeforeAppMenu = browserOverlayCaptures.length
+    const commandsBeforeAppMenu = browserCommands.length
+    await captionClear(selectors.appMenu, true)
+    await click(selectors.appMenu)
+    await until(() => focusIs(fileItem, '文件'), 'hamburger opens the application menu and focuses 文件')
+    await nextLayoutFrame()
+    assert.ok(await overlapsBrowser(appMenu), 'The application menu overlaps the expanded browser viewport')
+    await until(async () => browserOverlay && browserLayout?.visible === false && await popupShowsFrame(appMenu),
+      'the application menu displays the decoded browser frame in place of the native view')
+    assert.deepEqual(browserOverlayCaptures[capturesBeforeAppMenu], {
+      scope: browserScope, tabId: first.id, layout: layoutBeforeAppMenu, overlay: false,
+    }, 'The application menu captures the selected tab while the original native view is still visible')
+
+    await pressKey('ArrowRight', 'ArrowRight', 39)
+    await until(() => focusIs(`${fileSubmenu} [role="menuitem"]`), 'ArrowRight opens and enters the 文件 submenu')
+    await nextLayoutFrame()
+    assert.ok(browserOverlay && browserLayout?.visible === false && await popupShowsFrame(fileSubmenu),
+      'The 文件 submenu keeps the first decoded frame visible')
+    assert.equal(browserOverlayCaptures.length, capturesBeforeAppMenu + 1, 'Opening 文件 does not capture another frame')
+
+    await pressEscape()
+    await until(async () => !(await visible(fileSubmenu)) && await focusIs(fileItem, '文件'), 'Escape closes the 文件 submenu')
+    await pressEscape()
+    await until(async () => !browserOverlay && browserLayout?.visible && await evaluate((popup, frame) =>
+      !document.querySelector(popup) && !document.querySelector(frame), appMenu, overlayFrame),
+      'dismissing the application menu removes the frame and restores the native view')
+    assert.deepEqual(browserLayout, layoutBeforeAppMenu, 'The application menu restores the original native view layout')
+    assert.ok(await visible(`${tab(first)}[aria-selected="true"]`) && await addressIs(first.url),
+      'The application menu preserves the selected browser tab and URL')
+    assert.equal(browserOverlayCaptures.length, capturesBeforeAppMenu + 1, 'The application menu uses one capture through dismissal')
+    assert.equal(browserCommands.length, commandsBeforeAppMenu, 'The application menu sends no browser commands')
+
     await checkBrowserTransition('restored browser split', restore, { width: draggedWidth })
     assert.equal(await evaluate(s => document.querySelector(s).value, selectors.composer), draft)
     await click(selectors.composer)
@@ -2651,6 +2789,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => evaluate((s, before) => document.querySelector(s).scrollLeft < before, strip, scrollBefore), 'wheel scrolls only the tab strip')
     await layout('narrow browser', [add, expand, collapse, address, external, selectors.composer])
     await screenshot('27-narrow-conversation-browser')
+    await checkComposerMenus()
 
     const contextTrigger = '.composer-region .context-window-trigger'
     const contextPopover = '[role="dialog"][aria-label="上下文用量"]'
@@ -2671,7 +2810,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
     await click(contextTrigger)
     await until(() => focusIs(contextPopover), 'context ring opens beside the narrow browser')
-    await until(() => browserLayouts.length > layoutsBeforeContext, 'native browser processes the context popover opening')
+    await nextLayoutFrame()
     await checkContextBesideBrowser('opening context usage')
     await screenshot('27a-narrow-context-usage-and-browser')
 
@@ -2681,10 +2820,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const resized = await checkBrowserBounds('resized split with context usage open')
     assert.notEqual(resized.dock.width, narrowWidth, 'The window resize adjusts the split width')
     await checkContextBesideBrowser('resizing with context usage open')
-    const layoutsBeforeContextClose = browserLayouts.length
     await pressEscape()
-    await until(async () => !(await visible(contextPopover)) && await focusIs(contextTrigger) &&
-      browserLayouts.length > layoutsBeforeContextClose, 'context usage closes and native browser processes the change')
+    await until(async () => !(await visible(contextPopover)) && await focusIs(contextTrigger), 'context usage closes')
+    await nextLayoutFrame()
     assert.ok(browserLayout?.visible && !browserOverlay, 'Closing context usage leaves the browser visible')
     assert.ok(browserLayouts.slice(layoutsBeforeContext).every(layout => layout?.visible),
       'The native view stays visible while opening, resizing and closing context usage')

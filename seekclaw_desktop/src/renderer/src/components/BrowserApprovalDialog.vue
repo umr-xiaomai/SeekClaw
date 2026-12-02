@@ -12,6 +12,7 @@ import {
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import type { BrowserApprovalDecision, BrowserApprovalRequest } from '../../../shared/browser'
+import AppOverlay from './AppOverlay.vue'
 
 const props = defineProps<{
   request: BrowserApprovalRequest | null
@@ -74,7 +75,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 
 <template>
   <Transition name="modal-fade">
-    <div v-if="request" class="modal-backdrop browser-approval-backdrop" @mousedown.self="decide(false)">
+    <AppOverlay kind="modal" v-if="request" class="modal-backdrop browser-approval-backdrop" @mousedown.self="decide(false)">
       <section class="confirmation-dialog browser-approval-dialog" role="alertdialog" aria-modal="true" :aria-label="title">
         <header>
           <span class="confirmation-icon browser-approval-icon">
@@ -128,7 +129,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
           </div>
         </footer>
       </section>
-    </div>
+    </AppOverlay>
   </Transition>
 </template>
 

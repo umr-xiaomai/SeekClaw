@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { FileText, RotateCcw, X } from '@lucide/vue'
 import type { ChatMessage } from '../types'
+import AppOverlay from './AppOverlay.vue'
 
 const props = defineProps<{
   open: boolean
@@ -21,7 +22,7 @@ function fileShortName(path: string): string {
 
 <template>
   <Transition name="modal-fade">
-    <div v-if="open" class="modal-backdrop edit-message-backdrop" @mousedown.self="emit('close')">
+    <AppOverlay kind="modal" v-if="open" class="modal-backdrop edit-message-backdrop" @mousedown.self="emit('close')">
       <section class="edit-message-dialog" role="dialog" aria-modal="true" aria-labelledby="edit-dialog-title" aria-describedby="edit-dialog-description">
         <header class="dialog-header">
           <h2 id="edit-dialog-title">编辑消息</h2>
@@ -67,7 +68,7 @@ function fileShortName(path: string): string {
           </template>
         </footer>
       </section>
-    </div>
+    </AppOverlay>
   </Transition>
 </template>
 

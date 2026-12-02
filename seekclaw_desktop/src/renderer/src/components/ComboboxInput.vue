@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Check, ChevronDown } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { vAppOverlay } from '../app-overlay'
 
 export interface ComboboxOption {
   value: number
@@ -204,6 +205,7 @@ onBeforeUnmount(() => {
       <Transition name="select-popover">
         <div
           v-if="open"
+          v-app-overlay="'floating'"
           ref="menuRef"
           class="combobox-menu"
           :data-placement="placedAbove ? 'above' : 'below'"

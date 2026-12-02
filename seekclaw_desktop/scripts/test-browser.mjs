@@ -192,6 +192,18 @@ try {
   const layout = { scope, visible: true, bounds: { x: 0, y: 48, width: 940, height: 650 } }
   browser.setLayout(layout)
   assertInactive()
+  let overlayFrame
+  await waitFor(async () => {
+    overlayFrame = await browser.captureOverlayFrame(scope, firstId)
+    return Boolean(overlayFrame)
+  }, 'Capture a first frame from the visible native tab')
+  assert.match(overlayFrame, /^data:image\/jpeg;base64,/)
+  assert.ok(nativeImage.createFromDataURL(overlayFrame).getSize().width > 0)
+  browser.setModalVisible(true)
+  assert.equal(await browser.captureOverlayFrame(scope, firstId), null)
+  browser.setModalVisible(false)
+  assert.equal(tab().url, url + '/')
+  assertInactive()
 
   const viewportCorner = () => pageValue('({x:document.documentElement.clientWidth-1,y:document.documentElement.clientHeight-1})')
   const cursorAtCorner = async ({ x, y }) => {

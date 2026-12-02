@@ -415,7 +415,7 @@ function createWindow(): void {
       if (!targetWindow || targetWindow.isDestroyed()) {
         return Promise.resolve({ id: req.id, approved: false })
       }
-      conversationBrowser?.setModalVisible(true)
+      conversationBrowser?.setApprovalVisible(true)
       return new Promise<BrowserApprovalDecision>((resolve) => {
         const timer = setTimeout(() => {
           finish({ id: req.id, approved: false })
@@ -424,7 +424,7 @@ function createWindow(): void {
           clearTimeout(timer)
           pendingBrowserApprovals.delete(req.id)
           if (pendingBrowserApprovals.size === 0) {
-            conversationBrowser?.setModalVisible(false)
+            conversationBrowser?.setApprovalVisible(false)
           }
           resolve(decision)
         }
@@ -743,6 +743,8 @@ function registerIpc(): void {
   ipcMain.handle('browser:pause', (event, scope: string, paused: boolean) => browserFor(event).pause(scope, !!paused, 'panel'))
   ipcMain.handle('browser:layout', (event, layout: BrowserPanelLayout | null) => browserFor(event).setLayout(layout))
   ipcMain.handle('browser:overlay', (event, visible: boolean) => browserFor(event).setModalVisible(!!visible))
+  ipcMain.handle('browser:capture-overlay-frame', (event, scope: string, tabId: string) =>
+    browserFor(event).captureOverlayFrame(scope, tabId))
   ipcMain.handle('browser:approval-decide', (_event, decision: BrowserApprovalDecision) => {
     if (!decision || typeof decision.id !== 'string') return
     const finish = pendingBrowserApprovals.get(decision.id)

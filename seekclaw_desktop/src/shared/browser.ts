@@ -99,6 +99,7 @@ export interface ConversationBrowserApi {
   pause(scope: string, paused: boolean): Promise<ConversationBrowserState>
   layout(layout: BrowserPanelLayout | null): Promise<void>
   overlay(visible: boolean): Promise<void>
+  captureOverlayFrame?(scope: string, tabId: string): Promise<string | null>
   onChanged(listener: (state: ConversationBrowserState) => void): () => void
   onApprovalRequest?(listener: (req: BrowserApprovalRequest) => void): () => void
   decideApproval?(decision: BrowserApprovalDecision): Promise<void>

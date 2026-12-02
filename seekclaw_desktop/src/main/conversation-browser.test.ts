@@ -330,6 +330,23 @@ describe('conversation browser lifecycle', () => {
     expect(page.capturePage).toHaveBeenCalledOnce()
     browser.dispose()
   })
+  it('keeps the panel hidden until both renderer overlays and pending approvals clear', async () => {
+    const browser = host()
+    await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' })
+    browser.setLayout({ scope: a, visible: true, bounds: { x: 0, y: 48, width: 1000, height: 700 } })
+    const view = mocks.views[0]
+    expect(view.visible).toBe(true)
+    browser.setApprovalVisible(true)
+    browser.setModalVisible(true)
+    browser.setModalVisible(false)
+    expect(view.visible).toBe(false)
+    browser.setModalVisible(true)
+    browser.setApprovalVisible(false)
+    expect(view.visible).toBe(false)
+    browser.setModalVisible(false)
+    expect(view.visible).toBe(true)
+    browser.dispose()
+  })
   it('records failed navigation errors with targetUrl, hides the native view, and handles recordCommandError safely', async () => {
     const browser = host()
     await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' })

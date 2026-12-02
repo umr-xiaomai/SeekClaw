@@ -4,6 +4,8 @@ import { ref, watch } from 'vue'
 import type { AppInfo } from '../../../shared/ipc'
 import logoUrl from '../../../../resources/logo.png?url'
 import fontLicenseSource from '../assets/fonts/harmonyos-sans/LICENSE.txt?raw'
+import { vAppOverlay } from '../app-overlay'
+import AppOverlay from './AppOverlay.vue'
 
 const props = defineProps<{
   open: boolean
@@ -47,7 +49,8 @@ function platformLabel(): string {
 
 <template>
   <Transition name="modal-fade">
-    <div
+    <AppOverlay
+      kind="modal"
       v-if="open"
       class="modal-backdrop about-backdrop"
       @mousedown.self="emit('close')"
@@ -100,7 +103,7 @@ function platformLabel(): string {
         <footer class="about-footer">MIT License · © 2026 SeekClaw</footer>
       </section>
 
-      <dialog ref="fontLicenseDialog" class="about-license-dialog" aria-modal="true"
+      <dialog v-app-overlay="'modal'" ref="fontLicenseDialog" class="about-license-dialog" aria-modal="true"
         aria-labelledby="about-license-title" @cancel.prevent="closeFontLicense">
         <header class="about-header about-license-header">
           <h2 id="about-license-title">HarmonyOS Sans 字体许可</h2>
@@ -111,7 +114,7 @@ function platformLabel(): string {
           <pre v-text="fontLicense" />
         </div>
       </dialog>
-    </div>
+    </AppOverlay>
   </Transition>
 </template>
 

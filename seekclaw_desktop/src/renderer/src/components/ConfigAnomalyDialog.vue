@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { AlertTriangle, Database, FileText, LoaderCircle, RefreshCw, X } from '@lucide/vue'
+import AppOverlay from './AppOverlay.vue'
 
 defineProps<{
   open: boolean
@@ -18,7 +19,7 @@ const emit = defineEmits<{
 <template>
   <Teleport to="body">
     <Transition name="modal-fade">
-      <div v-if="open" class="modal-backdrop config-anomaly-backdrop" @mousedown.self="!rebuilding && emit('close')">
+      <AppOverlay kind="modal" v-if="open" class="modal-backdrop config-anomaly-backdrop" @mousedown.self="!rebuilding && emit('close')">
         <section class="config-anomaly-dialog" role="alertdialog" aria-modal="true" aria-labelledby="config-anomaly-title" aria-describedby="config-anomaly-description" :aria-busy="rebuilding">
           <header class="config-anomaly-header">
             <div class="config-anomaly-icon">
@@ -84,7 +85,7 @@ const emit = defineEmits<{
             </button>
           </footer>
         </section>
-      </div>
+      </AppOverlay>
     </Transition>
   </Teleport>
 </template>

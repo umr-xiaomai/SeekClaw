@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { Check, Eye, EyeOff, FolderOpen, Globe, LoaderCircle, PlugZap, X } from '@lucide/vue'
 import type { SshAuthMode, SshConfigHostEntry, SshConnectionInfo, SshTestResult } from '../../../shared/ssh'
+import AppOverlay from './AppOverlay.vue'
 
 const props = defineProps<{
   open: boolean
@@ -179,7 +180,7 @@ async function handleSave(): Promise<void> {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="modal-backdrop ssh-modal-backdrop" @click.self="emit('close')">
+    <AppOverlay kind="modal" v-if="open" class="modal-backdrop ssh-modal-backdrop" @click.self="emit('close')">
       <form class="ssh-dialog-card" role="dialog" aria-modal="true" :aria-label="isEditing ? '编辑 SSH 连接' : '添加 SSH 连接'" @submit.prevent="handleSave">
         <header class="ssh-dialog-header">
           <h3>{{ isEditing ? '编辑 SSH 连接' : '添加 SSH 连接' }}</h3>
@@ -310,6 +311,6 @@ async function handleSave(): Promise<void> {
           </div>
         </footer>
       </form>
-    </div>
+    </AppOverlay>
   </Teleport>
 </template>

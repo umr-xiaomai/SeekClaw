@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vAppOverlay } from '../app-overlay'
 import { ChevronRight } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch, type ComponentPublicInstance } from 'vue'
 import {
@@ -241,7 +242,7 @@ onBeforeUnmount(() => { mounted = false; removeListeners() })
 <template>
   <Teleport to="body">
     <template v-if="visible">
-      <div v-for="panel in panels" :id="`${menuId}-${panel.depth}`" :key="panel.depth"
+      <div v-for="panel in panels" v-app-overlay="'floating'" :id="`${menuId}-${panel.depth}`" :key="panel.depth"
         :ref="(el) => setElement(panelElements, panel.depth, el)" class="context-menu" role="menu"
         :aria-label="panel.label" :style="positions[panel.depth] ?? { ...unpositionedPanel, width: `${width}px` }"
         tabindex="-1" @keydown="handleKeydown($event, panel.depth)" @contextmenu.prevent>

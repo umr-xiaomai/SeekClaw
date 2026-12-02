@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Braces, Check, FolderOpen, Globe2, History, MessageSquarePlus, MoreHorizontal, PanelLeft, RefreshCw, Settings2, TerminalSquare } from '@lucide/vue'
 import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { vAppOverlay } from '../app-overlay'
 
 const props = defineProps<{
   contextKey: string
@@ -188,7 +189,7 @@ onBeforeUnmount(() => {
   </nav>
 
   <Teleport to="body">
-    <div v-if="moreOpen" :id="`${id}-more`" ref="popup" class="toolbar-popover toolbar-more-menu"
+    <div v-if="moreOpen" v-app-overlay="'floating'" :id="`${id}-more`" ref="popup" class="toolbar-popover toolbar-more-menu"
       role="menu" aria-label="更多会话操作" :style="moreMenuStyle" @keydown="handleMenuKey" @focusout="handleFocusOut">
       <button v-if="hasProject" type="button" role="menuitem" @click="activate('showProject')">
         <FolderOpen :size="16" /><span>项目详情</span>

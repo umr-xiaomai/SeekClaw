@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowUp, Check, Eye, EyeOff, Folder, FolderPlus, Globe, RefreshCw, X } from '@lucide/vue'
 import type { SshConnectionInfo, SshFsEntry, SshFsListResult } from '../../../shared/ssh'
+import AppOverlay from './AppOverlay.vue'
 
 const props = defineProps<{
   open: boolean
@@ -115,7 +116,7 @@ function confirmSelection(): void {
 
 <template>
   <Teleport to="body">
-    <div v-if="open && connection" class="modal-backdrop server-fs-backdrop" @click.self="emit('close')">
+    <AppOverlay kind="modal" v-if="open && connection" class="modal-backdrop server-fs-backdrop" @click.self="emit('close')">
       <div class="server-fs-dialog" role="dialog" aria-modal="true" aria-label="选择远程 SSH 目录">
         <header class="server-fs-header">
           <div class="server-fs-title-group">
@@ -230,6 +231,6 @@ function confirmSelection(): void {
           </div>
         </footer>
       </div>
-    </div>
+    </AppOverlay>
   </Teleport>
 </template>

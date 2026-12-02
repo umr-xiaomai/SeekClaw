@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, ChevronDown, Folder, FolderPlus, Globe, Monitor, Plus, X } from '@lucide/vue'
 import { formatSshWorkspacePath, type SshConnectionInfo } from '../../../shared/ssh'
 import { pathName } from '../app-helpers'
+import AppOverlay from './AppOverlay.vue'
 import SshFolderPickerDialog from './SshFolderPickerDialog.vue'
 
 const props = defineProps<{
@@ -190,7 +191,7 @@ function submitProject(): void {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="project-create-overlay" @click.self="emit('close')">
+    <AppOverlay kind="modal" v-if="open" class="project-create-overlay" @click.self="emit('close')">
       <form
         class="project-create-dialog"
         role="dialog"
@@ -316,7 +317,7 @@ function submitProject(): void {
           <button type="submit" class="project-create-submit" :disabled="!selectedFolderPath">创建项目</button>
         </footer>
       </form>
-    </div>
+    </AppOverlay>
 
     <SshFolderPickerDialog
       :open="sshFolderPickerOpen"

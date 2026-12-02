@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-resize'
+import { vAppOverlay } from '../app-overlay'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import {
   ArrowLeft,
@@ -689,7 +690,7 @@ onBeforeUnmount(() => {
               </button>
 
               <Transition name="popover-fade">
-                <div v-if="menuOpen" class="git-more-menu-popover" role="menu">
+                <div v-if="menuOpen" v-app-overlay="'floating'" class="git-more-menu-popover" role="menu">
                   <button type="button" class="git-menu-item" @click="refresh(); closeMenu()">
                     <RefreshCw :size="14" />
                     <span>刷新</span>
@@ -746,7 +747,7 @@ onBeforeUnmount(() => {
         </div>
 
         <Transition name="popover-fade">
-          <div v-if="branchMenuOpen" class="git-branch-menu-popover" role="dialog" aria-label="分支切换与管理" @click.stop>
+          <div v-if="branchMenuOpen" v-app-overlay="'floating'" class="git-branch-menu-popover" role="dialog" aria-label="分支切换与管理" @click.stop>
             <div class="git-branch-menu-header">
               <div class="git-branch-search-box">
                 <Search :size="13" class="branch-search-icon" />

@@ -2,6 +2,7 @@
 import { CircleAlert, X } from '@lucide/vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { confirmationState, settleConfirmation, type ConfirmationOptions } from '../confirmation'
+import AppOverlay from './AppOverlay.vue'
 
 const props = defineProps<{ options?: ConfirmationOptions; confirmDisabled?: boolean }>()
 const emit = defineEmits<{ decide: [confirmed: boolean] }>()
@@ -32,7 +33,7 @@ onUnmounted(() => window.removeEventListener('keydown', cancelOnEscape, true))
 
 <template>
   <Transition name="modal-fade">
-    <div v-if="open" class="modal-backdrop confirmation-backdrop" @mousedown.self="decide(false)">
+    <AppOverlay kind="modal" v-if="open" class="modal-backdrop confirmation-backdrop" @mousedown.self="decide(false)">
       <section class="confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-description">
         <header>
           <span class="confirmation-icon" :class="{ danger: content.danger }"><CircleAlert :size="21" /></span>
@@ -55,6 +56,6 @@ onUnmounted(() => window.removeEventListener('keydown', cancelOnEscape, true))
           >{{ content.confirmLabel ?? '确认' }}</button>
         </footer>
       </section>
-    </div>
+    </AppOverlay>
   </Transition>
 </template>

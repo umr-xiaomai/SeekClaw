@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vAppOverlay } from '../app-overlay'
 import { Check, Folder, Globe, Laptop, Plus, Search, X } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { isSshWorkspacePath, parseSshWorkspacePath, type SshConnectionInfo } from '../../../shared/ssh'
@@ -376,6 +377,7 @@ watch(() => props.mode, (mode) => {
     <Transition name="select-popover">
       <div
         v-if="isEnvOpen"
+        v-app-overlay="'floating'"
         ref="envMenuRef"
         class="composer-project-popover composer-env-popover"
         :data-placement="envPlacement"
@@ -456,6 +458,7 @@ watch(() => props.mode, (mode) => {
     <Transition name="select-popover">
       <div
         v-if="isOpen"
+        v-app-overlay="'floating'"
         ref="menuRef"
         class="composer-project-popover"
         :class="{ 'composer-project-popover--welcome': mode === 'welcome' }"

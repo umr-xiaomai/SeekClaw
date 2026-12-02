@@ -43,6 +43,7 @@ import {
   type McpServerSummary,
   type McpTransport
 } from '../mcp-form'
+import AppOverlay from './AppOverlay.vue'
 import McpEditorDialog from './McpEditorDialog.vue'
 import TwoPaneLayout from './TwoPaneLayout.vue'
 
@@ -1102,7 +1103,7 @@ onBeforeUnmount(() => {
     </TwoPaneLayout>
 
     <!-- Skill Detail Inspection Modal -->
-    <div v-if="selectedSkillDetail" class="detail-modal-overlay" @click.self="selectedSkillDetail = null">
+    <AppOverlay kind="modal" v-if="selectedSkillDetail" class="detail-modal-overlay" @click.self="selectedSkillDetail = null">
       <div class="detail-modal-box">
         <header class="detail-modal-header">
           <div class="modal-header-left">
@@ -1148,7 +1149,7 @@ onBeforeUnmount(() => {
           <button class="secondary-button" @click="selectedSkillDetail = null">关闭</button>
         </footer>
       </div>
-    </div>
+    </AppOverlay>
 
     <!-- MCP Server Editor Modal -->
     <McpEditorDialog :open="mcpEditorOpen" :server="editingMcpServer" :saving="savingMcp" :error="mcpDialogError"

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { Check, Hand, ShieldAlert, ShieldCheck } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { observeChatPopoverBounds, placeChatPopover } from '../chat-popover-bounds'
+import { vAppOverlay } from '../app-overlay'
 
 export type ApprovalMode = 'manual' | 'guardrail' | 'full'
 
@@ -64,19 +66,26 @@ const currentOption = computed<ModeOption>(() =>
 )
 
 const placedAbove = ref(true)
+const menuDocked = ref(false)
+let stopObservingBounds: (() => void) | undefined
 
 function positionMenu(): void {
-  if (!trigger.value || !open.value) return
-  const rect = trigger.value.getBoundingClientRect()
+  const anchor = trigger.value
+  if (!anchor || !open.value) return
+  const rect = anchor.getBoundingClientRect()
   const edge = 10
   const gap = 8
-  const width = Math.min(290, window.innerWidth - edge * 2)
-  const left = Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge))
+  const { width, left, docked } = placeChatPopover(anchor, rect.left, Math.min(290, window.innerWidth - edge * 2), edge)
   const placeAbove = window.innerHeight - rect.bottom < 260
   placedAbove.value = placeAbove
-  menuStyle.value = placeAbove
-    ? { width: `${width}px`, left: `${left}px`, bottom: `${window.innerHeight - rect.top + gap}px` }
-    : { width: `${width}px`, left: `${left}px`, top: `${rect.bottom + gap}px` }
+  menuDocked.value = docked
+  const offset = placeAbove ? window.innerHeight - rect.top + gap : rect.bottom + gap
+  menuStyle.value = {
+    width: `${width}px`,
+    left: `${left}px`,
+    [placeAbove ? 'bottom' : 'top']: `${offset}px`,
+    '--chat-popover-available-height': `${Math.max(0, window.innerHeight - offset - edge)}px`
+  }
 }
 
 function show(): void {
@@ -147,12 +156,15 @@ function addListeners(): void {
   document.addEventListener('mousedown', handleOutsidePointer, true)
   window.addEventListener('resize', positionMenu)
   window.addEventListener('scroll', positionMenu, true)
+  if (trigger.value) stopObservingBounds = observeChatPopoverBounds(trigger.value, positionMenu)
 }
 
 function removeListeners(): void {
   document.removeEventListener('mousedown', handleOutsidePointer, true)
   window.removeEventListener('resize', positionMenu)
   window.removeEventListener('scroll', positionMenu, true)
+  stopObservingBounds?.()
+  stopObservingBounds = undefined
 }
 
 watch(open, (isOpen) => isOpen ? addListeners() : removeListeners())
@@ -174,8 +186,9 @@ onBeforeUnmount(removeListeners)
 
     <Teleport to="body">
       <Transition name="select-popover">
-        <section v-if="open" ref="menu" class="approval-popover-card" :data-placement="placedAbove ? 'above' : 'below'"
-          role="dialog" aria-label="选择操作批准模式" :style="menuStyle" @keydown="handleKeydown">
+        <section v-if="open" v-app-overlay="'floating'" ref="menu" class="approval-popover-card" :class="{ 'chat-docked': menuDocked }"
+          :data-placement="placedAbove ? 'above' : 'below'" role="dialog" aria-label="选择操作批准模式"
+          :style="menuStyle" @keydown="handleKeydown">
           <header class="approval-popover-header">
             <span class="approval-header-title">应如何批准 SeekClaw 操作？</span>
             <a href="https://seekclaw.hoilai.com/doc/daemon/#agent-mode" target="_blank" rel="noopener noreferrer"
@@ -329,6 +342,19 @@ onBeforeUnmount(removeListeners)
 
 .approval-learn-more:hover {
   color: var(--accent);
+}
+
+.approval-popover-card.chat-docked {
+  max-height: min(68dvh, var(--chat-popover-available-height));
+  overflow-wrap: anywhere;
+}
+
+.chat-docked .approval-popover-header {
+  flex-wrap: wrap;
+}
+
+.chat-docked .approval-learn-more {
+  white-space: normal;
 }
 
 .approval-options-list {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Check, ChevronDown, Search, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { vAppOverlay } from '../app-overlay'
 
 interface SelectOption {
   value: string
@@ -284,7 +285,7 @@ onBeforeUnmount(() => {
 
     <Teleport to="body">
       <Transition name="select-popover">
-        <div v-if="open" :id="listboxId" ref="menu" class="custom-select-menu" :data-placement="placedAbove ? 'above' : 'below'" role="listbox" :aria-label="label"
+        <div v-if="open" v-app-overlay="'floating'" :id="listboxId" ref="menu" class="custom-select-menu" :data-placement="placedAbove ? 'above' : 'below'" role="listbox" :aria-label="label"
           :style="menuStyle" @keydown="handleKeydown">
           <div v-if="searchable" class="custom-select-search">
             <Search :size="14" />

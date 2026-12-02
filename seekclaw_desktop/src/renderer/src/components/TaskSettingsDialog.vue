@@ -2,6 +2,7 @@
 import { Archive, FolderOpen, RotateCcw, Save, X } from '@lucide/vue'
 import { nextTick, onMounted, ref, watch } from 'vue'
 import type { ProjectItem, ThreadItem } from '../types'
+import AppOverlay from './AppOverlay.vue'
 import TaskActivityPanel from './TaskActivityPanel.vue'
 
 const props = withDefaults(defineProps<{
@@ -69,7 +70,7 @@ function handleDialogKeydown(event: KeyboardEvent): void {
 
 <template>
   <Transition name="modal-fade">
-    <div v-if="open && thread" class="modal-backdrop task-settings-backdrop" @mousedown.self="emit('close')">
+    <AppOverlay kind="modal" v-if="open && thread" class="modal-backdrop task-settings-backdrop" @mousedown.self="emit('close')">
       <section class="task-settings-dialog" :class="{ 'rename-only': renameOnly }" role="dialog" aria-modal="true" aria-labelledby="task-settings-title" @keydown="handleDialogKeydown">
       <header class="task-settings-header">
         <div>
@@ -123,7 +124,7 @@ function handleDialogKeydown(event: KeyboardEvent): void {
         <button class="secondary-button primary-action" :disabled="!title.trim()" @click="save"><Save v-if="!renameOnly" :size="16" />{{ renameOnly ? '保存' : '保存标题' }}</button>
       </footer>
       </section>
-    </div>
+    </AppOverlay>
   </Transition>
 </template>
 

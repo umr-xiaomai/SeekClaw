@@ -6,6 +6,7 @@ import {
 } from '../../../shared/acp-quota'
 
 import type { AcpQuotaPopoverProps } from '../optional-acp'
+import { vAppOverlay } from '../app-overlay'
 
 const props = defineProps<AcpQuotaPopoverProps>()
 const emit = defineEmits<{ refresh: [] }>()
@@ -135,7 +136,7 @@ watch(() => [props.contextKey, props.disabled], () => close())
   </button>
   <Teleport to="body">
     <Transition name="acp-quota-popover">
-      <section v-if="open" :id="popoverId" ref="panel" class="acp-quota-popover" data-acp-quota-popover
+      <section v-if="open" v-app-overlay="'floating'" :id="popoverId" ref="panel" class="acp-quota-popover" data-acp-quota-popover
         :style="position" role="dialog" :aria-labelledby="`${popoverId}-heading`" tabindex="-1">
         <header class="acp-quota-heading">
           <h2 :id="`${popoverId}-heading`">模型额度</h2>

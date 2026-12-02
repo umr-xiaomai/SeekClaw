@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Eye, EyeOff, Plus, RefreshCw, Save, Settings2, Trash2, X } from '@lucide/vue'
 import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import AppOverlay from './AppOverlay.vue'
 import FieldLabel from './FieldLabel.vue'
 import SelectMenu from './SelectMenu.vue'
 import ModelConfigModal, { type ModelDetailConfig } from './ModelConfigModal.vue'
@@ -254,7 +255,7 @@ onBeforeUnmount(() => { fetchSequence++ })
 <template>
   <Teleport to="body">
     <Transition name="modal-fade">
-      <div v-if="open" class="modal-backdrop provider-editor-backdrop" @mousedown.self="!modelConfigModalOpen && close()">
+      <AppOverlay kind="modal" v-if="open" class="modal-backdrop provider-editor-backdrop" @mousedown.self="!modelConfigModalOpen && close()">
         <form class="provider-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="provider-editor-title" :aria-busy="saving"
           :inert="modelConfigModalOpen" @submit.prevent="save">
           <header class="provider-editor-header">
@@ -418,7 +419,7 @@ onBeforeUnmount(() => { fetchSequence++ })
             </div>
           </footer>
         </form>
-      </div>
+      </AppOverlay>
     </Transition>
   </Teleport>
 

@@ -3,6 +3,7 @@ import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import { ChevronDown, ChevronLeft, ChevronRight, ListFilter } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch, type ObjectDirective } from 'vue'
 import type { UsageDashboardQuery, UsageDailyAggregate, UsageModelAggregate, UsageRequestRecord } from '@shared/usage-dashboard'
+import { vAppOverlay } from '../app-overlay'
 import {
   addUsage, aggregateUsage, blankUsage, buildDailyUsage, cacheHitRate, groupUsage,
   heatBlockCount, heatDayDate, heatScale, localDay, makeHeatBlock, recordUsage,
@@ -450,7 +451,7 @@ function backdropClick(event: MouseEvent) {
       </div>
     </section>
 
-    <dialog ref="drawer" class="usage-drawer" :aria-labelledby="`${uid}-drawer-title`"
+    <dialog v-app-overlay="'modal'" ref="drawer" class="usage-drawer" :aria-labelledby="`${uid}-drawer-title`"
       @cancel.prevent="closeDetail" @click="backdropClick">
       <WorkspaceSidePanel v-if="detail" mode="dialog" class="usage-drawer-content"
         close-label="关闭详情" @close="closeDetail">

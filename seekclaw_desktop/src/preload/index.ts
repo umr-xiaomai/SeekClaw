@@ -77,6 +77,7 @@ const api: DesktopApi = {
     pause: (scope, paused) => ipcRenderer.invoke('browser:pause', scope, paused),
     layout: layout => ipcRenderer.invoke('browser:layout', layout === null ? null : toIpcPayload(layout)),
     overlay: visible => ipcRenderer.invoke('browser:overlay', visible),
+    captureOverlayFrame: (scope, tabId) => ipcRenderer.invoke('browser:capture-overlay-frame', scope, tabId),
     onChanged: listener => {
       const handler = (_event: Electron.IpcRendererEvent, state: import('../shared/browser.js').ConversationBrowserState) => listener(state)
       ipcRenderer.on('browser:changed', handler)

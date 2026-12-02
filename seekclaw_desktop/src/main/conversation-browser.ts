@@ -378,6 +378,7 @@ export class ConversationBrowser {
   private remoteBackingWindow: BrowserWindow | null = null
   private layout: BrowserPanelLayout | null = null
   private modalVisible = false
+  private approvalVisible = false
   private disposed = false
 
   constructor(
@@ -643,6 +644,40 @@ export class ConversationBrowser {
     this.applyLayout()
   }
 
+  setApprovalVisible(visible: boolean): void {
+    this.approvalVisible = visible
+    this.applyLayout()
+  }
+
+  async captureOverlayFrame(scope: string, tabId: string): Promise<string | null> {
+    if (typeof scope !== 'string' || typeof tabId !== 'string') return null
+    const layout = this.layout
+    const owner = this.sessions.get(scope)
+    const tab = owner?.tabs.get(tabId)
+    if (!layout?.visible || layout.scope !== scope || !owner || tab?.presentation !== 'panel') return null
+    const { view } = tab
+    const page = view.webContents
+    const isCurrent = () => !this.disposed && this.layout === layout && !this.modalVisible && !this.approvalVisible &&
+      !this.window.isDestroyed() && this.window.isVisible() && !this.window.isMinimized() &&
+      owner.selected.panel === tabId && owner.tabs.get(tabId) === tab && !tab.error &&
+      tab.hostWindow === this.window && view.getVisible() && !page.isDestroyed()
+
+    try {
+      if (!isCurrent() || isBlankOrErrorUrl(page.getURL())) return null
+      const url = page.getURL()
+      const revision = tab.documentRevision
+      const image = await page.capturePage(undefined, { stayHidden: true })
+      if (!isCurrent() || page.getURL() !== url || tab.documentRevision !== revision || image.isEmpty()) return null
+      const { width, height } = image.getSize()
+      const scale = Math.min(1, 1600 / Math.max(width, height))
+      const bounded = scale < 1 ? image.resize({ width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }) : image
+      const jpeg = bounded.toJPEG(75)
+      return jpeg.length > 0 && jpeg.length <= 2 * 1024 * 1024 ? `data:image/jpeg;base64,${jpeg.toString('base64')}` : null
+    } catch {
+      return null
+    }
+  }
+
   recordCommandError(scope: string, command: BrowserCommand, error: unknown, presentation: BrowserPresentation = 'panel'): void {
     const owner = this.sessions.get(scope)
     if (!owner) return
@@ -729,6 +764,7 @@ export class ConversationBrowser {
           && this.layout.bounds.width > 0
           && this.layout.bounds.height > 0
           && !this.modalVisible
+          && !this.approvalVisible
           && this.layout.scope === owner.scope
           && owner.selected.panel === tab.id
           && !tab.error

@@ -38,6 +38,7 @@ const props = defineProps<{
   currentPage: string
   projectPath?: string
   zoomFactor: number
+  prepareBrowserFrame?: (signal: AbortSignal) => Promise<((retainUntil?: AbortSignal) => void) | undefined> | undefined
 }>()
 const emit = defineEmits<{
   changeZoomFactor: [factor: number]
@@ -61,6 +62,7 @@ const emit = defineEmits<{
 
 const trigger = ref<HTMLButtonElement | null>(null)
 const menuAnchor = ref<ContextMenuAnchor | null>(null)
+let menuLifetime: AbortController | undefined
 const updateState = ref<DesktopUpdateState>('hidden')
 const installPending = ref(false)
 type UpdateFeedback = DesktopUpdateCheckResult | 'checking'
@@ -215,20 +217,42 @@ const menuItems = computed<ContextMenuEntry[]>(() => [
   }))
 ])
 
-function openMenu(): void {
-  if (trigger.value) menuAnchor.value = { rect: trigger.value.getBoundingClientRect(), align: 'end' }
+async function openMenu(): Promise<void> {
+  const anchor = trigger.value
+  if (!anchor || menuLifetime) return
+  const lifetime = new AbortController()
+  menuLifetime = lifetime
+  const preparation = props.prepareBrowserFrame?.(lifetime.signal)
+  if (preparation) {
+    document.addEventListener('pointerdown', cancelPendingMenu, { capture: true, signal: lifetime.signal })
+    window.addEventListener('blur', closeMenu, { once: true, signal: lifetime.signal })
+    const showFrame = await preparation
+    if (lifetime.signal.aborted) return
+    showFrame?.(lifetime.signal)
+  }
+  menuAnchor.value = { rect: anchor.getBoundingClientRect(), align: 'end' }
+}
+
+function cancelPendingMenu(event: PointerEvent): void {
+  if (!menuAnchor.value && event.target instanceof Node && !trigger.value?.contains(event.target)) closeMenu()
+}
+
+function closeMenu(): void {
+  menuAnchor.value = null
+  menuLifetime?.abort()
+  menuLifetime = undefined
 }
 
 function toggleMenu(): void {
-  if (menuAnchor.value) menuAnchor.value = null
-  else openMenu()
+  if (menuLifetime) closeMenu()
+  else void openMenu()
 }
 
 function closeMenuFromTrigger(event: KeyboardEvent): void {
-  if (!menuAnchor.value) return
+  if (!menuLifetime) return
   event.preventDefault()
   event.stopPropagation()
-  menuAnchor.value = null
+  closeMenu()
 }
 
 function selectMenuItem(id: string): void {
@@ -253,7 +277,7 @@ function isActionDisabled(action?: MenuAction): boolean {
 
 function runAction(action?: MenuAction): void {
   if (isActionDisabled(action)) return
-  menuAnchor.value = null
+  closeMenu()
   switch (action) {
     case 'newTask': emit('newTask'); break
     case 'openWorkspace': emit('openWorkspace'); break
@@ -276,8 +300,8 @@ function runAction(action?: MenuAction): void {
 
 function activateItem(item: MenuItem): void {
   if (item.requiresProject && !props.projectPath) return
-  menuAnchor.value = null
   if (item.href) {
+    closeMenu()
     window.open(item.href, '_blank', 'noopener,noreferrer')
     return
   }
@@ -317,12 +341,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  closeMenu()
   document.removeEventListener('keydown', handleKeydown)
   updateApi = undefined
   unsubscribeUpdate?.()
   window.clearTimeout(updateFeedbackTimer)
 })
-watch(() => props.currentPage, () => { menuAnchor.value = null })
+watch(() => props.currentPage, closeMenu)
 </script>
 
 <template>
@@ -342,7 +367,7 @@ watch(() => props.currentPage, () => { menuAnchor.value = null })
       <Menu :size="16" :stroke-width="1.7" aria-hidden="true" />
     </button>
     <ContextMenu v-if="menuAnchor" :anchor="menuAnchor" :return-focus="trigger" :items="menuItems" label="应用菜单"
-      @select="selectMenuItem" @close="menuAnchor = null" />
+      @select="selectMenuItem" @close="closeMenu" />
   </div>
   <Teleport to="body">
     <Transition name="global-toast">

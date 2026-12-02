@@ -5,6 +5,8 @@ import type { FileAttachment, ImageAttachment, ReasoningLevel } from '../types'
 import type { WorkspaceFileItem } from '../../../shared/ipc'
 import { confirmAction } from '../confirmation'
 import { fileBadgeText, fileExtClass, getFileExtension } from '../app-helpers'
+import { observeChatPopoverBounds, placeChatPopover } from '../chat-popover-bounds'
+import { vAppOverlay } from '../app-overlay'
 import { clearTaskDraft, getTaskDraft, saveTaskDraft, type ComposerDraft } from '../composer-drafts'
 import {
   applyMentionReplacement,
@@ -331,19 +333,26 @@ const plusTrigger = ref<HTMLButtonElement | null>(null)
 const plusMenu = ref<HTMLElement | null>(null)
 const plusMenuStyle = ref<Record<string, string>>({})
 const plusPlacedAbove = ref(true)
+const plusDocked = ref(false)
+let stopObservingPlusBounds: (() => void) | undefined
 
 function positionPlusMenu(): void {
-  if (!plusTrigger.value || !plusMenuOpen.value) return
-  const rect = plusTrigger.value.getBoundingClientRect()
+  const anchor = plusTrigger.value
+  if (!anchor || !plusMenuOpen.value) return
+  const rect = anchor.getBoundingClientRect()
   const edge = 10
   const gap = 8
-  const width = 160
-  const left = Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge))
+  const { width, left, docked } = placeChatPopover(anchor, rect.left, 160, edge)
   const placeAbove = window.innerHeight - rect.bottom < 170
   plusPlacedAbove.value = placeAbove
-  plusMenuStyle.value = placeAbove
-    ? { width: `${width}px`, left: `${left}px`, bottom: `${window.innerHeight - rect.top + gap}px` }
-    : { width: `${width}px`, left: `${left}px`, top: `${rect.bottom + gap}px` }
+  plusDocked.value = docked
+  const offset = placeAbove ? window.innerHeight - rect.top + gap : rect.bottom + gap
+  plusMenuStyle.value = {
+    width: `${width}px`,
+    left: `${left}px`,
+    [placeAbove ? 'bottom' : 'top']: `${offset}px`,
+    '--chat-popover-available-height': `${Math.max(0, window.innerHeight - offset - edge)}px`
+  }
 }
 
 function togglePlusMenu(): void {
@@ -406,12 +415,15 @@ function addPlusListeners(): void {
   document.addEventListener('mousedown', handlePlusOutsidePointer, true)
   window.addEventListener('resize', positionPlusMenu)
   window.addEventListener('scroll', positionPlusMenu, true)
+  if (plusTrigger.value) stopObservingPlusBounds = observeChatPopoverBounds(plusTrigger.value, positionPlusMenu)
 }
 
 function removePlusListeners(): void {
   document.removeEventListener('mousedown', handlePlusOutsidePointer, true)
   window.removeEventListener('resize', positionPlusMenu)
   window.removeEventListener('scroll', positionPlusMenu, true)
+  stopObservingPlusBounds?.()
+  stopObservingPlusBounds = undefined
 }
 
 watch(plusMenuOpen, (isOpen) => isOpen ? addPlusListeners() : removePlusListeners())
@@ -607,17 +619,24 @@ const showTriggerPopover = computed(() => {
   return true
 })
 
+const triggerDocked = ref(false)
+let stopObservingTriggerBounds: (() => void) | undefined
+
 function positionTriggerPopover(): void {
-  if (!shellRef.value || !showTriggerPopover.value) return
-  const rect = shellRef.value.getBoundingClientRect()
+  const anchor = shellRef.value
+  if (!anchor || !showTriggerPopover.value) return
+  const rect = anchor.getBoundingClientRect()
   const edge = 12
   const gap = 8
-  const width = Math.min(520, Math.max(280, rect.width - 16), window.innerWidth - edge * 2)
-  const left = Math.max(edge, Math.min(rect.left + 8, window.innerWidth - width - edge))
+  const minWidth = 280
+  const preferredWidth = Math.min(520, Math.max(minWidth, rect.width - 16), window.innerWidth - edge * 2)
+  const { width, left, docked } = placeChatPopover(anchor, rect.left + 8, preferredWidth, edge, minWidth)
+  triggerDocked.value = docked
   triggerStyle.value = {
     width: `${width}px`,
     left: `${left}px`,
-    bottom: `${window.innerHeight - rect.top + gap}px`
+    bottom: `${window.innerHeight - rect.top + gap}px`,
+    '--chat-popover-available-height': `${Math.max(0, rect.top - gap - edge)}px`
   }
 }
 
@@ -771,18 +790,25 @@ function scrollTriggerHighlighted(): void {
   })
 }
 
+function removeTriggerPopoverListeners(): void {
+  window.removeEventListener('resize', positionTriggerPopover)
+  stopObservingTriggerBounds?.()
+  stopObservingTriggerBounds = undefined
+}
+
 watch(showTriggerPopover, (open) => {
   if (open) {
     window.addEventListener('resize', positionTriggerPopover)
+    if (shellRef.value) stopObservingTriggerBounds = observeChatPopoverBounds(shellRef.value, positionTriggerPopover)
     void nextTick(positionTriggerPopover)
   } else {
-    window.removeEventListener('resize', positionTriggerPopover)
+    removeTriggerPopoverListeners()
   }
 })
 
 onBeforeUnmount(() => {
   removeSlashMenuListeners()
-  window.removeEventListener('resize', positionTriggerPopover)
+  removeTriggerPopoverListeners()
   if (mentionDebounceTimer) clearTimeout(mentionDebounceTimer)
 })
 
@@ -1162,8 +1188,10 @@ watch(() => props.supportsImages, async (supported) => {
     <Transition name="select-popover">
       <section
         v-if="plusMenuOpen && !obscured"
+        v-app-overlay="'floating'"
         ref="plusMenu"
         class="composer-plus-popover"
+        :class="{ 'chat-docked': plusDocked }"
         :data-placement="plusPlacedAbove ? 'above' : 'below'"
         role="menu"
         aria-label="添加附件与操作"
@@ -1196,8 +1224,10 @@ watch(() => props.supportsImages, async (supported) => {
     <Transition name="select-popover">
       <section
         v-if="showTriggerPopover && !obscured"
+        v-app-overlay="'floating'"
         ref="triggerMenu"
         class="composer-trigger-popover"
+        :class="{ 'chat-docked': triggerDocked }"
         data-placement="above"
         role="listbox"
         :aria-label="triggerMatch?.kind === 'command' ? '快捷斜杠命令' : '引用工作区文件'"
@@ -1268,3 +1298,34 @@ watch(() => props.supportsImages, async (supported) => {
   </Teleport>
 
 </template>
+
+<style scoped>
+.composer-plus-popover.chat-docked {
+  max-height: var(--chat-popover-available-height);
+  overflow: auto;
+}
+
+.chat-docked .plus-popover-item {
+  overflow-wrap: anywhere;
+}
+
+.composer-trigger-popover.chat-docked {
+  max-height: min(270px, 50dvh, var(--chat-popover-available-height));
+}
+
+.chat-docked .composer-trigger-header,
+.chat-docked .composer-trigger-item {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-docked .composer-trigger-cmd {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.chat-docked .composer-trigger-item :is(.composer-trigger-title, .composer-trigger-desc) {
+  overflow: visible;
+  white-space: normal;
+}
+</style>

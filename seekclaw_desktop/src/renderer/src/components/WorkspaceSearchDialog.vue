@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { MessageSquare, Search, X } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
+import { vAppOverlay } from '../app-overlay'
 import { adjacentSearchIndex, type SearchResult, type SearchScope } from '../workspace-search'
 
 const props = defineProps<{
@@ -101,7 +102,7 @@ function handleKeydown(event: KeyboardEvent): void {
 <template>
   <Teleport to="body">
     <Transition name="workspace-search" @after-leave="emit('closed')">
-      <dialog v-if="open" id="workspace-search-dialog" ref="dialog" class="search-backdrop"
+      <dialog v-if="open" v-app-overlay="'modal'" id="workspace-search-dialog" ref="dialog" class="search-backdrop"
         data-search-dialog aria-modal="true" aria-label="搜索" @click.self="emit('close')"
         @cancel.prevent="emit('close')" @keydown="handleKeydown">
         <section class="search-card">

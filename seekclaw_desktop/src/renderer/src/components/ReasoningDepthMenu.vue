@@ -2,6 +2,7 @@
 import { ChevronDown, Gauge, Info, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ReasoningLevel } from '../types'
+import { vAppOverlay } from '../app-overlay'
 
 const props = withDefaults(defineProps<{
   modelValue: ReasoningLevel
@@ -151,6 +152,7 @@ onBeforeUnmount(removeListeners)
       <Transition name="select-popover">
         <section
           v-if="open"
+          v-app-overlay="'floating'"
           ref="menu"
           class="reasoning-popover"
           role="dialog"

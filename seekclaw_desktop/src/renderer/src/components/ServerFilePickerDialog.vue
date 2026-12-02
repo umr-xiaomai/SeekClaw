@@ -20,6 +20,7 @@ import {
 import type { ProjectItem } from '../types'
 import type { ServerFsEntry, ServerFsRoot } from '@shared/web-server'
 import { finishServerFilePicker, serverFilePickerState } from '../server-file-picker'
+import AppOverlay from './AppOverlay.vue'
 
 defineProps<{
   projects?: ProjectItem[]
@@ -254,7 +255,7 @@ function cancelPicker(): void {
 
 <template>
   <Teleport to="body">
-    <div v-if="active" class="modal-backdrop server-fs-backdrop" @click.self="cancelPicker">
+    <AppOverlay kind="modal" v-if="active" class="modal-backdrop server-fs-backdrop" @click.self="cancelPicker">
       <div class="server-fs-dialog" role="dialog" aria-modal="true" :aria-label="active.title">
         <header class="server-fs-header">
           <div class="server-fs-title-group">
@@ -419,6 +420,6 @@ function cancelPicker(): void {
           </div>
         </footer>
       </div>
-    </div>
+    </AppOverlay>
   </Teleport>
 </template>

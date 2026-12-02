@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { groupConversationTimeline, type ConversationTurn } from './conversation-turns'
+import { vAppOverlay } from '../app-overlay'
 
 const props = defineProps<{
   turns: ConversationTurn[]
@@ -292,6 +293,7 @@ onBeforeUnmount(() => {
 
     <div
       v-if="openMarker"
+      v-app-overlay="'floating'"
       :id="cardId"
       ref="card"
       popover="manual"

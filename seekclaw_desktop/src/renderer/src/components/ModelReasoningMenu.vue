@@ -2,6 +2,7 @@
 import { Check, ChevronLeft, ChevronRight, RotateCw, Search } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { formatModelName } from '../app-helpers'
+import { vAppOverlay } from '../app-overlay'
 import { effectiveReasoningLevel, reasoningLevels, supportedReasoningLevels } from '../model-reasoning'
 import { ReasoningLevel } from '../types'
 import ReasoningIntensitySlider from './ReasoningIntensitySlider.vue'
@@ -352,6 +353,7 @@ onBeforeUnmount(() => {
       <Transition name="picker-popover">
         <section
           v-if="open"
+          v-app-overlay="'floating'"
           :id="panelId"
           ref="popover"
           class="model-reasoning-popover"

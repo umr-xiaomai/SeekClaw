@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { isSshWorkspacePath } from '../../../shared/ssh'
 import { pathName } from '../app-helpers'
 import type { ProjectItem } from '../types'
+import AppOverlay from './AppOverlay.vue'
 import ProjectContextUsage from './ProjectContextUsage.vue'
 
 const props = defineProps<{
@@ -138,7 +139,7 @@ watch([visible, () => props.project?.id, workspacePath], (_values, _previous, on
 
 <template>
   <Transition name="modal-fade">
-    <div v-if="visible && project" class="modal-backdrop project-edit-backdrop" @mousedown.self.prevent="closeDialog">
+    <AppOverlay kind="modal" v-if="visible && project" class="modal-backdrop project-edit-backdrop" @mousedown.self.prevent="closeDialog">
       <form ref="dialog" class="project-properties-dialog project-edit-dialog" role="dialog" aria-modal="true"
         aria-labelledby="project-properties-title"
         :aria-busy="saving || undefined" tabindex="-1" @submit="submit" @keydown="handleDialogKeydown">
@@ -208,7 +209,7 @@ watch([visible, () => props.project?.id, workspacePath], (_values, _previous, on
           </button>
         </footer>
       </form>
-    </div>
+    </AppOverlay>
   </Transition>
 </template>
 
