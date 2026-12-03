@@ -38,7 +38,6 @@ const props = defineProps<{
   currentPage: string
   projectPath?: string
   zoomFactor: number
-  prepareBrowserFrame?: (signal: AbortSignal) => Promise<((retainUntil?: AbortSignal) => void) | undefined> | undefined
 }>()
 const emit = defineEmits<{
   changeZoomFactor: [factor: number]
@@ -62,7 +61,6 @@ const emit = defineEmits<{
 
 const trigger = ref<HTMLButtonElement | null>(null)
 const menuAnchor = ref<ContextMenuAnchor | null>(null)
-let menuLifetime: AbortController | undefined
 const updateState = ref<DesktopUpdateState>('hidden')
 const installPending = ref(false)
 type UpdateFeedback = DesktopUpdateCheckResult | 'checking'
@@ -217,39 +215,23 @@ const menuItems = computed<ContextMenuEntry[]>(() => [
   }))
 ])
 
-async function openMenu(): Promise<void> {
-  const anchor = trigger.value
-  if (!anchor || menuLifetime) return
-  const lifetime = new AbortController()
-  menuLifetime = lifetime
-  const preparation = props.prepareBrowserFrame?.(lifetime.signal)
-  if (preparation) {
-    document.addEventListener('pointerdown', cancelPendingMenu, { capture: true, signal: lifetime.signal })
-    window.addEventListener('blur', closeMenu, { once: true, signal: lifetime.signal })
-    const showFrame = await preparation
-    if (lifetime.signal.aborted) return
-    showFrame?.(lifetime.signal)
+function openMenu(): void {
+  if (trigger.value && !menuAnchor.value) {
+    menuAnchor.value = { rect: trigger.value.getBoundingClientRect(), align: 'end' }
   }
-  menuAnchor.value = { rect: anchor.getBoundingClientRect(), align: 'end' }
-}
-
-function cancelPendingMenu(event: PointerEvent): void {
-  if (!menuAnchor.value && event.target instanceof Node && !trigger.value?.contains(event.target)) closeMenu()
 }
 
 function closeMenu(): void {
   menuAnchor.value = null
-  menuLifetime?.abort()
-  menuLifetime = undefined
 }
 
 function toggleMenu(): void {
-  if (menuLifetime) closeMenu()
-  else void openMenu()
+  if (menuAnchor.value) closeMenu()
+  else openMenu()
 }
 
 function closeMenuFromTrigger(event: KeyboardEvent): void {
-  if (!menuLifetime) return
+  if (!menuAnchor.value) return
   event.preventDefault()
   event.stopPropagation()
   closeMenu()

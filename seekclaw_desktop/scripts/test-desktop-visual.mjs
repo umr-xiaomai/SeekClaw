@@ -382,6 +382,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     'config.status': { hasAnomaly: false },
     'ssh.list': { connections: [] },
     'goal.get': null,
+    'command.list': [],
+    'subagent.list': [],
     'subagent.status': [],
     'routing.get': { failoverEnabled: false, deepSeekOptimizationEnabled: false },
     'provider.list': [],
@@ -471,6 +473,15 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
     if (method === 'session.list') {
       return result([...sessions.values()].filter(session => session.global === Boolean(params?.global)).map(session => session.header))
+    }
+    if (method === 'worktree.create') {
+      assert.equal(params.sessionId, saved.id)
+      assert.equal(params.workspace, workspace)
+      assert.equal(params.baseRef, 'HEAD')
+      const session = sessions.get(params.sessionId)
+      assert.ok(session && !session.header.worktree)
+      session.header.worktree = { status: 'active', path: join(directory, 'fixture-worktree') }
+      return result(session.header.worktree)
     }
     if (method === 'session.get' || method === 'session.update') {
       const session = sessions.get(params.id)
@@ -704,11 +715,13 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   handle('browser:approval-decide', decision => { browserDecisions.push(decision) })
   const browserOverlayFrame = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQlVIBAACbAFSo0dzGAAAAAElFTkSuQmCC'
   const browserOverlayCaptures = []
+  let failBrowserOverlayCapture = false
+  let browserApprovalPreHidden = false
   handle('browser:capture-overlay-frame', (scope, tabId) => {
     browserOverlayCaptures.push({ scope, tabId, layout: browserLayout, overlay: browserOverlay })
     assert.equal(scope, browserState?.scope, 'Capture targets the current browser scope')
     assert.equal(tabId, browserState?.activeTabId, 'Capture targets the active browser tab')
-    return browserOverlayFrame
+    return failBrowserOverlayCapture || browserApprovalPreHidden ? null : browserOverlayFrame
   })
   handle('browser:overlay', visible => {
     browserOverlay = visible
@@ -2492,8 +2505,31 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const layoutBeforeMenu = browserLayout
     const layoutsBeforeMenu = browserLayouts.length
     const overlaysBeforeMenu = browserOverlays.length
+    const capturesBeforeMenu = browserOverlayCaptures.length
     const commandsBeforeMenu = browserCommands.length
     const nextLayoutFrame = () => evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const overlayFrame = `${panel} img.browser-overlay-frame`
+    const overlayFallback = `${panel} [data-browser-overlay-fallback]`
+    const popupShowsFrame = (popup, source = browserOverlayFrame) => evaluate((popupSelector, frameSelector, src) => {
+      const image = document.querySelector(frameSelector)
+      return Boolean(document.querySelector(popupSelector)?.getClientRects().length &&
+        image?.clientWidth && image.clientHeight && image.checkVisibility() &&
+        image.src === src && image.complete && image.naturalWidth === 1 && image.naturalHeight === 1)
+    }, popup, overlayFrame, source)
+    const nativeHidden = () => browserOverlay && browserLayout?.visible === false
+    const waitForFrame = (popup, label, source) => until(async () => nativeHidden() && await popupShowsFrame(popup, source),
+      `${label} shows the decoded frame in place of the native view`)
+    const waitForNative = async (popup, expectedLayout, label) => {
+      await until(async () => !browserOverlay && browserLayout?.visible &&
+        await evaluate((...selectors) => selectors.every(s => !document.querySelector(s)), popup, overlayFrame, overlayFallback),
+      `${label} clears the overlay and restores the native view`)
+      assert.deepEqual(browserLayout, expectedLayout, `${label} restores the original native layout`)
+    }
+    const assertCapture = (index, item, layout, label) => {
+      assert.deepEqual(browserOverlayCaptures[index], {
+        scope: browserScope, tabId: item.id, layout, overlay: false,
+      }, `${label} captures the selected tab before hiding the native view`)
+    }
     const overlapsBrowser = popup => evaluate((popupSelector, viewportSelector) => {
       const overlay = document.querySelector(popupSelector).getBoundingClientRect()
       const viewport = document.querySelector(viewportSelector).getBoundingClientRect()
@@ -2517,18 +2553,13 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
     await click(more)
     await until(menuReady, 'more conversation actions opens beside the browser')
-    await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-    const menuOverlapsViewport = await evaluate((menuSelector, viewportSelector) => {
-      const menuRect = document.querySelector(menuSelector).getBoundingClientRect()
-      const viewportRect = document.querySelector(viewportSelector).getBoundingClientRect()
-      return menuRect.left < viewportRect.right && menuRect.right > viewportRect.left &&
-        menuRect.top < viewportRect.bottom && menuRect.bottom > viewportRect.top
-    }, menu, `${panel} .browser-viewport`)
-    assert.equal(menuOverlapsViewport, false, 'The fixture menu is outside the actual browser viewport')
+    await nextLayoutFrame()
+    assert.equal(await overlapsBrowser(menu), false, 'The fixture menu is outside the actual browser viewport')
     assert.deepEqual(browserLayout, layoutBeforeMenu, 'Opening the menu keeps the native view visible at the same bounds')
     assert.equal(browserOverlay, false, 'The non-overlapping menu does not set a browser overlay')
     assert.ok(browserLayouts.slice(layoutsBeforeMenu).every(layout => layout?.visible), 'The native view never detaches while the menu is open')
     assert.ok(browserOverlays.slice(overlaysBeforeMenu).every(visible => visible === false), 'The menu never activates the browser overlay')
+    assert.equal(browserOverlayCaptures.length, capturesBeforeMenu, 'The non-overlapping menu never requests a capture')
 
     await toggleBrowser()
     await until(async () => !(await visible(panel)) && browserLayout === null && await visible(selectors.composer),
@@ -2548,41 +2579,42 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       })
     }
     await checkComposerMenus()
-    await evaluate(viewportSelector => {
-      const { left, top } = document.querySelector(viewportSelector).getBoundingClientRect()
-      const menu = document.createElement('div')
-      menu.id = 'fixture-edge-menu'
-      menu.setAttribute('data-app-overlay', 'floating')
-      Object.assign(menu.style, {
-        position: 'fixed', left: `${left - 90}px`, top: `${top + 20}px`,
-        width: '80px', height: '36px', zIndex: '9999', background: 'white'
-      })
-      const item = document.createElement('button')
-      item.type = 'button'
-      item.textContent = '关闭菜单'
-      item.onclick = () => menu.remove()
-      menu.append(item)
-      document.body.append(menu)
-    }, `${panel} .browser-viewport`)
     const edgeMenu = '#fixture-edge-menu'
+    const nestedModal = '#fixture-nested-modal'
+    const layoutBeforeNested = browserLayout
+    const capturesBeforeNested = browserOverlayCaptures.length
+    const addSyntheticOverlay = (selector, kind, topOffset) => evaluate((viewport, id, type, offset) => {
+      const { left, top } = document.querySelector(viewport).getBoundingClientRect()
+      const surface = document.createElement('div')
+      surface.id = id
+      surface.dataset.appOverlay = type
+      surface.setAttribute('role', type === 'modal' ? 'dialog' : 'menu')
+      Object.assign(surface.style, {
+        position: 'fixed', left: `${left + 20}px`, top: `${top + offset}px`,
+        width: '100px', height: '36px', zIndex: '9999', background: 'white',
+      })
+      document.body.append(surface)
+    }, `${panel} .browser-viewport`, selector.slice(1), kind, topOffset)
+    const removeSyntheticOverlay = selector => evaluate(s => document.querySelector(s).remove(), selector)
+
+    await addSyntheticOverlay(edgeMenu, 'floating', 20)
+    assert.ok(await overlapsBrowser(edgeMenu), 'The floating menu intersects the browser viewport')
+    await waitForFrame(edgeMenu, 'Overlapping menu')
+    assertCapture(capturesBeforeNested, second, layoutBeforeNested, 'Overlapping menu')
+    const layoutsWhileNested = browserLayouts.length
+    const overlaysWhileNested = browserOverlays.length
+    await addSyntheticOverlay(nestedModal, 'modal', 30)
     await nextLayoutFrame()
-    assert.ok(browserLayout?.visible && !browserOverlay, 'A menu beside the viewport leaves the page visible')
-    await evaluate(s => { document.querySelector(s).style.transform = 'translateX(100px)' }, edgeMenu)
-    await until(() => browserOverlay && browserLayout?.visible === false, 'A menu crossing into the viewport hides the view')
-    await evaluate(s => {
-      const modal = document.createElement('div')
-      modal.id = 'fixture-second-overlay'
-      modal.setAttribute('data-app-overlay', 'modal')
-      Object.assign(modal.style, { position: 'fixed', left: '20px', top: '60px', width: '100px', height: '30px' })
-      document.body.append(modal)
-      document.querySelector(s).remove()
-    }, edgeMenu)
-    const secondOverlay = '#fixture-second-overlay'
+    assert.ok(await overlapsBrowser(nestedModal) && await visible(edgeMenu), 'Both overlay surfaces are present over the browser')
+    assert.ok(nativeHidden() && await popupShowsFrame(nestedModal), 'The nested modal retains the decoded menu frame')
+    await removeSyntheticOverlay(edgeMenu)
     await nextLayoutFrame()
-    assert.equal(await overlapsBrowser(secondOverlay), false, 'The test modal sits entirely outside the webpage')
-    assert.ok(browserOverlay && browserLayout?.visible === false, 'The modal keeps the page hidden after the floating menu closes')
-    await evaluate(s => document.querySelector(s).remove(), secondOverlay)
-    await until(() => browserLayout?.visible && !browserOverlay, 'Removing the final overlay restores the browser')
+    assert.ok(nativeHidden() && await popupShowsFrame(nestedModal), 'Closing the menu retains its decoded frame beneath the modal')
+    assert.ok(browserLayouts.slice(layoutsWhileNested).every(layout => layout?.visible === false) &&
+      browserOverlays.slice(overlaysWhileNested).every(Boolean), 'The native view stays hidden while any overlay remains')
+    await removeSyntheticOverlay(nestedModal)
+    await waitForNative(nestedModal, layoutBeforeNested, 'Closing the final overlay')
+    assert.equal(browserOverlayCaptures.length, capturesBeforeNested + 1, 'Nested overlays share a single capture')
     assert.ok(await visible(tab(first)), 'Reopening retains the first tab')
     assert.ok(await visible(`${tab(second)}[aria-selected="true"]`), 'Reopening retains the selected second tab')
     assert.ok(await addressIs(second.url), 'Reopening retains the selected page URL')
@@ -2613,13 +2645,6 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const layoutBeforeSearch = browserLayout
     const capturesBeforeSearch = browserOverlayCaptures.length
     const commandsBeforeSearch = browserCommands.length
-    const overlayFrame = `${panel} img.browser-overlay-frame`
-    const popupShowsFrame = popup => evaluate((popupSelector, frameSelector, src) => {
-      const image = document.querySelector(frameSelector)
-      return Boolean(document.querySelector(popupSelector)?.getClientRects().length &&
-        image?.clientWidth && image.clientHeight && image.checkVisibility() &&
-        image.src === src && image.complete && image.naturalWidth === 1 && image.naturalHeight === 1)
-    }, popup, overlayFrame, browserOverlayFrame)
 
     await click(selectors.search)
     await until(() => focusIs(selectors.searchInput), 'unified search opens above the conversation browser')
@@ -2645,16 +2670,126 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await cdp('Emulation.setEmulatedMedia', { features: [
       { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' },
     ] })
-    contents.send('browser:approval-request', {
-      id: 'fixture-browser-approval', kind: 'permission', scope: browserScope, sessionId: saved.id,
-      origin: browserOrigin, url: first.url, permission: 'notifications'
+    await pressKey('f', 'KeyF', 70, 2)
+    await until(() => focusIs(selectors.searchInput), 'conversation search opens from Ctrl+F')
+    await waitForFrame(selectors.searchDialog, 'Conversation search')
+    assertCapture(capturesBeforeSearch + 1, first, layoutBeforeSearch, 'Conversation search')
+    await pressEscape()
+    await waitForNative(selectors.searchDialog, layoutBeforeSearch, 'Conversation search dismissal')
+    assert.equal(browserOverlayCaptures.length, capturesBeforeSearch + 2, 'Each search opening captures exactly once')
+
+    const taskDialog = '.task-settings-dialog'
+    const taskTitle = `${taskDialog} input[aria-label="任务标题"]`
+    const checkTaskDialog = async (label, renameOnly, openDialog) => {
+      const originalLayout = browserLayout
+      const captureIndex = browserOverlayCaptures.length
+      await openDialog()
+      await waitForFrame(taskDialog, label)
+      if (renameOnly) await until(() => focusIs(taskTitle), `${label} focuses the task title`)
+      assert.ok(await findText(`${taskDialog} h2`, label), `${label} opens the shared task dialog`)
+      assert.equal(await visible(`${taskDialog}.rename-only`), renameOnly)
+      assertCapture(captureIndex, first, originalLayout, label)
+      assert.equal(await findText(`${taskDialog} summary`, '命令会话与子任务'), false)
+      if (!renameOnly) {
+        const confirmation = '.confirmation-dialog'
+        const worktreeRequests = () => requests.filter(({ method }) => method === 'worktree.create')
+        await click(`${taskDialog} button`, '创建隔离工作目录')
+        await waitForFrame(confirmation, 'Worktree creation confirmation')
+        assert.ok(await findText(`${confirmation} h2`, '确认创建隔离工作目录'))
+        assert.equal(worktreeRequests().length, 0, 'Opening confirmation does not create a worktree')
+        await click(`${confirmation} button`, '取消')
+        await until(async () => !await visible(confirmation), 'Cancelling dismisses worktree confirmation')
+        assert.equal(worktreeRequests().length, 0, 'Cancelling does not create a worktree')
+        assert.ok(nativeHidden() && await popupShowsFrame(taskDialog), 'Task settings keeps the frame after cancellation')
+        await click(`${taskDialog} button`, '创建隔离工作目录')
+        await until(() => visible(confirmation), 'Worktree confirmation opens again')
+        await click(`${confirmation} button`, '确认创建')
+        await until(() => worktreeRequests().length === 1, 'Confirming creates the worktree once')
+        await until(() => findText(`${taskDialog} small`, '正在使用独立工作目录'), 'Task settings shows the new worktree')
+        assert.ok(nativeHidden() && await popupShowsFrame(taskDialog), 'Task settings keeps the frame after creation')
+      }
+      await click(`${taskDialog} button[aria-label="关闭"]`)
+      await waitForNative(taskDialog, originalLayout, `${label} dismissal`)
+      assert.equal(browserOverlayCaptures.length, captureIndex + 1, `${label} captures exactly once`)
+    }
+    const openTaskSettings = async () => {
+      await click(more)
+      await until(menuReady, 'more actions is ready for task settings')
+      await click(browserMenuItem, '任务设置')
+    }
+    await checkTaskDialog('任务设置', false, openTaskSettings)
+    await checkTaskDialog('重命名任务', true, async () => {
+      const { x, y } = await controlPoint('.thread-row[aria-current="page"]', undefined, true)
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await cdp('Input.dispatchMouseEvent', { type, x, y, button: 'right', clickCount: 1 })
+      }
+      const item = '.context-menu [role="menuitem"]'
+      await until(() => evaluate(s => [...document.querySelectorAll(s)].some(el =>
+        el.checkVisibility({ visibilityProperty: true }) && el.textContent.trim() === '重命名…'), item), 'task context menu is positioned')
+      await click(item, '重命名…')
     })
+
+    const layoutBeforeFallback = browserLayout
+    const capturesBeforeFallback = browserOverlayCaptures.length
+    failBrowserOverlayCapture = true
+    try {
+      await openTaskSettings()
+      await until(async () => nativeHidden() && await evaluate((fallback, frame) => {
+        const node = document.querySelector(fallback)
+        return Boolean(node?.clientWidth && node.clientHeight &&
+          node.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && !document.querySelector(frame))
+      }, overlayFallback, overlayFrame), 'failed capture displays a visible fallback instead of a blank viewport')
+      await until(() => visible(taskDialog), 'task settings remains usable after capture fails')
+      assertCapture(capturesBeforeFallback, first, layoutBeforeFallback, 'Failed capture')
+      await click(`${taskDialog} button[aria-label="关闭"]`)
+      await waitForNative(taskDialog, layoutBeforeFallback, 'Fallback dismissal')
+      assert.equal(browserOverlayCaptures.length, capturesBeforeFallback + 1, 'Failed capture is not retried during the overlay')
+    } finally {
+      failBrowserOverlayCapture = false
+    }
+
     const approval = '.browser-approval-dialog'
-    await until(() => visible(approval), 'browser approval opens above its native view')
-    await until(() => browserOverlay && browserLayout?.visible === false, 'approval hides the native view')
-    await click(approval + ' button', '拒绝')
-    await until(() => browserDecisions.length === 1 && !browserOverlay && browserLayout?.visible, 'dismissed approval restores native view')
-    assert.equal(browserDecisions[0].approved, false)
+    const layoutBeforeApproval = browserLayout
+    const layoutsBeforeApproval = browserLayouts.length
+    const overlaysBeforeApproval = browserOverlays.length
+    const capturesBeforeApproval = browserOverlayCaptures.length
+    const approvalSource = await evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.width = canvas.height = 1
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = '#216d55'
+      ctx.fillRect(0, 0, 1, 1)
+      return canvas.toDataURL()
+    })
+    const approvalBase = { scope: browserScope, sessionId: saved.id, origin: browserOrigin }
+    // Real main has already hidden the view by the time it emits the approval request.
+    browserApprovalPreHidden = true
+    try {
+      contents.send('browser:approval-request', {
+        ...approvalBase, id: 'fixture-browser-approval', kind: 'permission', url: first.url, permission: 'notifications',
+        overlayPreview: { scope: browserScope, tabId: first.id, url: first.url, source: approvalSource },
+      })
+      await waitForFrame(approval, 'Pre-hidden permission approval', approvalSource)
+      contents.send('browser:approval-request', {
+        ...approvalBase, id: 'fixture-browser-download', kind: 'download',
+        url: `${browserOrigin}/report.txt`, filename: 'report.txt',
+      })
+      await until(() => visible(`${approval} .browser-approval-queue`), 'download queues behind the permission request')
+      await click(`${approval} button`, '拒绝')
+      await until(() => findText(`${approval} h2`, '会话浏览器请求下载文件'), 'queued download becomes the active approval')
+      await waitForFrame(approval, 'Queued download approval', approvalSource)
+      assert.ok(browserLayouts.slice(layoutsBeforeApproval).every(layout => layout?.visible === false) &&
+        browserOverlays.slice(overlaysBeforeApproval).every(Boolean), 'Approval handoff never restores the native view')
+      await click(`${approval} button`, '拒绝')
+      await waitForNative(approval, layoutBeforeApproval, 'Final approval dismissal')
+      assert.deepEqual(browserDecisions, [
+        { id: 'fixture-browser-approval', approved: false },
+        { id: 'fixture-browser-download', approved: false },
+      ])
+      assert.equal(browserOverlayCaptures.length, capturesBeforeApproval, 'The approval queue reuses the supplied frame without renderer capture')
+    } finally {
+      browserApprovalPreHidden = false
+    }
 
     await movePointer(collapse)
     const fineHover = await evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches)

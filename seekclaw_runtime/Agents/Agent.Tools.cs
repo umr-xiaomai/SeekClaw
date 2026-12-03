@@ -112,9 +112,48 @@ public sealed partial class Agent
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
         var arguments = parsedArguments.Obj;
-
-        if (RequiresApproval(mode, tool, arguments))
+        string? approvedWritePath = null;
+        if (mode.RequiresProcessIsolation())
         {
+            if (NeedsUnisolatedProcess(tool, arguments, workspace))
+            {
+                const string message = "Tool execution denied: this approval mode requires process isolation, which this runtime does not provide.";
+                events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
+                return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
+            }
+
+            if (tool is WriteFileTool or EditFileTool)
+            {
+                if (TextArgument(arguments, "path") is not { } path || string.IsNullOrWhiteSpace(path))
+                {
+                    const string message = "path is required.";
+                    events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
+                    return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
+                }
+                try
+                {
+                    if (mode == AgentMode.Manual || !IsWorkspacePath(workspace.WorkingDirectory, path))
+                        approvedWritePath = WorkspacePathGuard.ResolveUnrestricted(workspace.WorkingDirectory, path);
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+                {
+                    events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, ex.Message, TimeSpan.Zero));
+                    return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, ex.Message, false), false);
+                }
+            }
+        }
+
+        if (RequiresApproval(mode, tool, arguments, approvedWritePath))
+        {
+            var approvalArgumentsJson = effectiveArgumentsJson;
+            if (approvedWritePath is not null)
+            {
+                var approvalArguments = new JsonObject { ["path"] = approvedWritePath };
+                foreach (var (key, value) in arguments)
+                    if (key != "path") approvalArguments[key] = value?.DeepClone();
+                approvalArgumentsJson = approvalArguments.ToJsonString();
+            }
+
             ToolApprovalDecision decision;
             try
             {
@@ -127,12 +166,15 @@ public sealed partial class Agent
                         turnRequestId,
                         call.Id,
                         tool.Name,
-                        effectiveArgumentsJson,
-                        argsSummary,
+                        approvalArgumentsJson,
+                        approvedWritePath ?? argsSummary,
                         mode,
                         tool.Mutating,
-                        tool.RequiresNetwork,
-                        tool.Name.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
+                        tool.RequiresNetwork || tool is Mcp.McpToolSearchTool,
+                        tool.Name.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase))
+                    {
+                        SingleUse = approvedWritePath is not null || tool.RequiresNetwork || tool is Mcp.McpToolSearchTool,
+                    }, ct).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -180,6 +222,7 @@ public sealed partial class Agent
             InvokedModel = model,
             ReasoningSelection = reasoningSelection,
             ApprovalGate = approvalGate,
+            ApprovedWritePath = approvedWritePath,
         };
 
         var stopwatch = Stopwatch.StartNew();
@@ -229,26 +272,43 @@ public sealed partial class Agent
             && (disabled.Contains(BashTool.LegacyName, StringComparer.OrdinalIgnoreCase)
                 || disabled.Contains(BashTool.PowerShellName, StringComparer.OrdinalIgnoreCase)));
 
-    private static bool RequiresApproval(AgentMode mode, ITool tool, JsonObject arguments)
+    private static bool NeedsUnisolatedProcess(ITool tool, JsonObject arguments, WorkspaceInfo workspace) => tool switch
     {
-        if (mode is not (AgentMode.Manual or AgentMode.Guardrail)) return false;
-        if (tool is WriteStdinTool && WriteStdinTool.IsPoll(arguments)) return false;
+        BashTool or ExecCommandTool => true,
+        WriteStdinTool => !WriteStdinTool.IsPoll(arguments),
+        CommandSessionTool => TextArgument(arguments, "action") is "start" or "write",
+        Mcp.McpToolAdapter adapter => !adapter.RequiresNetwork,
+        ReadFileTool or WriteFileTool or EditFileTool or ListDirTool or GlobTool or GrepTool => workspace.IsSsh,
+        Scheduling.ScheduleTool => TextArgument(arguments, "action") is "upsert" or "resume",
+        _ => false,
+    };
 
-        if (tool.Mutating
-            || tool.RequiresNetwork
-            || tool.Name.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase))
+    private static bool RequiresApproval(AgentMode mode, ITool tool, JsonObject arguments, string? approvedWritePath)
+    {
+        if (!mode.RequiresProcessIsolation()) return false;
+        if (tool is WriteFileTool or EditFileTool) return approvedWritePath is not null;
+        if (tool is WriteStdinTool or CommandSessionTool) return false;
+        if (tool is Mcp.McpToolSearchTool)
+            return !string.IsNullOrWhiteSpace(TextArgument(arguments, "query"))
+                || !string.IsNullOrWhiteSpace(TextArgument(arguments, "server"));
+
+        return tool.Mutating || tool.RequiresNetwork
+            || tool.Name.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase)
+            || tool.Name is "invoke_subagent" or "subagent"
+            || (mode == AgentMode.Manual && tool.Name is ("capture_screen" or "computer_inspect"));
+    }
+
+    private static string? TextArgument(JsonObject arguments, string name) =>
+        arguments[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static bool IsWorkspacePath(string root, string path)
+    {
+        try
         {
+            WorkspacePathGuard.Resolve(root, path);
             return true;
         }
-
-        // These tools can trigger consequential external actions even though their direct
-        // file mutation flag is false: sub-agents may mutate with the parent's authority,
-        // and screen capture exposes desktop content.
-        return tool.Name.Equals("invoke_subagent", StringComparison.OrdinalIgnoreCase)
-               || tool.Name.Equals("subagent", StringComparison.OrdinalIgnoreCase)
-               || (mode == AgentMode.Manual
-                   && (tool.Name.Equals("capture_screen", StringComparison.OrdinalIgnoreCase)
-                       || tool.Name.Equals("computer_inspect", StringComparison.OrdinalIgnoreCase)));
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     // ---------------------------------------------------------------- misc

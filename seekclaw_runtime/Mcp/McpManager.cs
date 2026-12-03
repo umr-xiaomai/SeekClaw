@@ -226,7 +226,14 @@ public sealed class McpManager : IMcpManager
                 if (named.Count > 0) enabled = named;
             }
 
+            var mode = context.Mode;
             var errors = new JsonArray();
+            if (mode.RequiresProcessIsolation())
+            {
+                foreach (var pair in enabled.Where(pair => !IsRemote(pair.Value)))
+                    errors.Add((JsonNode)new JsonObject { ["server"] = pair.Key, ["error"] = "Local MCP execution requires a process sandbox in this approval mode." });
+                enabled.RemoveAll(pair => !IsRemote(pair.Value));
+            }
             var inspected = 0;
             foreach (var pair in enabled.Take(8))
             {
@@ -241,7 +248,6 @@ public sealed class McpManager : IMcpManager
                 catch (Exception ex) { errors.Add((JsonNode)new JsonObject { ["server"] = pair.Key, ["error"] = DescribeConnectionError(ex) }); }
             }
             RefreshRegistrations();
-            var mode = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
             var matches = _tools.All.OfType<McpToolAdapter>()
                 .Where(tool => enabled.Any(x => x.Key.Equals(tool.ServerName, StringComparison.OrdinalIgnoreCase)))
                 .Where(tool => !mode.IsReadOnly() || !tool.Mutating)
@@ -439,6 +445,8 @@ public sealed class McpToolAdapter : ITool
     public async Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
     {
         if (!IsLoaded(context.SessionId)) return ToolResult.Fail("MCP tool schema is not loaded for this turn. Use tool_search first.");
+        if (!RequiresNetwork && context.Mode.RequiresProcessIsolation())
+            return ToolResult.Fail("Local MCP execution requires a process sandbox in this approval mode.");
         if (RequiresNetwork && !context.NetworkEnabled) return ToolResult.Fail("Network access is disabled for this conversation.");
         try
         {

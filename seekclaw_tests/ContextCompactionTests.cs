@@ -231,6 +231,107 @@ public sealed class ContextCompactionTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentTurn_AfterCapacityShrink_CompactsWithProviderDefaultReasoning(bool manualLevelsIncludeNone)
+    {
+        var dir = TempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
+            var model = new ModelConfig
+            {
+                Id = "custom-reasoning-model",
+                ContextWindow = 1_000_000,
+                MaxOutput = 8_192,
+                CatalogCapabilities = new()
+                {
+                    Protocol = "openai",
+                    SupportedReasoningLevels = [ReasoningLevel.Low, ReasoningLevel.High],
+                    DefaultReasoningLevel = ReasoningLevel.Low,
+                },
+            };
+            if (manualLevelsIncludeNone)
+                model.Capabilities.SupportedReasoningLevels = [ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.High];
+            var provider = new ProviderConfig
+            {
+                Id = "custom-gateway",
+                Kind = "openai",
+                BaseUrl = "https://test.local/v1",
+                Models = [model],
+            };
+            var modelRef = $"{provider.Id}/{model.Id}";
+            store.Config.Providers = [provider];
+            store.Config.Provider = provider.Id;
+            store.Config.Model = model.Id;
+            store.Config.Routing.Fallback = [modelRef];
+            store.Config.ReasoningPreferences[modelRef] = ReasoningLevel.High;
+
+            var capture = new RecordingClientFactory();
+            var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+            await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+            {
+                services.AddSingleton<IConfigStore>(store);
+                services.AddSingleton(new SeekClawDatabase(Path.Combine(dir, "state.db")));
+                services.AddSingleton<ILlmClientFactory>(capture);
+                services.AddSingleton(new CircuitBreaker(store.Config.Routing.Retry));
+            });
+            var session = runtime.Sessions.Create(workspace);
+            var history = new string('x', 88_000);
+            for (var i = 0; i < 24; i++)
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"History {i}: {history}", images: null, startsTurn: true));
+                runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = $"Reply {i}" });
+            }
+
+            var first = await runtime.Agent.RunTurnAsync(session, workspace, "continue at 1M", CancellationToken.None,
+                captureCrossSessionMemory: false, pinSessionModel: true);
+            Assert.Null(first.Error);
+            var original = Assert.Single(capture.Requests);
+            Assert.Null(original.Purpose);
+            Assert.Equal(1_000_000, original.Model.EffectiveContextWindow);
+            Assert.Equal("high", OpenAiCompatibleClient.BuildBody(original)["reasoning_effort"]?.GetValue<string>());
+            Assert.Null(session.ContextCheckpoint);
+
+            var api = new DaemonAdminApi(runtime, workspace, new FileLockCoordinator());
+            api.UpdateModel(new JsonObject { ["provider"] = provider.Id, ["id"] = model.Id, ["contextWindow"] = 512_000 });
+            Assert.Single(capture.Requests);
+
+            var smallSession = runtime.Sessions.Create(workspace);
+            var small = await runtime.Agent.RunTurnAsync(smallSession, workspace, "new conversation", CancellationToken.None,
+                captureCrossSessionMemory: false);
+            Assert.Null(small.Error);
+            var smallRequest = Assert.Single(capture.Requests.Skip(1));
+            Assert.Null(smallRequest.Purpose);
+            Assert.Equal(512_000, smallRequest.Model.EffectiveContextWindow);
+
+            var next = await runtime.Agent.RunTurnAsync(session, workspace, "continue at 512K", CancellationToken.None,
+                captureCrossSessionMemory: false, pinSessionModel: true);
+            Assert.Null(next.Error);
+            Assert.Collection(capture.Requests.Skip(2), summary =>
+            {
+                Assert.Equal("compaction", summary.Purpose);
+                Assert.Equal(512_000, summary.Model.EffectiveContextWindow);
+                Assert.Equal(ReasoningLevel.Auto, summary.ReasoningLevel);
+                Assert.False(OpenAiCompatibleClient.BuildBody(summary).ContainsKey("reasoning_effort"));
+            }, main =>
+            {
+                Assert.Null(main.Purpose);
+                Assert.Equal("high", OpenAiCompatibleClient.BuildBody(main)["reasoning_effort"]?.GetValue<string>());
+                Assert.StartsWith(">>> [Context compaction]", main.Messages[0].Text);
+                Assert.Equal("continue at 512K", main.Messages[^1].Text);
+            });
+            Assert.NotNull(session.ContextCheckpoint);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
     [Fact]
     public async Task AgentTurn_RejectsOversizedCurrentToolResultWithoutSummarizingIt()
     {

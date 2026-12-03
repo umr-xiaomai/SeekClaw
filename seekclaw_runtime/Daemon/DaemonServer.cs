@@ -1732,6 +1732,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 ["mutating"] = request.Mutating,
                 ["requiresNetwork"] = request.RequiresNetwork,
                 ["isMcp"] = request.IsMcp,
+                ["singleUse"] = request.SingleUse,
                 ["requestId"] = turnId,
                 ["background"] = background,
                 ["childSessionId"] = background ? request.SessionId : null,

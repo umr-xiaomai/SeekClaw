@@ -1,4 +1,5 @@
 using SeekClaw.Runtime.Configuration;
+using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Mcp;
 using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
@@ -115,7 +116,9 @@ public sealed partial class Agent
         return available.Where(tool => tool switch
             {
                 Browser.BrowserTool browser => !string.IsNullOrWhiteSpace(sessionId) && browser.IsAvailable,
-                McpToolAdapter adapter => adapter.IsLoaded(sessionId),
+                Execution.ExecCommandTool or Tools.Builtin.BashTool => !mode.RequiresProcessIsolation(),
+                McpToolAdapter adapter => adapter.IsLoaded(sessionId)
+                    && (!mode.RequiresProcessIsolation() || adapter.RequiresNetwork),
                 McpToolSearchTool search => search.IsAvailable(workspace, networkEnabled),
                 _ => true,
             })

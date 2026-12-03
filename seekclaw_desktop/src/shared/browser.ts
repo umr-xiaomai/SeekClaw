@@ -33,6 +33,13 @@ export interface BrowserCommand {
   filename?: string
 }
 
+export interface BrowserOverlayPreview {
+  scope: string
+  tabId: string
+  url: string
+  source: string
+}
+
 export interface BrowserApprovalRequest {
   id: string
   kind: 'permission' | 'download'
@@ -47,6 +54,7 @@ export interface BrowserApprovalRequest {
   savePath?: string
   reason?: string
   allowRememberSession?: boolean
+  overlayPreview?: BrowserOverlayPreview
 }
 
 export interface BrowserApprovalDecision {

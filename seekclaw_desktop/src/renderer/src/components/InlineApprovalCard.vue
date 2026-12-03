@@ -238,7 +238,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleWindowKeydown)
         <div class="inline-approval-actions-right">
           <button
             type="button"
-            v-if="!approval.acp"
+            v-if="!approval.acp && !approval.singleUse"
             class="inline-approval-btn secondary"
             :title="ruleDescriptor.buttonLabel"
             @click="allowSession"

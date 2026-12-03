@@ -46,7 +46,7 @@ public sealed class CommandLoopGuardTests
             using var subscription = runtime.Events.Subscribe();
             var result = await runtime.Agent.RunTurnAsync(session, workspace, "Manage the fixture connection", CancellationToken.None);
 
-            Assert.Equal(["start", "shell", "retry"], approvedCalls);
+            Assert.Empty(approvedCalls);
             Assert.Equal(3, client.RequestCount);
             Assert.Contains("同一 SSH 主机", result.Error);
             Assert.Equal(result.Error, result.Text);
@@ -93,17 +93,10 @@ public sealed class CommandLoopGuardTests
             }.ToJsonString());
             var replay = Call("replay", "command_session", ("session_id", id), ("action", "write"), ("text", "one line\r\n"));
             var client = new ScriptedClient([send, replay]);
-            await using var runtime = Runtime(workspace, client, sessions, commands);
-            var approvedCalls = new List<string>();
-            runtime.Approvals.SetHandler((request, _) =>
-            {
-                approvedCalls.Add(request.CallId);
-                return ValueTask.FromResult(ToolApprovalDecision.Allow);
-            });
+            await using var runtime = Runtime(workspace, client, sessions, commands, mode: "full");
 
             var result = await runtime.Agent.RunTurnAsync(session, workspace, "Send one line to the fixture", token);
             Assert.Null(result.Error);
-            Assert.Equal(["send"], approvedCalls);
             Assert.Contains("received", session.Messages.Single(message => message.ToolCallId == "send").Text);
             Assert.Contains("already sent", session.Messages.Single(message => message.ToolCallId == "replay").Text);
             Assert.Equal(["one line"], await File.ReadAllLinesAsync(Path.Combine(root.FullName, "received.txt"), token));
@@ -295,7 +288,7 @@ public sealed class CommandLoopGuardTests
     }
 
     private static SeekClawRuntime Runtime(WorkspaceInfo workspace, ILlmClientFactory client, ISessionStore sessions,
-        CommandSessionManager? commands = null)
+        CommandSessionManager? commands = null, string mode = "guardrail")
     {
         var root = workspace.Root;
         var config = new ConfigStore(Path.Combine(root, "config.json"), Path.Combine(root, "state.json"));
@@ -306,7 +299,7 @@ public sealed class CommandLoopGuardTests
         }];
         config.Config.Provider = "test";
         config.Config.Model = "model";
-        config.Config.Agent.Mode = "guardrail";
+        config.Config.Agent.Mode = mode;
         config.Config.Agent.AutoVerify = false;
         config.Config.Routing.DeepSeekOptimizationEnabled = false;
         var database = new SeekClawDatabase(Path.Combine(root, "data.db"));

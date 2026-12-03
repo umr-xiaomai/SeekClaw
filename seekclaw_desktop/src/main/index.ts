@@ -42,7 +42,7 @@ const desktopPaths = configureDesktopPaths(app)
 const daemon = new DaemonClient(desktopPaths.daemonEndpoint)
 const browserConversationActivity = new BrowserConversationActivity()
 const pendingApprovals = new PendingApprovalCache()
-const pendingBrowserApprovals = new Map<string, (decision: BrowserApprovalDecision) => void>()
+const pendingBrowserApprovals = new Map<string, { finish: (decision: BrowserApprovalDecision) => void; sent: boolean }>()
 let mainWindow: BrowserWindow | null = null
 let conversationBrowser: ConversationBrowser | null = null
 let browserAttachment: Promise<void> | null = null
@@ -404,32 +404,45 @@ function createWindow(): void {
     }
   })
 
+  const targetWindow = mainWindow
+  let approvalCapture: ReturnType<ConversationBrowser['captureApprovalOverlay']> | undefined
   conversationBrowser = new ConversationBrowser(
-    mainWindow,
+    targetWindow,
     state => {
       mainWindow?.webContents.send('browser:changed', state)
       lanWebServer.broadcastBrowserState(state)
     },
     (req: BrowserApprovalRequest) => {
-      const targetWindow = mainWindow
-      if (!targetWindow || targetWindow.isDestroyed()) {
-        return Promise.resolve({ id: req.id, approved: false })
-      }
-      conversationBrowser?.setApprovalVisible(true)
-      return new Promise<BrowserApprovalDecision>((resolve) => {
-        const timer = setTimeout(() => {
-          finish({ id: req.id, approved: false })
-        }, 120_000)
+      const browser = conversationBrowser
+      const denied = { id: req.id, approved: false }
+      const canNotify = () => !isQuitting && mainWindow === targetWindow && !targetWindow.isDestroyed() &&
+        !targetWindow.webContents.isDestroyed()
+      if (!browser || !canNotify() || pendingBrowserApprovals.has(req.id)) return Promise.resolve(denied)
+
+      return new Promise<BrowserApprovalDecision>(resolve => {
         const finish = (decision: BrowserApprovalDecision) => {
           clearTimeout(timer)
           pendingBrowserApprovals.delete(req.id)
-          if (pendingBrowserApprovals.size === 0) {
-            conversationBrowser?.setApprovalVisible(false)
-          }
           resolve(decision)
+          if (pendingBrowserApprovals.size === 0) {
+            approvalCapture = undefined
+            browser.setApprovalVisible(false)
+          }
         }
-        pendingBrowserApprovals.set(req.id, finish)
-        targetWindow.webContents.send('browser:approval-request', req)
+        const timer = setTimeout(() => finish(denied), 120_000)
+        const pending = { finish, sent: false }
+        pendingBrowserApprovals.set(req.id, pending)
+        approvalCapture ??= browser.captureApprovalOverlay().catch(() => null)
+        void approvalCapture.then(capture => {
+          if (pendingBrowserApprovals.get(req.id) !== pending) return
+          if (!canNotify()) return finish(denied)
+          const overlayPreview = capture?.isCurrent() ? capture.preview : undefined
+          browser.setApprovalVisible(true)
+          targetWindow.webContents.send('browser:approval-request', { ...req, overlayPreview })
+          pending.sent = true
+        }).catch(() => {
+          if (pendingBrowserApprovals.get(req.id) === pending) finish(denied)
+        })
       })
     },
     {
@@ -448,7 +461,7 @@ function createWindow(): void {
     }
   })
   mainWindow.on('closed', () => {
-    for (const [id, finish] of [...pendingBrowserApprovals.entries()]) {
+    for (const [id, { finish }] of pendingBrowserApprovals) {
       finish({ id, approved: false })
     }
     pendingBrowserApprovals.clear()
@@ -745,11 +758,12 @@ function registerIpc(): void {
   ipcMain.handle('browser:overlay', (event, visible: boolean) => browserFor(event).setModalVisible(!!visible))
   ipcMain.handle('browser:capture-overlay-frame', (event, scope: string, tabId: string) =>
     browserFor(event).captureOverlayFrame(scope, tabId))
-  ipcMain.handle('browser:approval-decide', (_event, decision: BrowserApprovalDecision) => {
-    if (!decision || typeof decision.id !== 'string') return
-    const finish = pendingBrowserApprovals.get(decision.id)
-    if (finish) {
-      finish({ id: decision.id, approved: Boolean(decision.approved), rememberSession: Boolean(decision.rememberSession) })
+  ipcMain.handle('browser:approval-decide', (event, decision: BrowserApprovalDecision) => {
+    browserFor(event)
+    if (isQuitting || !decision || typeof decision.id !== 'string' || typeof decision.approved !== 'boolean') return
+    const pending = pendingBrowserApprovals.get(decision.id)
+    if (pending?.sent) {
+      pending.finish({ id: decision.id, approved: decision.approved, rememberSession: decision.rememberSession === true })
     }
   })
 

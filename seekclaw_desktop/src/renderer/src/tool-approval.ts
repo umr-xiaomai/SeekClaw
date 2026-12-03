@@ -12,6 +12,7 @@ export interface PendingToolApproval {
   mutating?: boolean
   requiresNetwork?: boolean
   isMcp?: boolean
+  singleUse?: boolean
   background?: boolean
   childSessionId?: string
   createdAt: number
@@ -120,9 +121,9 @@ export function describeSessionApprovalRule(
 
 export function matchesSessionApprovalRule(
   rules: ReadonlySet<string> | undefined,
-  request: Pick<PendingToolApproval, 'toolName' | 'summary' | 'argumentsText'>
+  request: Pick<PendingToolApproval, 'toolName' | 'summary' | 'argumentsText' | 'singleUse'>
 ): boolean {
-  if (!rules || rules.size === 0) return false
+  if (request.singleUse || !rules || rules.size === 0) return false
   const descriptor = describeSessionApprovalRule(request)
   return rules.has(descriptor.signature)
 }

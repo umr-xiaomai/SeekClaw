@@ -313,7 +313,9 @@ public sealed partial class Agent
             System = instruction,
             MaxTokens = maxOutput,
             EnableThinking = false,
-            ReasoningLevel = ReasoningLevel.None,
+            ReasoningLevel = ModelCapabilityResolver.IsAnthropic(request.Provider)
+                || ReasoningLevelAdapter.IsDeepSeek(request.Provider, request.Model)
+                ? ReasoningLevel.None : ReasoningLevel.Auto,
             OptimizeDeepSeek = request.OptimizeDeepSeek,
             Purpose = "compaction",
         };

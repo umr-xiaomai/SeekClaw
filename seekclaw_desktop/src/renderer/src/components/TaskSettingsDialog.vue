@@ -3,7 +3,6 @@ import { Archive, FolderOpen, RotateCcw, Save, X } from '@lucide/vue'
 import { nextTick, onMounted, ref, watch } from 'vue'
 import type { ProjectItem, ThreadItem } from '../types'
 import AppOverlay from './AppOverlay.vue'
-import TaskActivityPanel from './TaskActivityPanel.vue'
 
 const props = withDefaults(defineProps<{
   open: boolean
@@ -111,7 +110,6 @@ function handleDialogKeydown(event: KeyboardEvent): void {
           </template>
           <small v-if="worktreeError" role="alert">{{ worktreeError }}</small>
         </div>
-        <TaskActivityPanel v-if="thread.sessionId" :key="thread.sessionId" :session-id="thread.sessionId" :workspace="project?.path" />
         </template>
       </div>
 

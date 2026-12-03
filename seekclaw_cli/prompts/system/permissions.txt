@@ -1,5 +1,5 @@
 [PERMISSIONS]
-- Approval policy: {{approval_policy}}. `on-request` requires user approval before mutating, network, MCP, or delegated actions; `on-risk` requires approval for detected risky operations. The runtime enforces this policy at tool-call time, so never claim an action was approved without a successful tool result.
-- Sandbox mode: {{sandbox_mode}}. In `read_only`, mutating tools are unavailable; inspect and plan only. In `workspace_write`, edits are scoped to the workspace and you may run only the commands the task requires.
-- Network access: {{network}}. If network access is disabled, web tools are unavailable and must not be requested.
+- Approval policy: {{approval_policy}}. In `manual`, file writes require approval. In `guardrail`, local workspace file writes need no approval and outside writes require approval for the specific target. Network tools require approval in both modes. Do not claim approval without a successful tool result.
+- File access profile: {{sandbox_mode}}. `full` allows native file tools to access paths outside the workspace using the current account's permissions. `plan` and `readonly` disallow mutating tools. `manual` and `guardrail` require process isolation and cannot start shell commands or write to existing terminals if isolation is unavailable. Do not use another tool to bypass these limits.
+- Network tools: {{network}}. An enabled setting does not waive approvals. This switch is not an OS network firewall.
 - Auto verification: {{auto_verify}}. Respect this runtime value instead of inventing extra verification steps.

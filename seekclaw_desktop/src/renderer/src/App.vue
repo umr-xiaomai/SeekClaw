@@ -519,10 +519,7 @@ const conversationLoadError = ref('')
 const conversationQuery = ref('')
 const searchHitId = ref('')
 const searchDialog = ref<InstanceType<typeof WorkspaceSearchDialog> | null>(null)
-const browserPanel = ref<InstanceType<typeof ConversationBrowserPanel> | null>(null)
 const searchOpen = ref(false)
-let pendingSearchOpen: AbortController | undefined
-// Keep the native browser view below the overlay until its exit transition finishes.
 const searchOverlayOpen = ref(false)
 const searchScope = ref<SearchScope>('global')
 const searchQuery = ref('')
@@ -1920,33 +1917,22 @@ const conversationHits = computed(() => searchMessages(conversationTurns.value, 
 const searchHitIndex = computed(() => conversationHits.value.findIndex(result => result.id === searchHitId.value))
 const selectedSearchHitId = computed(() => searchQuery.value.trim() === conversationQuery.value ? searchHitId.value : '')
 
-async function openSearch(scope: SearchScope, trigger?: HTMLElement): Promise<void> {
+function openSearch(scope: SearchScope, trigger?: HTMLElement): void {
   if (searchOpen.value) {
     searchScope.value = scope
     searchDialog.value?.focusInput()
     return
   }
-  if (pendingSearchOpen) return
   searchReturnFocus = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   searchSelection = null
   searchQuery.value = scope === 'conversation' ? conversationQuery.value : ''
   searchScope.value = scope
-  const panel = browserPanel.value
-  if (panel) {
-    const pending = new AbortController()
-    pendingSearchOpen = pending
-    const showFrame = await panel.prepareOverlayFrame(pending.signal)
-    if (pendingSearchOpen !== pending) return
-    pendingSearchOpen = undefined
-    if (activePage.value !== 'main' || document.querySelector('dialog[open], [aria-modal="true"]')) return
-    showFrame?.()
-  }
   searchOverlayOpen.value = true
   searchOpen.value = true
 }
 
 function openGlobalSearch(event: MouseEvent): void {
-  void openSearch('global', event.currentTarget as HTMLElement)
+  openSearch('global', event.currentTarget as HTMLElement)
 }
 
 function handleSearchShortcut(event: KeyboardEvent): void {
@@ -1954,12 +1940,10 @@ function handleSearchShortcut(event: KeyboardEvent): void {
     || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f' || activePage.value !== 'main'
     || (!searchOpen.value && document.querySelector('dialog[open], [aria-modal="true"]'))) return
   event.preventDefault()
-  void openSearch(canSearchConversation.value ? 'conversation' : 'global')
+  openSearch(canSearchConversation.value ? 'conversation' : 'global')
 }
 
 function closeSearch(): void {
-  pendingSearchOpen?.abort()
-  pendingSearchOpen = undefined
   searchOpen.value = false
 }
 
@@ -2437,7 +2421,7 @@ async function resolveToolApproval(payload: {
 
   await submitApprovalDecision(payload.approvalId, payload.approved, payload.reason)
 
-  if (payload.approved && payload.rememberSession && target && !target.acp) {
+  if (payload.approved && payload.rememberSession && target && !target.acp && !target.singleUse) {
     let rules = sessionApprovalRules.get(target.threadId)
     if (!rules) {
       rules = new Set<string>()
@@ -2490,6 +2474,7 @@ async function handleApprovalRequest(event: DaemonMessage): Promise<void> {
     mutating: event.details?.mutating === true,
     requiresNetwork: event.details?.requiresNetwork === true,
     isMcp: event.details?.isMcp === true,
+    singleUse: event.details?.singleUse === true,
     background: event.details?.background === true,
     childSessionId: typeof event.details?.childSessionId === 'string' ? event.details.childSessionId : undefined,
     createdAt: Date.now()
@@ -2894,6 +2879,14 @@ async function manageTaskWorktree(action: 'create' | 'archive' | 'restore', base
   worktreeBusy.value = true
   worktreeError.value = ''
   try {
+    if (action === 'create') {
+      if (!baseRef.trim() || thread.worktree || !await confirmAction({
+        title: '确认创建隔离工作目录',
+        message: `为任务「${thread.title}」从 Git 引用「${baseRef}」创建隔离工作目录？此任务后续将在新目录中执行，项目中的未提交改动不会复制。`,
+        confirmLabel: '确认创建'
+      })) return
+      if (settingsThread.value !== thread || settingsProject.value !== project || thread.running || thread.worktree) return
+    }
     const scope = sessionScope(thread, project)
     if (!await prepareDraftSession(thread, scope)) return
     await window.seekclaw.daemon.request(`worktree.${action}`, { ...scope, sessionId: thread.sessionId, baseRef }, { timeoutMs: 150_000 })
@@ -3776,8 +3769,8 @@ watch(theme, applyTheme)
   <div class="app-shell" :class="{ 'app-shell--standalone': activePage !== 'main', 'app-shell--dock-open': Boolean(activeRightPanelMeta) }">
     <AppTitleBar :compact-navigation="activePage !== 'main' || !effectiveSidebarOpen"
       :current-page="titleBarPage" :project-path="globalTaskActive ? undefined : activeProject?.path"
-      :zoom-factor="zoomFactor" :prepare-browser-frame="signal => browserPanel?.prepareOverlayFrame(signal)"
-      @change-zoom-factor="applyZoomFactor" @open-chat="closePage" @open-archived="openSettings('archived')" @open-scheduled-tasks="openSettings('scheduled')"
+      :zoom-factor="zoomFactor" @change-zoom-factor="applyZoomFactor"
+      @open-chat="closePage" @open-archived="openSettings('archived')" @open-scheduled-tasks="openSettings('scheduled')"
       @open-customization="openSettings('customization')"
       @toggle-sidebar="handleToggleSidebar" @new-task="newTask(selectedProjectId || undefined)"
       @open-workspace="openWorkspace" @show-project="showActiveProject" @open-settings="openSettings('general')"
@@ -4136,8 +4129,8 @@ watch(theme, applyTheme)
             @open-diff-preview="openDiffPreview"
           />
         </Transition>
-        <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope" ref="browserPanel"
-          :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat" :search-overlay-open="searchOverlayOpen"
+        <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
+          :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat" :approval="activeBrowserApproval"
           :conversation-running="busy" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="panelResize.browser"
           @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
           <template #leading>

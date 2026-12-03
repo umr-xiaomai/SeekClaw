@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import TaskSettingsDialog from './TaskSettingsDialog.vue'
 import type { ThreadItem } from '../types'
 
-const thread: ThreadItem = { id: 'task', title: '当前任务标题', messages: [], updatedAt: 0 }
+const thread: ThreadItem = { id: 'task', sessionId: 'saved-task', title: '当前任务标题', messages: [], updatedAt: 0 }
 
 function render(renameOnly: boolean): Promise<string> {
   return renderToString(createSSRApp({ render: () => h(TaskSettingsDialog, {
@@ -29,5 +29,6 @@ describe('task title editing', () => {
 
     for (const label of ['任务设置', '工作目录', 'Git worktree', '归档', '保存标题']) expect(html).toContain(label)
     expect(html).not.toContain('删除')
+    expect(html).not.toContain('命令会话与子任务')
   })
 })

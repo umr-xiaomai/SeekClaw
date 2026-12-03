@@ -17,13 +17,13 @@ public enum AgentMode
     /// <summary>Fully autonomous mode (all tools enabled, maximum repair attempts).</summary>
     Auto = 3,
 
-    /// <summary>Manual approval mode (asks confirmation for external file edits, commands, or network).</summary>
+    /// <summary>Read-only by default; supported changes and network tools require approval.</summary>
     Manual = 4,
 
-    /// <summary>Guardrail approval mode (auto approves safe actions, prompts on detected risk operations).</summary>
+    /// <summary>Workspace file edits are allowed; external writes and network tools require approval.</summary>
     Guardrail = 5,
 
-    /// <summary>Full access mode (unrestricted access to files, tools, and commands without approval pauses).</summary>
+    /// <summary>No approval or workspace path restriction for native file tools and commands.</summary>
     Full = 6,
 }
 
@@ -69,4 +69,5 @@ public static class AgentModeExtensions
 
     public static bool IsFullAccess(this AgentMode mode) => mode is AgentMode.Full or AgentMode.Auto;
     public static bool IsReadOnly(this AgentMode mode) => mode is AgentMode.Plan or AgentMode.ReadOnly;
+    internal static bool RequiresProcessIsolation(this AgentMode mode) => mode is AgentMode.Manual or AgentMode.Guardrail;
 }

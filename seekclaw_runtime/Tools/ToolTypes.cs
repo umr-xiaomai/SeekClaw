@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Presentation;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Coordination;
@@ -39,10 +40,24 @@ public sealed class ToolContext
     public ReasoningLevel ReasoningSelection { get; init; } = ReasoningLevel.Auto;
     /// <summary>Approval gate inherited by nested tool executions and sub-agents.</summary>
     public IToolApprovalGate? ApprovalGate { get; init; }
+    internal string? ApprovedWritePath { get; init; }
+    internal AgentMode Mode => AgentModeExtensions.Parse(Workspace.Config?.Mode ?? Agent.Mode);
 
-    public string ResolvePath(string path)
+    public string ResolvePath(string path) => Mode == AgentMode.Full
+        ? WorkspacePathGuard.ResolveUnrestricted(Workspace.WorkingDirectory, path)
+        : WorkspacePathGuard.Resolve(Workspace.WorkingDirectory, path);
+
+    internal string ResolveWritePath(string path, string? expectedPath = null)
     {
-        return WorkspacePathGuard.Resolve(Workspace.WorkingDirectory, path);
+        if (Mode.IsReadOnly()) throw new UnauthorizedAccessException("File writes are disabled in read-only mode.");
+        var target = Mode == AgentMode.Manual || ApprovedWritePath is not null
+            ? WorkspacePathGuard.ResolveUnrestricted(Workspace.WorkingDirectory, path)
+            : ResolvePath(path);
+        if ((Mode == AgentMode.Manual || ApprovedWritePath is not null) && !string.Equals(ApprovedWritePath, target, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("This file write does not have approval for its current target.");
+        if (expectedPath is not null && !string.Equals(expectedPath, target, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("The file write target changed while waiting for its lock.");
+        return target;
     }
 
     public string Truncate(string text, string label = "output")
@@ -62,37 +77,41 @@ internal static class WorkspacePathGuard
 {
     public static string Resolve(string workspaceRoot, string path)
     {
+        var root = Path.GetFullPath(workspaceRoot);
+        var target = NormalizePath(root, path);
+        EnsureWithin(root, target);
+        var physicalRoot = ResolveUnrestricted(root, ".");
+        return ResolvePhysicalTarget(root, physicalRoot, target, physicalRoot);
+    }
+
+    internal static string ResolveUnrestricted(string workspaceRoot, string path)
+    {
+        var target = NormalizePath(Path.GetFullPath(workspaceRoot), path);
+        var volume = Path.GetPathRoot(target)!;
+        return ResolvePhysicalTarget(volume, volume, target);
+    }
+
+    private static string NormalizePath(string workspaceRoot, string path)
+    {
         if (string.IsNullOrWhiteSpace(path))
             throw new ArgumentException("path is required.", nameof(path));
         if (OperatingSystem.IsWindows()
             && path.Length >= 2
             && char.IsAsciiLetter(path[0])
             && path[1] == ':'
-            && (path.Length == 2 || (path[2] != '\\' && path[2] != '/')))
+            && !Path.IsPathFullyQualified(path))
         {
             throw new UnauthorizedAccessException(
                 $"Path '{path}' uses a drive-relative reference outside the workspace root '{workspaceRoot}'.");
         }
-
-        var root = Path.GetFullPath(workspaceRoot);
-        var target = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
-        EnsureWithin(root, target);
-
-        var physicalRoot = ResolveExistingTarget(root);
-        var physicalTarget = ResolvePhysicalTarget(root, physicalRoot, target);
-        EnsureWithin(physicalRoot, physicalTarget);
-        return physicalTarget;
+        var target = Path.GetFullPath(path, workspaceRoot);
+        if (OperatingSystem.IsWindows()
+            && (target.StartsWith(@"\\?\", StringComparison.Ordinal) || target.StartsWith(@"\\.\", StringComparison.Ordinal)))
+            throw new UnauthorizedAccessException("Windows device paths are not supported by file tools.");
+        return target;
     }
 
-    private static string ResolveExistingTarget(string path)
-    {
-        var info = Directory.Exists(path) ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
-        if (!info.Exists) return Path.GetFullPath(path);
-        var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
-        return Path.GetFullPath(resolved?.FullName ?? info.FullName);
-    }
-
-    private static string ResolvePhysicalTarget(string lexicalRoot, string physicalRoot, string target)
+    private static string ResolvePhysicalTarget(string lexicalRoot, string physicalRoot, string target, string? boundary = null)
     {
         var relative = Path.GetRelativePath(lexicalRoot, target);
         if (relative == ".") return physicalRoot;
@@ -103,6 +122,7 @@ internal static class WorkspacePathGuard
                      StringSplitOptions.RemoveEmptyEntries))
         {
             current = Path.Combine(current, segment);
+            if (boundary is not null) EnsureWithin(boundary, current);
             FileSystemInfo? info = Directory.Exists(current)
                 ? new DirectoryInfo(current)
                 : File.Exists(current) ? new FileInfo(current) : null;
@@ -122,7 +142,10 @@ internal static class WorkspacePathGuard
 
             var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
             if (resolved is not null)
+            {
                 current = Path.GetFullPath(resolved.FullName);
+                if (boundary is not null) EnsureWithin(boundary, current);
+            }
         }
 
         return Path.GetFullPath(current);

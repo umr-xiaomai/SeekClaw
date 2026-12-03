@@ -75,6 +75,8 @@ public sealed class SubAgentRunner(
     {
         if (taskServices is null) throw new InvalidOperationException("Persistent sub-agent services are unavailable.");
         if (context.SubAgentDepth >= 1) throw new InvalidOperationException("Sub-agents cannot delegate further tasks.");
+        if (request.Isolated && context.Mode.RequiresProcessIsolation())
+            throw new InvalidOperationException("Creating a sub-agent worktree requires a process sandbox in this approval mode.");
         var definition = registry.Resolve(request.Role) ?? throw new ArgumentException("Unknown sub-agent role.");
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Task);
         var ultra = context.ReasoningSelection == ReasoningLevel.Ultra;
@@ -200,6 +202,10 @@ public sealed class SubAgentRunner(
             var currentModel = record["model"]?.GetValue<string>();
             route = ResolveRoute(context, modelOverride ?? currentModel, ultra);
             if (record["status"]?.GetValue<string>() != "running") break;
+            var runningMode = AgentModeExtensions.Parse(record["mode"]?.GetValue<string>());
+            if (context.Mode.RequiresProcessIsolation()
+                && (!runningMode.RequiresProcessIsolation() || context.Mode == AgentMode.Manual && runningMode == AgentMode.Guardrail))
+                throw new InvalidOperationException("This running sub-agent has broader permissions. Stop it before resuming it in the current approval mode.");
 
             // Guidance cannot change a live route. Finish its current work before starting a
             // re-routed continuation, including when Ultra requires pinning a previously unpinned child.
@@ -232,7 +238,8 @@ public sealed class SubAgentRunner(
             var limitedMode = mode.IsReadOnly() ? mode : current.IsReadOnly() ? current
                 : mode == AgentMode.Manual || current == AgentMode.Manual ? AgentMode.Manual
                 : mode == AgentMode.Guardrail || current == AgentMode.Guardrail ? AgentMode.Guardrail
-                : mode == AgentMode.Edit || current == AgentMode.Edit ? AgentMode.Edit : current;
+                : mode == AgentMode.Edit || current == AgentMode.Edit ? AgentMode.Edit
+                : mode == AgentMode.Auto || current == AgentMode.Auto ? AgentMode.Auto : current;
             var config = CloneConfig(context.Workspace.Config);
             config.Mode = limitedMode.ToModeString();
             var workspace = new WorkspaceInfo { Root = record["executionWorkspace"]?.GetValue<string>() ?? storedRoot,
@@ -404,7 +411,7 @@ public sealed class SubAgentRunner(
             var parentMode = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
             isolatedRuntime.ConfigStore.Config.Agent.Mode = def.AllowMutating
                 ? parentMode.ToModeString()
-                : "readonly";
+                : parentMode.RequiresProcessIsolation() ? "manual" : "readonly";
             isolatedRuntime.ConfigStore.Config.Agent.AutoVerify = false;
             // Workspace overrides must not replace the specialist prompt or raise its permission ceiling.
             var childConfig = CloneConfig(context.Workspace.Config);

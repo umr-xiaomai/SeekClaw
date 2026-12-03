@@ -171,11 +171,18 @@ public sealed class GrepTool(IPromptProvider prompts) : BuiltinTool(prompts)
         {
             ct.ThrowIfCancellationRequested();
             if (matcher is not null && !matcher.Match(searchRoot, file).HasMatches) continue;
-            if (FileWalker.IsProbablyBinary(file)) continue;
+            var readablePath = file;
+            try
+            {
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                    readablePath = context.ResolvePath(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            if (FileWalker.IsProbablyBinary(readablePath)) continue;
 
             var lineNumber = 0;
             IEnumerable<string> lines;
-            try { lines = File.ReadLines(file); }
+            try { lines = File.ReadLines(readablePath); }
             catch (IOException) { continue; }
 
             foreach (var line in lines)

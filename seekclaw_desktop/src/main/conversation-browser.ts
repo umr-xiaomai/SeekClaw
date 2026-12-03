@@ -8,6 +8,7 @@ import type {
   BrowserApprovalDecision,
   BrowserApprovalRequest,
   BrowserCommand,
+  BrowserOverlayPreview,
   BrowserPanelLayout,
   BrowserPresentation,
   ConversationBrowserState
@@ -105,6 +106,11 @@ interface RemoteViewer {
 
 export type BrowserApprovalHandler = (req: BrowserApprovalRequest) => Promise<BrowserApprovalDecision>
 
+interface OverlayCapture {
+  preview: BrowserOverlayPreview
+  isCurrent: () => boolean
+}
+
 const PAGE_INPUT_ACTIONS = new Set(['click', 'right_click', 'double_click', 'hover', 'drag', 'fill', 'type', 'select_option', 'press', 'scroll'])
 const POPUP_SOURCE_ACTIONS = new Set([...PAGE_INPUT_ACTIONS, 'open', 'navigate', 'back', 'forward', 'reload', 'evaluate'])
 
@@ -112,6 +118,8 @@ const MAX_LOG_ENTRIES = 200
 const MAX_DOWNLOAD_ENTRIES = 50
 const MAX_FAVICON_BYTES = 128 * 1024
 const MAX_EVALUATE_BYTES = 32 * 1024
+const OVERLAY_CAPTURE_MS = 180
+const OVERLAY_HANDOFF_MS = 300
 
 function pushCapped<T>(list: T[], entry: T, limit: number): void {
   list.push(entry)
@@ -379,6 +387,7 @@ export class ConversationBrowser {
   private layout: BrowserPanelLayout | null = null
   private modalVisible = false
   private approvalVisible = false
+  private overlayHandoff?: { tab: Tab; capture: Promise<OverlayCapture | null>; release: () => void }
   private disposed = false
 
   constructor(
@@ -635,44 +644,94 @@ export class ConversationBrowser {
   }
 
   setLayout(layout: BrowserPanelLayout | null): void {
+    this.overlayHandoff?.release()
     this.layout = layout
     this.applyLayout()
   }
 
   setModalVisible(visible: boolean): void {
+    this.overlayHandoff?.release()
     this.modalVisible = visible
     this.applyLayout()
   }
 
   setApprovalVisible(visible: boolean): void {
+    if (this.approvalVisible === visible) return
     this.approvalVisible = visible
+    if (visible) this.overlayHandoff?.release()
     this.applyLayout()
   }
 
   async captureOverlayFrame(scope: string, tabId: string): Promise<string | null> {
     if (typeof scope !== 'string' || typeof tabId !== 'string') return null
+    const capture = await this.captureDesktopOverlay(scope, tabId)
+    return capture?.isCurrent() ? capture.preview.source : null
+  }
+
+  async captureApprovalOverlay(): Promise<OverlayCapture | null> {
+    const scope = this.layout?.scope
+    const tabId = scope && this.sessions.get(scope)?.selected.panel
+    return scope && tabId ? this.captureDesktopOverlay(scope, tabId) : null
+  }
+
+  private async captureDesktopOverlay(scope: string, tabId: string): Promise<OverlayCapture | null> {
     const layout = this.layout
     const owner = this.sessions.get(scope)
     const tab = owner?.tabs.get(tabId)
     if (!layout?.visible || layout.scope !== scope || !owner || tab?.presentation !== 'panel') return null
     const { view } = tab
     const page = view.webContents
-    const isCurrent = () => !this.disposed && this.layout === layout && !this.modalVisible && !this.approvalVisible &&
+    const isVisible = () => !this.disposed && this.layout === layout && !this.modalVisible && !this.approvalVisible &&
       !this.window.isDestroyed() && this.window.isVisible() && !this.window.isMinimized() &&
-      owner.selected.panel === tabId && owner.tabs.get(tabId) === tab && !tab.error &&
-      tab.hostWindow === this.window && view.getVisible() && !page.isDestroyed()
+      tab.hostWindow === this.window && view.getVisible()
 
     try {
-      if (!isCurrent() || isBlankOrErrorUrl(page.getURL())) return null
+      if (!isVisible() || owner.selected.panel !== tabId || tab.error || page.isDestroyed()) return null
       const url = page.getURL()
+      if (isBlankOrErrorUrl(url)) return null
       const revision = tab.documentRevision
-      const image = await page.capturePage(undefined, { stayHidden: true })
-      if (!isCurrent() || page.getURL() !== url || tab.documentRevision !== revision || image.isEmpty()) return null
-      const { width, height } = image.getSize()
-      const scale = Math.min(1, 1600 / Math.max(width, height))
-      const bounded = scale < 1 ? image.resize({ width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }) : image
-      const jpeg = bounded.toJPEG(75)
-      return jpeg.length > 0 && jpeg.length <= 2 * 1024 * 1024 ? `data:image/jpeg;base64,${jpeg.toString('base64')}` : null
+      const isCurrent = () => !this.disposed && this.layout?.scope === scope &&
+        owner.selected.panel === tabId && owner.tabs.get(tabId) === tab && !tab.error &&
+        !page.isDestroyed() && tab.documentRevision === revision && page.getURL() === url
+      if (this.overlayHandoff?.tab === tab) {
+        const capture = await this.overlayHandoff.capture
+        return capture?.isCurrent() && isVisible() ? capture : null
+      }
+      this.overlayHandoff?.release()
+      const abort = new AbortController()
+      const release = () => {
+        clearTimeout(deadline)
+        this.overlayHandoff = undefined
+        abort.abort()
+      }
+      const deadline = setTimeout(release, OVERLAY_HANDOFF_MS)
+      const capture = new Promise<OverlayCapture | null>(resolve => {
+        let settled = false
+        const finish = (frame: OverlayCapture | null) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timeout)
+          abort.signal.removeEventListener('abort', cancel)
+          resolve(frame)
+        }
+        const cancel = () => finish(null)
+        const timeout = setTimeout(cancel, OVERLAY_CAPTURE_MS)
+        abort.signal.addEventListener('abort', cancel, { once: true })
+        void Promise.resolve().then(async () => {
+          if (settled || !isVisible() || !isCurrent()) return null
+          const image = await page.capturePage(undefined, { stayHidden: true })
+          if (settled || !isVisible() || !isCurrent() || image.isEmpty()) return null
+          const { width, height } = image.getSize()
+          const scale = Math.min(1, 1600 / Math.max(width, height))
+          const bounded = scale < 1 ? image.resize({ width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }) : image
+          const jpeg = bounded.toJPEG(75)
+          if (jpeg.length === 0 || jpeg.length > 2 * 1024 * 1024) return null
+          return { preview: { scope, tabId, url, source: `data:image/jpeg;base64,${jpeg.toString('base64')}` }, isCurrent }
+        }).then(finish, cancel)
+      })
+      this.overlayHandoff = { tab, capture, release }
+      const frame = await capture
+      return !abort.signal.aborted && frame?.isCurrent() && isVisible() ? frame : null
     } catch {
       return null
     }
@@ -728,6 +787,7 @@ export class ConversationBrowser {
   }
 
   private detachView(tab: Tab): void {
+    if (this.overlayHandoff?.tab === tab) this.overlayHandoff.release()
     const previous = tab.hostWindow
     tab.hostWindow = undefined
     if (previous && !previous.isDestroyed()) previous.contentView.removeChildView(tab.view)
@@ -775,6 +835,7 @@ export class ConversationBrowser {
           && owner.selected.panel === tab.id
           && !tab.error
         )
+        if (!showDesktop && this.overlayHandoff?.tab === tab) this.overlayHandoff.release()
         if (showDesktop && this.layout) {
           this.attachViewToHost(tab, this.window)
           tab.view.setBounds(browserBounds(this.layout.bounds, this.window.webContents.getZoomFactor(), this.window.getContentBounds()))
@@ -1075,6 +1136,15 @@ export class ConversationBrowser {
     view.setVisible(false)
 
     const page = view.webContents
+    if (presentation === 'panel') {
+      const guardInput = (event: Electron.Event) => {
+        if (tab.hostWindow === this.window && (this.approvalVisible || this.overlayHandoff?.tab === tab)) {
+          event.preventDefault()
+        }
+      }
+      page.on('before-mouse-event', guardInput)
+      page.on('before-input-event', guardInput)
+    }
     const guard = (event: Electron.Event, url: string) => {
       try {
         browserUrl(url)

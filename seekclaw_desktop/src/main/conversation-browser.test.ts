@@ -76,6 +76,12 @@ import { browserCursorMoveScript } from './browser-cursor.js'
 import { createBrowserWindow } from './browser-window.js'
 import { BrowserConversationActivity, ConversationBrowser, formatPermissionLabel } from './conversation-browser.js'
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(accept => { resolve = accept })
+  return { promise, resolve }
+}
+
 function host(
   approvalHandler?: ConstructorParameters<typeof ConversationBrowser>[2],
   changed = vi.fn<(state: ConversationBrowserState) => void>(),
@@ -83,7 +89,8 @@ function host(
   activity?: BrowserConversationActivity
 ) {
   const window = Object.assign(new EventEmitter(), {
-    isDestroyed: () => false, webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1 }),
+    isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
+    webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1 }),
     getContentBounds: () => ({ width: 1200, height: 800 }), contentView: { addChildView: vi.fn(), removeChildView: vi.fn() }
   })
   return new ConversationBrowser(window as unknown as BrowserWindow, changed, approvalHandler, windowOptions, activity)
@@ -330,6 +337,69 @@ describe('conversation browser lifecycle', () => {
     expect(page.capturePage).toHaveBeenCalledOnce()
     browser.dispose()
   })
+  it('blocks native input during frame capture and preserves the frame for an overlapping approval', async () => {
+    const browser = host()
+    const url = 'https://example.com/'
+    await browser.execute(a, 'first', { action: 'open', url })
+    browser.setLayout({ scope: a, visible: true, bounds: { x: 0, y: 48, width: 1000, height: 700 } })
+    const view = mocks.views[0]
+    const { webContents: page } = view
+    const tabId = browser.state(a).activeTabId!
+    const image = { isEmpty: () => false, getSize: () => ({ width: 1000, height: 700 }), toJPEG: () => Buffer.from('frame') }
+    const ready = deferred<typeof image>()
+    page.capturePage.mockReturnValueOnce(ready.promise)
+    try {
+      const overlay = browser.captureOverlayFrame(a, tabId)
+      const approval = browser.captureApprovalOverlay()
+      const input = { preventDefault: vi.fn() }
+      page.emit('before-mouse-event', input)
+      page.emit('before-input-event', input)
+      expect(input.preventDefault).toHaveBeenCalledTimes(2)
+      expect(view.visible).toBe(true)
+      ready.resolve(image)
+      const capture = await approval
+      const source = await overlay
+      expect(source).toBe(`data:image/jpeg;base64,${Buffer.from('frame').toString('base64')}`)
+      expect(capture?.preview).toEqual({ scope: a, tabId, url, source })
+      expect(page.capturePage).toHaveBeenCalledOnce()
+
+      browser.setApprovalVisible(true)
+      expect(view.visible).toBe(false)
+      expect(capture?.isCurrent()).toBe(true)
+      browser.setApprovalVisible(false)
+      expect(view.visible).toBe(true)
+      page.emit('before-mouse-event', input)
+      expect(input.preventDefault).toHaveBeenCalledTimes(2)
+      page.url = 'https://example.com/another-page'
+      expect(capture?.isCurrent()).toBe(false)
+    } finally {
+      ready.resolve(image)
+      browser.dispose()
+    }
+  })
+
+  it('cancels a pending frame and releases input when the overlay closes early', async () => {
+    const browser = host()
+    await browser.execute(a, 'first', { action: 'open', url: 'https://example.com/' })
+    browser.setLayout({ scope: a, visible: true, bounds: { x: 0, y: 48, width: 1000, height: 700 } })
+    const page = mocks.views[0].webContents
+    const ready = deferred<{ isEmpty: () => boolean }>()
+    page.capturePage.mockReturnValueOnce(ready.promise)
+    try {
+      const capture = browser.captureOverlayFrame(a, browser.state(a).activeTabId!)
+      await Promise.resolve()
+      expect(page.capturePage).toHaveBeenCalledOnce()
+      browser.setModalVisible(false)
+      expect(await capture).toBeNull()
+      const input = { preventDefault: vi.fn() }
+      page.emit('before-input-event', input)
+      expect(input.preventDefault).not.toHaveBeenCalled()
+    } finally {
+      ready.resolve({ isEmpty: () => true })
+      browser.dispose()
+    }
+  })
+
   it('keeps the panel hidden until both renderer overlays and pending approvals clear', async () => {
     const browser = host()
     await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' })

@@ -166,10 +166,11 @@ public sealed class WriteFileTool(IPromptProvider prompts) : BuiltinTool(prompts
         if (context.Workspace.SshTarget is { } sshTarget)
             return SeekClaw.Runtime.Ssh.SshRemoteToolExecutor.WriteFileAsync(sshTarget, rawPath, content, context, ct);
 
-        var path = context.ResolvePath(rawPath);
+        var path = context.ResolveWritePath(rawPath);
         if (Directory.Exists(path))
             return Task.FromResult(ToolResult.Fail($"Cannot write to '{path}' because it is a directory."));
-        return WithFileWriteLockAsync(context, path, _ => WriteCoreAsync(path, content, context, ct), ct);
+        return WithFileWriteLockAsync(context, path,
+            token => WriteCoreAsync(context.ResolveWritePath(rawPath, path), content, context, token), ct);
     }
 
     private static async Task<ToolResult> WriteCoreAsync(
@@ -229,8 +230,9 @@ public sealed class EditFileTool(IPromptProvider prompts) : BuiltinTool(prompts)
         if (context.Workspace.SshTarget is { } sshTarget)
             return SeekClaw.Runtime.Ssh.SshRemoteToolExecutor.EditFileAsync(sshTarget, rawPath, oldString, newString, replaceAll, context, ct);
 
-        var path = context.ResolvePath(rawPath);
-        return WithFileWriteLockAsync(context, path, _ => EditCoreAsync(path, oldString, newString, replaceAll, context, ct), ct);
+        var path = context.ResolveWritePath(rawPath);
+        return WithFileWriteLockAsync(context, path,
+            token => EditCoreAsync(context.ResolveWritePath(rawPath, path), oldString, newString, replaceAll, context, token), ct);
     }
 
     private static async Task<ToolResult> EditCoreAsync(

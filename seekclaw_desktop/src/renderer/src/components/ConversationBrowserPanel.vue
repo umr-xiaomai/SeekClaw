@@ -6,14 +6,14 @@ import BrowserTabIcon from './BrowserTabIcon.vue'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
 import { ChevronLeft, ChevronRight, CircleAlert, ExternalLink, Globe2, Maximize2, Minimize2, Plus, RotateCw, Send, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { BrowserCommand, BrowserPanelLayout, ConversationBrowserApi, ConversationBrowserState } from '../../../shared/browser'
+import type { BrowserCommand, BrowserOverlayPreview, BrowserPanelLayout, ConversationBrowserApi, ConversationBrowserState } from '../../../shared/browser'
 import type { RemoteBrowserFrame, RemoteBrowserInput } from '../../../shared/web-server'
 
 const props = withDefaults(defineProps<{
   state: ConversationBrowserState
   width?: number
   suspended?: boolean
-  searchOverlayOpen?: boolean
+  approval?: { overlayPreview?: BrowserOverlayPreview } | null
   expanded?: boolean
   conversationRunning?: boolean
   standalone?: boolean
@@ -54,38 +54,42 @@ const showAgentTabIcon = computed(() => props.conversationRunning || props.state
 const expandLabel = computed(() => props.expanded ? '还原浏览器分栏' : '放大会话浏览器')
 const externalUrl = computed(() => tab.value && /^https?:\/\//i.test(tab.value.url) ? tab.value.url : '')
 const activeError = computed(() => tab.value?.error || error.value || '')
-const overlayFrame = ref<{ source: string; retainUntil?: AbortSignal } | null>(null)
+const overlayFrame = ref<{ source: string | null } | null>(null)
+let pendingOverlayCapture: AbortController | undefined
+let restoringOverlay: symbol | undefined
 
-async function prepareOverlayFrame(signal: AbortSignal): Promise<((retainUntil?: AbortSignal) => void) | undefined> {
-  const current = tab.value
-  if (signal.aborted || !browser.captureOverlayFrame || !lastNativeLayout?.visible || overlayVisible ||
-      !current || current.url === 'about:blank' || props.suspended || activeError.value) return
-  const { id, url } = current
-  const scope = props.state.scope
-  const captureSignal = AbortSignal.any([signal, AbortSignal.timeout(200)])
-  const isCurrent = () => !disposed && !signal.aborted && !props.suspended && !activeError.value &&
-    props.state.scope === scope && tab.value?.id === id && tab.value.url === url
-  const decodeFrame = async (): Promise<string | undefined> => {
-    const source = await browser.captureOverlayFrame?.(scope, id)
-    if (!source || captureSignal.aborted || !isCurrent()) return
+function cancelOverlayCapture(): boolean {
+  if (!pendingOverlayCapture) return false
+  pendingOverlayCapture.abort()
+  pendingOverlayCapture = undefined
+  return true
+}
+
+async function captureOverlayFrame(scope: string, tabId: string, capture: AbortController): Promise<void> {
+  const signal = AbortSignal.any([capture.signal, AbortSignal.timeout(200)])
+  const decodeFrame = async (): Promise<string | null> => {
+    const source = await browser.captureOverlayFrame?.(scope, tabId)
+    if (!source || signal.aborted) return null
     const image = new Image()
     image.src = source
     await image.decode()
-    if (!captureSignal.aborted && isCurrent()) return source
+    return source
   }
   const source = await Promise.race([
-    decodeFrame().catch(() => undefined),
-    new Promise<undefined>(resolve => captureSignal.addEventListener('abort', () => resolve(undefined), { once: true }))
+    decodeFrame().catch(() => null),
+    new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }))
   ])
-  if (!source) return
-  return retainUntil => {
-    if (!isCurrent() || retainUntil?.aborted) return
-    overlayFrame.value = { source, retainUntil }
-    retainUntil?.addEventListener('abort', updateLayout, { once: true })
-  }
+  if (pendingOverlayCapture !== capture) return
+  pendingOverlayCapture = undefined
+  overlayFrame.value = { source }
+  await nextTick()
+  updateLayout()
 }
 
-defineExpose({ prepareOverlayFrame })
+function discardOverlayImage(event: Event): void {
+  const image = event.currentTarget as HTMLImageElement
+  if (overlayFrame.value?.source === image.getAttribute('src')) overlayFrame.value = { source: null }
+}
 
 const panelStyle = computed(() => ({
   '--browser-panel-width': `${props.width}px`
@@ -281,7 +285,7 @@ function syncLayout(): void {
     resizeObserver?.unobserve(surface)
     observedOverlays.delete(surface)
   }
-  let overlay = Boolean(props.searchOverlayOpen)
+  let overlay = Boolean(props.approval)
   let moving = false
   for (const surface of surfaces) {
     if (!observedOverlays.has(surface)) {
@@ -292,24 +296,44 @@ function syncLayout(): void {
     if (!moving) moving = browserOverlayMoves(surface)
   }
   if (moving) updateLayout()
-  if (overlay && !overlayVisible) {
-    overlayVisible = true
-    void browser.overlay(true).catch(() => undefined)
+  const current = tab.value
+  const hasPage = Boolean(current && current.url !== 'about:blank' && !activeError.value && rect && rect.width > 0 && rect.height > 0)
+  if (overlay) {
+    restoringOverlay = undefined
+    if (props.approval) cancelOverlayCapture()
+    if (!overlayFrame.value && hasPage && current) {
+      if (!props.approval && !overlayVisible && lastNativeLayout?.visible && browser.captureOverlayFrame) {
+        if (!pendingOverlayCapture) {
+          const capture = new AbortController()
+          pendingOverlayCapture = capture
+          void captureOverlayFrame(props.state.scope, current.id, capture)
+        }
+        return
+      }
+      const preview = props.approval?.overlayPreview
+      const matches = preview?.scope === props.state.scope && preview.tabId === current.id && preview.url === current.url
+      overlayFrame.value = { source: matches ? preview.source : null }
+    }
+    if (!overlayVisible) {
+      overlayVisible = true
+      void browser.overlay(true).catch(() => undefined)
+    }
   }
-  if (!deferNativeLayoutForSidebar()) {
-    sendNativeLayout(rect ? { scope: props.state.scope,
-      bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      visible: !!tab.value && tab.value.url !== 'about:blank' && !activeError.value && rect.width > 0 && rect.height > 0 && !overlay } : null)
-  }
-  if (!overlay && overlayVisible) {
+  const captureCancelled = !overlay && cancelOverlayCapture()
+  if (deferNativeLayoutForSidebar()) return
+  sendNativeLayout(rect ? { scope: props.state.scope,
+    bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    visible: hasPage && !overlay } : null)
+  if (!overlay && !restoringOverlay && (overlayVisible || captureCancelled || overlayFrame.value)) {
     overlayVisible = false
+    const restore = Symbol()
+    restoringOverlay = restore
     const frameToClear = overlayFrame.value
     void browser.overlay(false).then(() => {
-      if (!props.searchOverlayOpen && !overlayVisible && overlayFrame.value === frameToClear &&
-          frameToClear?.retainUntil?.aborted !== false) overlayFrame.value = null
-    }, () => undefined)
-  } else if (!overlay && overlayFrame.value?.retainUntil?.aborted) {
-    overlayFrame.value = null
+      if (restoringOverlay === restore && overlayFrame.value === frameToClear) overlayFrame.value = null
+    }, () => undefined).finally(() => {
+      if (restoringOverlay === restore) restoringOverlay = undefined
+    })
   }
 }
 
@@ -499,9 +523,10 @@ watch([() => props.state.activeTabId, () => tab.value?.url], ([, url]) => {
 }, { immediate: true })
 watch(() => props.state.activeTabId, revealActiveTab, { flush: 'post' })
 watch([() => props.state.scope, () => props.state.activeTabId, () => tab.value?.url, activeError], () => {
-  overlayFrame.value = null
+  if (cancelOverlayCapture()) void browser.overlay(false).catch(() => undefined)
+  overlayFrame.value = overlayVisible ? { source: null } : null
 }, { flush: 'sync' })
-watch([() => props.width, () => props.expanded, () => props.searchOverlayOpen, () => props.state.activeTabId, () => tab.value?.url, activeError],
+watch([() => props.width, () => props.expanded, () => props.approval, () => props.state.activeTabId, () => tab.value?.url, activeError],
   updateLayout, { flush: 'post' })
 watch(() => props.suspended, (suspended) => {
   if (!suspended) {
@@ -509,6 +534,8 @@ watch(() => props.suspended, (suspended) => {
     return
   }
   cancelResize()
+  cancelOverlayCapture()
+  overlayFrame.value = null
   stopCurrentRemoteStream()
   hideNativeView()
 }, { flush: 'sync' })
@@ -533,6 +560,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  cancelOverlayCapture()
   stopCurrentRemoteStream()
   cancelAnimationFrame(frame)
   resizeObserver?.disconnect()
@@ -604,7 +632,15 @@ onBeforeUnmount(() => {
         <button type="button" class="browser-retry-btn" @click="retryCurrentPage"><RotateCw :size="13" /><span>重新加载</span></button>
       </div>
       <div v-else-if="!tab || tab.url === 'about:blank'" class="browser-empty"><Globe2 :size="30" /><strong>未打开页面</strong><span>输入网址，或让 Agent 打开页面</span></div>
-      <img v-else-if="overlayFrame" :src="overlayFrame.source" class="browser-overlay-frame" alt="" aria-hidden="true" draggable="false" />
+      <template v-else-if="overlayFrame">
+        <div class="browser-empty browser-overlay-fallback" :data-browser-overlay-fallback="!overlayFrame.source ? '' : undefined">
+          <Globe2 :size="24" aria-hidden="true" />
+          <strong>网页暂时隐藏</strong>
+          <span>关闭弹层后继续查看当前网页</span>
+        </div>
+        <img v-if="overlayFrame.source" :src="overlayFrame.source" class="browser-overlay-frame" alt="" aria-hidden="true"
+          draggable="false" @error="discardOverlayImage" />
+      </template>
       <canvas
         v-else-if="isRemoteStream"
         ref="remoteCanvas"

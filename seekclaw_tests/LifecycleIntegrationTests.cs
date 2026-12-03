@@ -47,6 +47,119 @@ public sealed class LifecycleIntegrationTests : IDisposable
         Assert.Contains("No host input authorized.", result.Text);
     }
 
+    [Theory]
+    [InlineData("manual", false, false, true, false)]
+    [InlineData("manual", false, true, true, true)]
+    [InlineData("guardrail", false, false, false, true)]
+    [InlineData("guardrail", true, false, true, false)]
+    [InlineData("guardrail", true, true, true, true)]
+    [InlineData("full", true, false, false, true)]
+    public async Task FileWriteApprovalModes_EnforcePathAndApproval(string mode, bool outside, bool allow,
+        bool requiresApproval, bool writes)
+    {
+        using var external = new TemporaryDirectory();
+        var target = Path.Combine(outside ? external.Path : _root, "mode-case.txt");
+        var arguments = new JsonObject { ["path"] = outside ? target : "mode-case.txt", ["content"] = "fixture" };
+        await using var runtime = Runtime(new ReadFileClient("write_file", arguments.ToJsonString()), mode: mode);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        var approvals = new List<ToolApprovalRequest>();
+        runtime.Approvals.SetHandler((request, _) =>
+        {
+            Assert.False(File.Exists(target));
+            approvals.Add(request);
+            return ValueTask.FromResult(allow ? ToolApprovalDecision.Allow : ToolApprovalDecision.Deny("Test denied."));
+        });
+
+        await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Write the fixture", default);
+
+        Assert.Equal(writes, Assert.Single(session.Messages, m => m.Role == ChatRole.Tool).ToolSuccess);
+        Assert.Equal(writes, File.Exists(target));
+        if (writes) Assert.Equal("fixture", File.ReadAllText(target));
+        if (requiresApproval)
+        {
+            var approval = Assert.Single(approvals);
+            Assert.True(approval.SingleUse);
+            Assert.Equal(SeekClaw.Runtime.Tools.WorkspacePathGuard.ResolveUnrestricted(_root, target),
+                JsonNode.Parse(approval.ArgumentsJson)!["path"]!.GetValue<string>());
+        }
+        else Assert.Empty(approvals);
+    }
+
+    [Theory]
+    [InlineData("manual", "exec_command", "{\"cmd\":\"echo should-not-run\"}")]
+    [InlineData("guardrail", "bash", "{\"command\":\"echo should-not-run\"}")]
+    [InlineData("guardrail", "command_session", "{\"action\":\"start\",\"command\":\"echo should-not-run\"}")]
+    [InlineData("guardrail", "write_stdin", "{\"session_id\":\"old-terminal\",\"chars\":\"echo should-not-run\\n\"}")]
+    public async Task RestrictedModes_RefuseUnisolatedCommands(string mode, string tool, string arguments)
+    {
+        await using var runtime = Runtime(new ReadFileClient(tool, arguments), mode: mode);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        runtime.Approvals.SetHandler((_, _) => ValueTask.FromResult(ToolApprovalDecision.Allow));
+        await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Check terminal permissions", default);
+        var result = Assert.Single(session.Messages, m => m.Role == ChatRole.Tool);
+        Assert.False(result.ToolSuccess);
+        Assert.Contains("requires process isolation", result.Text);
+        Assert.Empty(runtime.Commands.List(session.Header.Id));
+    }
+
+    [Theory]
+    [InlineData("manual", true, true)]
+    [InlineData("guardrail", true, true)]
+    [InlineData("guardrail", false, false)]
+    [InlineData("full", false, false)]
+    public async Task NetworkApprovalModes_RespectTheConversationSwitch(string mode, bool network, bool requiresApproval)
+    {
+        await using var runtime = Runtime(new ReadFileClient("web_fetch", """{"url":"https://example.invalid/"}"""), mode: mode);
+        var session = runtime.Sessions.Create(runtime.Workspace, networkEnabled: network);
+        var approvals = new List<ToolApprovalRequest>();
+        runtime.Approvals.SetHandler((request, _) =>
+        {
+            approvals.Add(request);
+            return ValueTask.FromResult(ToolApprovalDecision.Deny("No network authorized."));
+        });
+
+        await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Read the fixture URL", default);
+
+        var result = Assert.Single(session.Messages, m => m.Role == ChatRole.Tool);
+        Assert.False(result.ToolSuccess);
+        if (requiresApproval)
+        {
+            var approval = Assert.Single(approvals);
+            Assert.True(approval.RequiresNetwork && approval.SingleUse);
+            Assert.Contains("No network authorized", result.Text);
+        }
+        else
+        {
+            Assert.Empty(approvals);
+            Assert.Contains("network access is disabled", result.Text);
+        }
+    }
+
+    [Fact]
+    public async Task RestrictedMode_DoesNotRunAnUnsandboxedVerifierOrRetryIt()
+    {
+        var verifier = new ConstantFailureVerifier("dotnet build", "should not run");
+        await using var runtime = Runtime(new ReadFileClient("write_file", """{"path":"note.txt","content":"test"}"""),
+            verifier: verifier);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        using var events = runtime.Events.Subscribe();
+        await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Write a note", default);
+        Assert.Equal(0, verifier.Calls);
+        Assert.True(File.Exists(Path.Combine(_root, "note.txt")));
+        var warnings = new List<WarningEvent>();
+        while (events.Reader.TryRead(out var item))
+            if (item is WarningEvent warning) warnings.Add(warning);
+        Assert.Contains(warnings, warning => warning.Message.Contains("Automatic verification was not run", StringComparison.Ordinal));
+        Assert.DoesNotContain(session.Messages, m => m.Text.StartsWith("The automatic verification step", StringComparison.Ordinal));
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("seekclaw-approval-test-");
+        public string Path => _directory.FullName;
+        public void Dispose() => _directory.Delete(recursive: true);
+    }
+
     [Fact]
     public async Task ToolCompletion_PublishesTheSameMultilineOutputAsThePersistedResult()
     {
@@ -191,7 +304,7 @@ public sealed class LifecycleIntegrationTests : IDisposable
     public async Task BackgroundChild_SurvivesItsLaunchingTurnRuntime_AndRetainsTheApprovalChannel()
     {
         var client = new DelayedToolClient();
-        await using var runtime = Runtime(client);
+        await using var runtime = Runtime(client, mode: "manual");
         var parent = runtime.Sessions.Create(runtime.Workspace);
         var turn = SeekClawRuntime.CreateIsolated(runtime.Workspace, configureServices: services =>
         {
@@ -306,15 +419,16 @@ public sealed class LifecycleIntegrationTests : IDisposable
         }
     }
 
-    private SeekClawRuntime Runtime(ILlmClientFactory client, string? computerUseDriver = null)
+    private SeekClawRuntime Runtime(ILlmClientFactory client, string? computerUseDriver = null, string mode = "guardrail",
+        SeekClaw.Runtime.Verification.IVerifier? verifier = null)
     {
         var config = new ConfigStore(Path.Combine(_root, "config.json"), Path.Combine(_root, "state.json"));
         if (computerUseDriver is not null) config.Config.ComputerUse.Driver = computerUseDriver;
         config.Config.Providers = [new ProviderConfig { Id = "test", Kind = "openai", BaseUrl = "https://example.invalid/v1", Models = [new ModelConfig { Id = "model", ContextWindow = 16000, MaxOutput = 256 }] }];
         config.Config.Provider = "test"; config.Config.Model = "model"; config.Config.Routing.Fallback = ["test/model"];
         config.Config.Mcp = new McpConfig();
-        config.Config.Agent.AutoVerify = false; config.Config.Agent.EnableCrossSessionMemory = false;
-        config.Config.Agent.Mode = "guardrail";
+        config.Config.Agent.AutoVerify = verifier is not null; config.Config.Agent.EnableCrossSessionMemory = false;
+        config.Config.Agent.Mode = mode;
         var workspace = new WorkspaceInfo { Root = _root, ProjectKinds = [] };
         return SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
         {
@@ -322,6 +436,7 @@ public sealed class LifecycleIntegrationTests : IDisposable
             services.AddSingleton(new SeekClawDatabase(Path.Combine(_root, "data.db")));
             services.AddSingleton<ILlmClientFactory>(client);
             services.AddSingleton<IUsageTracker>(provider => new UsageTracker(provider.GetRequiredService<IEventBus>(), Path.Combine(_root, "usage.jsonl")));
+            if (verifier is not null) services.AddSingleton<SeekClaw.Runtime.Verification.IVerifier>(verifier);
         });
     }
 

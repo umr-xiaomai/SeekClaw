@@ -558,16 +558,17 @@ public sealed class McpDiscoveryTests : IDisposable
         Assert.Equal(model.Requests[0].System, model.Requests[2].System);
         Assert.Contains(model.Requests[0].Tools, tool => tool.Name == "tool_search");
         Assert.DoesNotContain(model.Requests[0].Tools, tool => tool.Name.StartsWith("mcp__", StringComparison.Ordinal));
-        Assert.Equal(mode != "readonly", model.Requests[1].Tools.Any(tool => tool.Name == "mcp__files__write_file"));
+        Assert.Equal(canExecute, model.Requests[1].Tools.Any(tool => tool.Name == "mcp__files__write_file"));
         Assert.False(Assert.Single(session.Messages, message => message.ToolCallId == "guessed").ToolSuccess);
         Assert.Equal(canExecute, Assert.Single(session.Messages, message => message.ToolCallId == "loaded").ToolSuccess);
-        Assert.Equal(canExecute ? 1 : 0, Assert.Single(factory.Transports).Calls);
+        if (mode == "manual") Assert.Empty(factory.Transports);
+        else Assert.Equal(canExecute ? 1 : 0, Assert.Single(factory.Transports).Calls);
         Assert.Equal(mode == "manual" ? 1 : 0, approval.Requests);
 
         await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "New turn", CancellationToken.None);
         Assert.Equal(model.Requests[0].System, model.Requests[3].System);
         Assert.DoesNotContain(model.Requests[3].Tools, tool => tool.Name.StartsWith("mcp__", StringComparison.Ordinal));
-        Assert.Single(factory.Transports);
+        Assert.Equal(mode == "manual" ? 0 : 1, factory.Transports.Count);
     }
 
     private ConfigStore CreateAgentConfig(string mode)

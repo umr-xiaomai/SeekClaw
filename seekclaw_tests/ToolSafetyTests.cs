@@ -123,7 +123,10 @@ public sealed class ToolSafetyTests : IDisposable
     public void PromptVariables_MapApprovalModesAndHonorExplicitOverride()
     {
         Assert.Equal("on-request", PromptVariables.Build(null, null, mode: "manual")["approval_policy"]);
-        Assert.Equal("on-risk", PromptVariables.Build(null, null, mode: "guardrail")["approval_policy"]);
+        Assert.Equal("on-request", PromptVariables.Build(null, null, mode: "guardrail")["approval_policy"]);
+        Assert.Equal("read_only", PromptVariables.Build(null, null, mode: "manual")["sandbox_mode"]);
+        Assert.Equal("workspace_write", PromptVariables.Build(null, null, mode: "guardrail")["sandbox_mode"]);
+        Assert.Equal("unrestricted", PromptVariables.Build(null, null, mode: "full")["sandbox_mode"]);
         Assert.Equal("never", PromptVariables.Build(null, null, mode: "auto")["approval_policy"]);
         Assert.Equal("explicit",
             PromptVariables.Build(null, null, mode: "manual", approvalPolicy: "explicit")["approval_policy"]);

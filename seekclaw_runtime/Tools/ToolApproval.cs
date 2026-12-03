@@ -13,7 +13,10 @@ public sealed record ToolApprovalRequest(
     AgentMode Mode,
     bool Mutating,
     bool RequiresNetwork,
-    bool IsMcp);
+    bool IsMcp)
+{
+    public bool SingleUse { get; init; }
+}
 
 public sealed record ToolApprovalDecision(bool Approved, string? Reason = null)
 {

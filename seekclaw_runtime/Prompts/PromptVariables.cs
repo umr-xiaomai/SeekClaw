@@ -50,11 +50,15 @@ public static class PromptVariables
             ["network"] = networkEnabled ? "enabled" : "disabled",
             ["approval_policy"] = approvalPolicy ?? mode.Trim().ToLowerInvariant() switch
             {
-                "manual" or "ask" => "on-request",
-                "guardrail" => "on-risk",
+                "manual" or "ask" or "guardrail" => "on-request",
                 _ => "never",
             },
-            ["sandbox_mode"] = mode is "plan" or "readonly" ? "read_only" : (Agents.AgentModeExtensions.Parse(mode) == Agents.AgentMode.Full ? "unrestricted" : "workspace_write"),
+            ["sandbox_mode"] = Agents.AgentModeExtensions.Parse(mode) switch
+            {
+                Agents.AgentMode.Manual or Agents.AgentMode.Plan or Agents.AgentMode.ReadOnly => "read_only",
+                Agents.AgentMode.Full => "unrestricted",
+                _ => "workspace_write",
+            },
             ["auto_verify"] = autoVerify ? "true" : "false",
             ["personality"] = personality,
         };

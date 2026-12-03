@@ -53,6 +53,11 @@ describe('tool approval helpers', () => {
     expect(describeSessionApprovalRule(fileEdit).signature).toBe('tool:edit_file')
   })
 
+  it('does not reuse a session rule for a single-use approval', () => {
+    const approval = sampleApproval({ toolName: 'write_file', singleUse: true })
+    expect(matchesSessionApprovalRule(new Set(['tool:write_file']), approval)).toBe(false)
+  })
+
   it('parses formatted arguments cleanly and manages per-thread queues', () => {
     const parsed = formatApprovalArguments('{"command":"dotnet test","cwd":"E:/repo"}')
     expect(parsed.primaryTarget).toBe('dotnet test')

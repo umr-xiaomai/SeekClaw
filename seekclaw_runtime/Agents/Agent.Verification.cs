@@ -19,6 +19,12 @@ public sealed partial class Agent
     {
         var command = verifier.ResolveCommand(workspace);
         if (command is null) return default;
+        if (AgentModeExtensions.Parse(workspace.Config?.Mode ?? configStore.Config.Agent.Mode).RequiresProcessIsolation())
+        {
+            const string reason = "Automatic verification was not run: this approval mode requires command isolation, which this runtime does not provide.";
+            events.Publish(new WarningEvent(reason));
+            return new VerificationAttempt(null, reason);
+        }
 
         events.Publish(new StatusEvent("Verifying", command));
         events.Publish(new VerificationStartedEvent(command, attempt));

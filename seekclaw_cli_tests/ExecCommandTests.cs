@@ -126,14 +126,17 @@ public sealed class ExecCommandTests : IDisposable
         Assert.Equal(2, code); Assert.Empty(factory.Requests);
     }
 
-    [Fact]
-    public async Task GuardrailMode_DeniesMutationsWithoutBlockingOnInput_AndFailsTheRun()
+    [Theory]
+    [InlineData("manual", 1, false)]
+    [InlineData("guardrail", 0, true)]
+    public async Task NonInteractiveFileWrites_RespectTheSelectedApprovalMode(string mode, int exitCode, bool exists)
     {
         var factory = new ClientFactory("done", toolFirst: true);
         await using var runtime = Runtime(factory);
-        var code = await ExecCommand.RunAsync(runtime, new ExecOptions("create file"), null, new StringWriter(), new StringWriter(), CancellationToken.None);
-        Assert.Equal(1, code);
-        Assert.False(File.Exists(Path.Combine(_root, "should-not-exist.txt")));
+        var code = await ExecCommand.RunAsync(runtime, new ExecOptions("create file", Mode: mode), null,
+            new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(exitCode, code);
+        Assert.Equal(exists, File.Exists(Path.Combine(_root, "should-not-exist.txt")));
     }
 
     [Theory]
