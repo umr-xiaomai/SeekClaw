@@ -333,6 +333,125 @@ public sealed class ContextCompactionTests
     }
 
     [Fact]
+    public async Task AgentTurn_CompactionReplayPreservesLiveInstructionsAndToolResultsInOrder()
+    {
+        var directory = Directory.CreateTempSubdirectory("seekclaw-live-compaction-order-");
+        var dir = directory.FullName;
+        try
+        {
+            var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
+            var model = new ModelConfig { Id = "small", ContextWindow = 64_000, MaxOutput = 512 };
+            store.Config.Providers =
+            [
+                new ProviderConfig { Id = "openai", Kind = "openai", BaseUrl = "https://test.invalid/v1", Models = [model] },
+            ];
+            store.Config.Provider = "openai";
+            store.Config.Model = "small";
+            store.Config.Routing.Fallback = ["openai/small"];
+            store.Config.Agent.EnableContextCompaction = false;
+
+            const string currentRequest = "Audit the index without editing any files.";
+            const string firstGuidance = "Use the release ledger.";
+            const string secondGuidance = "Report the discrepancy without fixing it.";
+            var firstOutput = "INDEX: " + new string('i', 4_000);
+            const string secondOutput = "LEDGER: one discrepancy";
+            var steering = new AgentSteeringQueue();
+            var mainRequests = 0;
+            var capture = new SequenceClientFactory
+            {
+                Respond = request =>
+                {
+                    if (request.Purpose == "compaction")
+                        return new LlmCompletion { Text = "Summary of the older audit.", FinishReason = "stop" };
+                    switch (++mainRequests)
+                    {
+                        case 1:
+                            return new LlmCompletion { ToolCalls = [new ToolCallRequest("question", "ask_user", """{"question":"Which release?","options":["Amber","Blue"]}""")] };
+                        case 2:
+                            Assert.True(steering.TryEnqueue(ChatMessage.User(secondGuidance)));
+                            return new LlmCompletion
+                            {
+                                ToolCalls =
+                                [
+                                    new ToolCallRequest("index", CompactionProbe.NameValue, """{"probe":"early"}"""),
+                                    new ToolCallRequest("ledger", CompactionProbe.NameValue, """{"probe":"latest"}"""),
+                                ],
+                            };
+                        case 3:
+                            throw new LlmException("Provider input rejected", 400, retryable: false) { ErrorCode = "context_length_exceeded" };
+                        default:
+                            return new LlmCompletion { Text = "Audit complete.", FinishReason = "stop" };
+                    }
+                },
+            };
+            var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+            var databasePath = Path.Combine(dir, "state.db");
+            await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+            {
+                services.AddSingleton<IConfigStore>(store);
+                services.AddSingleton(new SeekClawDatabase(databasePath));
+                services.AddSingleton<ILlmClientFactory>(capture);
+                services.AddSingleton(new CircuitBreaker(store.Config.Routing.Retry));
+            });
+            using var registration = runtime.Tools.Register(new CompactionProbe(firstOutput, secondOutput));
+            var session = runtime.Sessions.Create(workspace);
+            const string recentQuestion = "What is the current audit policy?";
+            const string recentAnswer = "Keep the source files unchanged.";
+            runtime.Sessions.Append(session, ChatMessage.User("Older audit: " + new string('o', 24_000), images: null, startsTurn: true));
+            runtime.Sessions.Append(session, ChatMessage.Assistant("Older audit complete."));
+            runtime.Sessions.Append(session, ChatMessage.User(recentQuestion, images: null, startsTurn: true));
+            runtime.Sessions.Append(session, ChatMessage.Assistant(recentAnswer));
+
+            var result = await runtime.Agent.RunTurnAsync(session, workspace, currentRequest, CancellationToken.None,
+                steering: steering, askUser: (_, _, _) =>
+                {
+                    Assert.True(steering.TryEnqueue(ChatMessage.User(firstGuidance)));
+                    return Task.FromResult("Amber");
+                }, captureCrossSessionMemory: false);
+
+            Assert.Null(result.Error);
+            Assert.Equal("Audit complete.", result.Text);
+            Assert.Equal(5, capture.Requests.Count);
+            var summary = Assert.Single(capture.Requests, request => request.Purpose == "compaction");
+            Assert.Same(summary, capture.Requests[3]);
+            Assert.Contains(summary.Messages, message => message.Text == "Older audit complete.");
+            Assert.DoesNotContain(summary.Messages, message => message.Text == recentQuestion || message.Text == currentRequest
+                || message.Text == firstGuidance || message.Text == secondGuidance || message.Role == ChatRole.Tool);
+
+            var replay = capture.Requests[4].Messages;
+            Assert.True(replay[0].IsContextSummary);
+            Assert.Equal(capture.Requests[2].Messages.Skip(2).Select(Shape), replay.Skip(1).Select(Shape));
+            Assert.Collection(replay.Skip(1),
+                message => Assert.Equal((ChatRole.User, recentQuestion), (message.Role, message.Text)),
+                message => Assert.Equal((ChatRole.Assistant, recentAnswer), (message.Role, message.Text)),
+                message => Assert.Equal((ChatRole.User, currentRequest), (message.Role, message.Text)),
+                message => Assert.Equal("question", Assert.Single(message.ToolCalls!).Id),
+                message =>
+                {
+                    Assert.Equal("question", message.ToolCallId);
+                    Assert.Contains("Amber", message.Text);
+                },
+                message => Assert.Equal(firstGuidance, message.Text),
+                message => Assert.Equal(new[] { "index", "ledger" }, message.ToolCalls!.Select(call => call.Id)),
+                message => Assert.Equal(("index", firstOutput), (message.ToolCallId, message.Text)),
+                message => Assert.Equal(("ledger", secondOutput), (message.ToolCallId, message.Text)),
+                message => Assert.Equal(secondGuidance, message.Text));
+
+            var persisted = new SessionStore(databasePath).Load(workspace, session.Header.Id)!;
+            Assert.Equal(2, persisted.ContextCheckpoint?.CoveredMessageCount);
+            Assert.Equal(replay.Skip(1).Select(Shape), persisted.Messages.Skip(2).SkipLast(1).Select(Shape));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            directory.Delete(recursive: true);
+        }
+
+        static (ChatRole Role, string Text, string? ToolCallId, string Calls) Shape(ChatMessage message) =>
+            (message.Role, message.Text, message.ToolCallId, string.Join(",", message.ToolCalls?.Select(call => call.Id) ?? []));
+    }
+
+    [Fact]
     public async Task AgentTurn_RejectsOversizedCurrentToolResultWithoutSummarizingIt()
     {
         var directory = Directory.CreateTempSubdirectory("seekclaw-live-compaction-");

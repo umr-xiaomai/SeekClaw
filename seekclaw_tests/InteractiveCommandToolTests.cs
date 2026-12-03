@@ -26,8 +26,10 @@ public sealed class InteractiveCommandToolTests : IDisposable
         _root.Delete(recursive: true);
     }
 
-    [Fact]
-    public async Task TerminalPrompt_CanBePolledAndAnsweredFromANewTurn()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TerminalPrompt_RejectsCancelledInputAndCanBeAnsweredFromANewTurn(bool closeInput)
     {
         if (!OperatingSystem.IsWindows() && !File.Exists("/usr/bin/script") && !File.Exists("/bin/script")) return;
 
@@ -82,6 +84,19 @@ public sealed class InteractiveCommandToolTests : IDisposable
         Assert.Contains(prompt, output.ToString());
         Assert.Equal("running", page["status"]!.GetValue<string>());
         Assert.DoesNotContain("received<", output.ToString());
+
+        using (var cancelledTurn = new CancellationTokenSource())
+        {
+            cancelledTurn.Cancel();
+            var staleTool = closeInput
+                ? Assert.IsAssignableFrom<ITool>(resumeTurn.Tools.Resolve("command_session"))
+                : input;
+            var staleArguments = closeInput
+                ? new JsonObject { ["action"] = "write", ["session_id"] = id, ["eof"] = true }
+                : InputArgs("stale answer\n");
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                staleTool.ExecuteAsync(staleArguments, Context(resumeTurn, "owner"), cancelledTurn.Token));
+        }
 
         await ReadNextPage("typed answer\n");
         while (page["status"]!.GetValue<string>() == "running" || page["hasMore"]!.GetValue<bool>())

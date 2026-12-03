@@ -229,7 +229,7 @@ public sealed partial class Agent
         ToolResult result;
         try
         {
-            if (runtimeDelegation) ct.ThrowIfCancellationRequested();
+            ct.ThrowIfCancellationRequested();
             result = await tool.ExecuteAsync(arguments, context, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)

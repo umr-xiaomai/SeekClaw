@@ -94,6 +94,7 @@ public sealed class CommandSessionManager(ExecutionRecordStore? records = null) 
     internal async Task<JsonObject> WriteAsync(string owner, string id, string text, bool closeInput, CancellationToken ct,
         long? cursor, int waitMilliseconds, int? maxOutputChars = null)
     {
+        ct.ThrowIfCancellationRequested();
         var session = Get(owner, id);
         if (cursor is long position) session.ValidateCursor(position, maxOutputChars.HasValue);
         await session.WriteAsync(text, closeInput, ct).ConfigureAwait(false);
@@ -249,12 +250,19 @@ public sealed class CommandSessionManager(ExecutionRecordStore? records = null) 
             await _input.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
                 if (_disposed || Completion.IsCompleted || _inputClosed) throw new InvalidOperationException("Command stdin is closed.");
                 if (_process.Pty && OperatingSystem.IsWindows()) text = text.Replace("\r\n", "\r").Replace('\n', '\r');
                 var bytes = Encoding.UTF8.GetBytes(text);
+                ct.ThrowIfCancellationRequested();
                 await _process.Input.WriteAsync(bytes, ct).ConfigureAwait(false);
                 await _process.Input.FlushAsync(ct).ConfigureAwait(false);
-                if (close) { _process.Input.Close(); _inputClosed = true; }
+                if (close)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    _process.Input.Close();
+                    _inputClosed = true;
+                }
             }
             finally { _input.Release(); }
         }

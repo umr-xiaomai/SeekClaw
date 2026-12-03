@@ -47,6 +47,45 @@ public sealed class LifecycleIntegrationTests : IDisposable
         Assert.Contains("No host input authorized.", result.Text);
     }
 
+    [Fact]
+    public async Task CancelledTurn_DoesNotDispatchToolAfterLateApproval()
+    {
+        using var turn = new CancellationTokenSource();
+        var tool = new ApprovalDispatchProbe();
+        await using var runtime = Runtime(new ReadFileClient(tool.Name, "{}"), mode: "manual");
+        using var registration = runtime.Tools.Register(tool);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        var asked = false;
+        runtime.Approvals.SetHandler((_, _) =>
+        {
+            asked = true;
+            turn.Cancel();
+            return ValueTask.FromResult(ToolApprovalDecision.Allow);
+        });
+
+        var result = await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Run the fixture", turn.Token);
+
+        Assert.True(asked);
+        Assert.True(result.Cancelled);
+        Assert.False(tool.Executed);
+    }
+
+    private sealed class ApprovalDispatchProbe : ITool
+    {
+        public string Name => "approval_dispatch_probe";
+        public string Description => "Check whether tool dispatch occurs.";
+        public JsonObject ParameterSchema => new() { ["type"] = "object" };
+        public bool Mutating => true;
+        public string StatusLabel => "Checking tool dispatch";
+        public bool Executed { get; private set; }
+
+        public Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
+        {
+            Executed = true;
+            return Task.FromResult(ToolResult.Ok("Dispatched"));
+        }
+    }
+
     [Theory]
     [InlineData("manual", false, false, true, false)]
     [InlineData("manual", false, true, true, true)]
