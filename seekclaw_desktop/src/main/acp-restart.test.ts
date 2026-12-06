@@ -43,6 +43,8 @@ vi.mock('electron', async () => {
     })
     show = vi.fn()
     hide = vi.fn()
+    setBackgroundMaterial = vi.fn()
+    setBackgroundColor = vi.fn()
     isDestroyed() { return false }
     constructor() { super(); BrowserWindow.current = this }
     async loadFile(path: string) { this.webContents.mainFrame.url = pathToFileURL(path).href }

@@ -40,6 +40,7 @@ const api: DesktopApi = {
   exitApp: () => ipcRenderer.invoke('app:exit'),
   openDevTools: () => ipcRenderer.invoke('app:open-devtools'),
   setTheme: (theme) => ipcRenderer.invoke('app:set-theme', theme),
+  setWindowMaterial: (material) => ipcRenderer.invoke('app:set-window-material', material),
   setZoomFactor: (factor: number) => {
     try {
       webFrame.setZoomFactor(factor)

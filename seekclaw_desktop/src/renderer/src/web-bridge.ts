@@ -410,6 +410,7 @@ export function installWebBridge(): DesktopApi {
     exitApp: async () => undefined,
     openDevTools: async () => undefined,
     setTheme: async () => undefined,
+    setWindowMaterial: async () => undefined,
     setZoomFactor: (factor: number) => {
       if (Number.isFinite(factor) && factor >= 0.5 && factor <= 3) {
         currentZoomFactor = factor

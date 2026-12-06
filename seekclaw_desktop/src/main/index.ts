@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, shell, Tray } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import icon from '../../resources/logo.png?asset'
-import type { AppInfo, DaemonMessage, DaemonRequestOptions, DaemonState, OpenLinkResult, RevertDiffItem } from '../shared/ipc.js'
+import type { AppInfo, DaemonMessage, DaemonRequestOptions, DaemonState, OpenLinkResult, RevertDiffItem, WindowMaterial } from '../shared/ipc.js'
 import { isExecutableLinkPath, resolveMarkdownLinkTarget } from '../shared/markdown-links.js'
 import { readLocalLinkPreview } from './file-preview.js'
 import { BrowserConversationActivity, ConversationBrowser } from './conversation-browser.js'
@@ -387,7 +387,10 @@ function createWindow(): void {
     minHeight: 620,
     show: false,
     backgroundColor: supportsMica ? '#00000000' : colors.background,
-    ...(supportsMica ? { backgroundMaterial: 'mica' as const } : {}),
+    ...(supportsMica ? { backgroundMaterial: 'acrylic' as const } : {}),
+    frame: !supportsMica,
+    roundedCorners: true,
+    hasShadow: true,
     title: 'SeekClaw',
     icon,
     titleBarStyle: 'hidden',
@@ -400,7 +403,8 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/index.cjs'),
       sandbox: true,
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      transparent: supportsMica
     }
   })
 
@@ -453,7 +457,15 @@ function createWindow(): void {
     browserConversationActivity
   )
 
-  mainWindow.on('ready-to-show', () => mainWindow?.show())
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow) return
+    if (supportsMica) {
+      // Reapply after the native window exists so DWM composites the initial frame.
+      mainWindow.setBackgroundMaterial('acrylic')
+      mainWindow.setBackgroundColor('#00000000')
+    }
+    mainWindow.show()
+  })
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
       event.preventDefault()
@@ -712,6 +724,11 @@ function registerIpc(): void {
       nativeTheme.themeSource = theme
       syncNativeWindowTheme()
     }
+  })
+
+  ipcMain.handle('app:set-window-material', (_event, material: WindowMaterial) => {
+    if (!supportsMica || (material !== 'acrylic' && material !== 'mica')) return
+    mainWindow?.setBackgroundMaterial(material)
   })
 
   ipcMain.handle('app:set-zoom-factor', (_event, factor: number) => {

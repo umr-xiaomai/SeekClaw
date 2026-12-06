@@ -17,7 +17,7 @@ import {
   X
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
-import type { AppearanceTheme, AppInfo, DaemonMessage, DaemonState } from '../../shared/ipc'
+import type { AppearanceTheme, AppInfo, DaemonMessage, DaemonState, WindowMaterial } from '../../shared/ipc'
 import { setInputSessionTitle, showsSessionTitleSkeleton } from './session-title'
 import AppOverlay from './components/AppOverlay.vue'
 import {
@@ -385,6 +385,8 @@ const showSessionStats = ref(localStorage.getItem(SESSION_STATS_STORAGE_KEY) !==
 const storedTheme = localStorage.getItem('seekclaw-theme')
 const theme = ref<AppearanceTheme>(
   storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'system' ? storedTheme : 'system')
+const storedWindowMaterial = localStorage.getItem('seekclaw-window-material')
+const windowMaterial = ref<WindowMaterial>(storedWindowMaterial === 'mica' ? 'mica' : 'acrylic')
 const daemonState = ref<DaemonState>({ connected: false, endpoint: '' })
 const localAcp = __SEEKCLAW_ENABLE_ACP__ && Boolean(window.seekclaw.acp)
 const acpStatus = ref<AcpStatus>()
@@ -1085,6 +1087,13 @@ function applyTheme(value: AppearanceTheme): void {
   localStorage.setItem('seekclaw-theme', value)
   void window.seekclaw.setTheme(value)
   applyAccentColor(accentColor.value)
+}
+
+function applyWindowMaterial(value: WindowMaterial): void {
+  windowMaterial.value = value
+  localStorage.setItem('seekclaw-window-material', value)
+  document.documentElement.dataset.windowMaterial = value
+  void window.seekclaw.setWindowMaterial?.(value)
 }
 
 function applyAccentColor(color: string): void {
@@ -3692,6 +3701,7 @@ watch(activePage, () => {
 onMounted(async () => {
   document.addEventListener('keydown', handleSearchShortcut)
   applyTheme(theme.value)
+  applyWindowMaterial(windowMaterial.value)
   applyAccentColor(accentColor.value)
   applyFontFamily(fontFamily.value)
   applyMonoFontFamily(monoFontFamily.value)
@@ -4183,6 +4193,7 @@ watch(theme, applyTheme)
 
 
     <SettingsDialog :open="activePage === 'settings'" :theme="theme"
+      :window-material="windowMaterial" :supports-window-material="appInfo.supportsMica && appInfo.runtimeMode !== 'web'"
       :accent-color="accentColor"
       :font-family="fontFamily"
       :mono-font-family="monoFontFamily"
@@ -4198,6 +4209,7 @@ watch(theme, applyTheme)
       @select-thread="selectArchivedThread" @restore-task="restoreTask" @delete-task="deleteTask"
       @delete-archived-tasks="deleteArchivedTasks"
       @change-theme="applyTheme"
+      @change-window-material="applyWindowMaterial"
       @change-accent-color="applyAccentColor"
       @change-font-family="applyFontFamily"
       @change-mono-font-family="applyMonoFontFamily"

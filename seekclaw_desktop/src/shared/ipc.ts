@@ -91,6 +91,7 @@ export interface AppInfo {
 }
 
 export type AppearanceTheme = 'system' | 'light' | 'dark'
+export type WindowMaterial = 'acrylic' | 'mica'
 
 export interface GitOverview {
   isRepository: boolean
@@ -193,6 +194,7 @@ export interface DesktopApi {
   exitApp(): Promise<void>
   openDevTools(): Promise<void>
   setTheme(theme: AppearanceTheme): Promise<void>
+  setWindowMaterial?(material: WindowMaterial): Promise<void>
   setZoomFactor?(factor: number): void
   getZoomFactor?(): number
   notify(title: string, body: string): Promise<void>

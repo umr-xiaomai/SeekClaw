@@ -32,6 +32,28 @@
   border-radius: 0;
 }
 
+:root[data-material="mica"][data-runtime-mode="desktop"] .workspace-destination.embedded-page {
+  background: transparent;
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .two-pane-layout {
+  background: var(--mica-rail-paint);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  backdrop-filter: blur(30px) saturate(140%);
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .two-pane-sidebar {
+  background: var(--mica-rail-paint);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  backdrop-filter: blur(30px) saturate(140%);
+  border: 0;
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .two-pane-content {
+  overflow: hidden;
+  border-radius: 14px 0 0 14px;
+}
+
 .workspace-destination.embedded-page :is(.settings-nav, .customization-nav, .archived-nav, .scheduled-nav) {
   padding: 4px 12px 14px;
   overscroll-behavior: contain;

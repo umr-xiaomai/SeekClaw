@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AcpStatus } from '../../../shared/acp'
+import type { WindowMaterial } from '../../../shared/ipc'
 import { AntigravitySettings } from '../optional-acp'
 import {
   Activity,
@@ -163,6 +164,8 @@ const props = defineProps<{
   open: boolean
   page?: 'settings' | 'extensions'
   theme: 'system' | 'light' | 'dark'
+  windowMaterial?: WindowMaterial
+  supportsWindowMaterial?: boolean
   accentColor?: string
   fontFamily?: string
   monoFontFamily?: string
@@ -180,6 +183,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   changeTheme: [theme: 'system' | 'light' | 'dark']
+  changeWindowMaterial: [material: WindowMaterial]
   changeAccentColor: [color: string]
   changeFontFamily: [font: string]
   changeMonoFontFamily: [font: string]
@@ -197,6 +201,7 @@ const emit = defineEmits<{
 }>()
 
 const localAcpSettings = __SEEKCLAW_ENABLE_ACP__ && Boolean(window.seekclaw.acp)
+const activeWindowMaterial = computed<WindowMaterial>(() => props.windowMaterial === 'mica' ? 'mica' : 'acrylic')
 const section = computed(() => normalizedSection(props.activeSection))
 const workspaceExpanded = ref(true)
 const visitedWorkspacePages = ref(new Set<SettingsWorkspacePage>())
@@ -1538,6 +1543,39 @@ onBeforeUnmount(() => {
                 >
                   <Moon :size="15" />
                   <span>深色</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section v-if="supportsWindowMaterial" class="settings-group">
+            <div class="settings-row">
+              <div>
+                <strong>窗口材质</strong>
+                <small>亚克力更清晰，云母更克制；材质应用于所有左侧导航栏</small>
+              </div>
+              <div class="theme-mode-segmented">
+                <button
+                  type="button"
+                  class="theme-mode-pill"
+                  :class="{ active: activeWindowMaterial === 'acrylic' }"
+                  :aria-pressed="activeWindowMaterial === 'acrylic'"
+                  title="亚克力材质"
+                  @click="emit('changeWindowMaterial', 'acrylic')"
+                >
+                  <Layers :size="15" />
+                  <span>亚克力</span>
+                </button>
+                <button
+                  type="button"
+                  class="theme-mode-pill"
+                  :class="{ active: activeWindowMaterial === 'mica' }"
+                  :aria-pressed="activeWindowMaterial === 'mica'"
+                  title="云母材质"
+                  @click="emit('changeWindowMaterial', 'mica')"
+                >
+                  <Palette :size="15" />
+                  <span>云母</span>
                 </button>
               </div>
             </div>

@@ -2,6 +2,7 @@
 .app-shell {
   display: block;
   position: relative;
+  overflow: hidden;
   --app-menu-size: 28px;
   --app-chrome-gutter: 12px;
   --app-update-gap: 4px;
@@ -18,6 +19,51 @@
 .workspace-content,
 .app-body.sidebar-collapsed .workspace-content {
   background: var(--surface);
+}
+
+/* Keep the native Windows 11 backdrop visible through the navigation rail only.
+   The conversation surface remains opaque so desktop content cannot reduce text contrast. */
+:root[data-material="mica"][data-runtime-mode="desktop"] body,
+:root[data-material="mica"][data-runtime-mode="desktop"] #app,
+:root[data-material="mica"][data-runtime-mode="desktop"] .app-shell,
+:root[data-material="mica"][data-runtime-mode="desktop"] .app-main-layout,
+:root[data-material="mica"][data-runtime-mode="desktop"] .app-workspace-container,
+:root[data-material="mica"][data-runtime-mode="desktop"] .app-body {
+  background: transparent;
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] {
+  --mica-rail-paint:
+    linear-gradient(180deg, light-dark(rgb(255 255 255 / 10%), rgb(255 255 255 / 3%)), transparent 220px),
+    light-dark(
+      color-mix(in srgb, var(--sidebar) 82%, transparent),
+      color-mix(in srgb, var(--sidebar) 78%, transparent)
+    );
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .sidebar {
+  background: var(--mica-rail-paint);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  backdrop-filter: blur(30px) saturate(140%);
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .workspace-content {
+  background: var(--mica-rail-paint);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  backdrop-filter: blur(30px) saturate(140%);
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .workspace-main {
+  overflow: hidden;
+  border-radius: 14px 0 0 14px;
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .sidebar :is(.thread-heading-row, .project-heading-row):hover {
+  background: color-mix(in srgb, var(--surface-hover) 82%, transparent);
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .sidebar :is(.thread-heading-row, .project-heading-row).active {
+  background: color-mix(in srgb, var(--surface-active) 88%, transparent);
 }
 
 .app-shell:has(> .app-chrome-menu > .app-update-control) {
