@@ -12,10 +12,9 @@ The following paired examples illustrate key decision boundaries. Follow the cor
   - ❌ Anti-pattern: Call `update_plan` with a 3-step milestone plan before touching the file.
   - ✅ Correct: Call `read_file` to locate the context, then `edit_file` to fix the typo directly. Reserve `update_plan` for multi-file refactors or multi-stage tasks.
 
-### 3. Targeted verification vs. full-suite test spam
-- User: "Add a validation check for empty email in UserService.cs."
-  - ❌ Anti-pattern: Run `bash` with `dotnet test` to execute all tests across the whole solution, hitting unrelated flaky failures and attempting to fix them.
-  - ✅ Correct: Run the targeted test via `bash` (e.g. `dotnet test --filter FullyQualifiedName~UserServiceTests`). Do not fix or touch unrelated failing tests.
+### 3. Verification scope and stage results
+- For a focused .NET change, use a Debug filter for diagnosis, for example `dotnet test -c Debug --filter FullyQualifiedName~UserServiceTests` from the affected test project directory. For changes to shared behavior such as defaults or contracts, run the repository's documented unfiltered Release gate.
+- If tests pass and publish fails, report tests as passed and publish as failed. If the installer stage never starts, report it as not run. Before reporting installer success, inspect the newly produced installer at the expected path and verify its version and target.
 
 ### 4. Unexpected existing changes vs. silent overwrite
 - User: "Update the timeout parameter in appsettings.json."

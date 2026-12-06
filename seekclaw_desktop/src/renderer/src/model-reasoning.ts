@@ -16,9 +16,9 @@ export interface ResolvedModelReasoning {
   source: string
 }
 
-export const reasoningLevels = [
+export const reasoningLevels: { value: Exclude<ReasoningLevel, ReasoningLevel.None>; label: string; detailLabel: string }[] = [
   { value: ReasoningLevel.Auto, label: '自动', detailLabel: '自动' },
-  { value: ReasoningLevel.None, label: '关闭', detailLabel: '已关闭思考 (None)' },
+  { value: ReasoningLevel.Minimal, label: '最低', detailLabel: '最低强度 (Minimal)' },
   { value: ReasoningLevel.Low, label: '低', detailLabel: '低强度 (Low)' },
   { value: ReasoningLevel.Medium, label: '中', detailLabel: '中等强度 (Medium)' },
   { value: ReasoningLevel.High, label: '高', detailLabel: '高强度 (High)' },
@@ -32,14 +32,26 @@ export const ordinaryReasoningOptions = reasoningLevels.filter(({ value }) =>
 
 const unknownModelSelection = [ReasoningLevel.Auto, ReasoningLevel.Ultra]
 
-export function supportedReasoningLevels(reasoning?: ResolvedModelReasoning): ReasoningLevel[] {
-  return reasoning?.selectionLevels ?? unknownModelSelection
+export function selectableReasoningLevels(levels?: readonly ReasoningLevel[]): ReasoningLevel[] {
+  const selectable = levels?.filter(value => reasoningLevels.some(option => option.value === value))
+  return selectable?.some(value => value !== ReasoningLevel.Ultra) ? selectable : unknownModelSelection
 }
 
-export function effectiveReasoningLevel(
-  requested: ReasoningLevel, supported: ReasoningLevel[], fallback: ReasoningLevel = ReasoningLevel.Auto
-): ReasoningLevel {
-  if (supported.includes(requested)) return requested
-  if (supported.includes(fallback)) return fallback
-  return supported[0] ?? ReasoningLevel.Auto
+export function supportedReasoningLevels(reasoning?: ResolvedModelReasoning): ReasoningLevel[] {
+  return selectableReasoningLevels(reasoning?.selectionLevels)
+}
+
+export function normalizeReasoningLevel(value: unknown): Exclude<ReasoningLevel, ReasoningLevel.None> {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : undefined
+  return reasoningLevels.find(option => option.value === name)?.value ?? ReasoningLevel.Medium
+}
+
+export function effectiveReasoningLevel(requested: ReasoningLevel, supported: ReasoningLevel[]): ReasoningLevel {
+  const selected = normalizeReasoningLevel(requested)
+  if (supported.includes(selected)) return selected
+  const order = ordinaryReasoningOptions.map(option => option.value)
+  const medium = order.indexOf(ReasoningLevel.Medium)
+  const available = order.filter(level => supported.includes(level))
+  return available.sort((a, b) => Math.abs(order.indexOf(a) - medium) - Math.abs(order.indexOf(b) - medium))[0]
+    ?? ReasoningLevel.Auto
 }

@@ -45,7 +45,8 @@ internal static class DeepSeekOptimizationPolicy
     /// </summary>
     public static bool ShouldPassBackAnthropicThinking(LlmRequest request, ChatMessage message)
     {
-        if (message.FinishReason is "error" or "cancelled" || string.IsNullOrEmpty(message.Thinking))
+        if (message.FinishReason is "error" or "cancelled" || string.IsNullOrEmpty(message.Thinking)
+            || IsForeignThinkingSignature(message.ThinkingSignature))
             return false;
         if (Applies(request))
             return true;
@@ -53,12 +54,11 @@ internal static class DeepSeekOptimizationPolicy
     }
 
     /// <summary>
-    /// Validates that a stored thinking signature came from the active provider/model;
-    /// cross-model or legacy signatures are automatically stripped without failing the turn.
+    /// Keeps native signatures from the active model, including untagged legacy history.
     /// </summary>
     public static bool ShouldKeepThinkingSignature(LlmRequest request, ChatMessage message)
     {
-        if (string.IsNullOrEmpty(message.ThinkingSignature))
+        if (string.IsNullOrEmpty(message.ThinkingSignature) || IsForeignThinkingSignature(message.ThinkingSignature))
             return false;
         if (string.IsNullOrEmpty(message.ModelRef))
             return true;
@@ -68,6 +68,10 @@ internal static class DeepSeekOptimizationPolicy
             || string.Equals(message.ModelRef, request.Model.Id, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool IsForeignThinkingSignature(string? signature) => signature is not null
+        && (signature.StartsWith("openai-responses:", StringComparison.Ordinal)
+            || signature.StartsWith("gemini-parts-v1:", StringComparison.Ordinal));
+
     public static string ToolResultContent(string text, LlmRequest request) =>
         Applies(request) && string.IsNullOrWhiteSpace(text) ? "(no output)" : text;
 
@@ -76,7 +80,8 @@ internal static class DeepSeekOptimizationPolicy
     /// </summary>
     public static JsonObject? ThinkingWire(LlmRequest request)
     {
-        if (!UsesThinkingWire(request) || ModelCapabilityResolver.WasReasoningRejected(request.Provider, request.Model))
+        if (ReasoningLevelAdapter.WireKind(request) is not ("openai" or "anthropic")
+            || !UsesThinkingWire(request) || ModelCapabilityResolver.WasReasoningRejected(request.Provider, request.Model))
             return null;
         var effective = ReasoningLevelAdapter.Normalize(request.Provider, request.Model, request.ReasoningLevel);
         if (effective == ReasoningLevel.Auto) return null;

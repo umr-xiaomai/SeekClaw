@@ -2,7 +2,7 @@ import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it } from 'vitest'
 import ModelReasoningMenu from './ModelReasoningMenu.vue'
-import { effectiveReasoningLevel, supportedReasoningLevels } from '../model-reasoning'
+import { effectiveReasoningLevel, normalizeReasoningLevel, ordinaryReasoningOptions, supportedReasoningLevels } from '../model-reasoning'
 import { ReasoningLevel } from '../types'
 
 function renderModel(model: string, reasoningLevels?: ReasoningLevel[], reasoningLevel = ReasoningLevel.Max): Promise<string> {
@@ -60,10 +60,16 @@ describe('model reasoning menu labels', () => {
     expect(ultra).toContain('模型与强度：team/vision-model (Ultra)')
   })
 
-  it('uses the exact Runtime level order and the Runtime default for an obsolete level', () => {
-    const levels = [ReasoningLevel.Low, ReasoningLevel.XHigh, ReasoningLevel.Max, ReasoningLevel.Ultra]
-    expect(supportedReasoningLevels({ source: 'catalog', ordinaryLevels: levels.slice(0, -1), selectionLevels: levels })).toEqual(levels)
-    expect(effectiveReasoningLevel(ReasoningLevel.High, levels, ReasoningLevel.Max)).toBe(ReasoningLevel.Max)
+  it('hides the old off level and falls back to medium for an obsolete selection', async () => {
+    const levels = [ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.Medium, ReasoningLevel.Max, ReasoningLevel.Ultra]
+    expect(supportedReasoningLevels({ source: 'catalog', ordinaryLevels: levels.slice(0, -1), selectionLevels: levels })).toEqual(levels.slice(1))
+    expect(ordinaryReasoningOptions.map(option => option.value)).not.toContain(ReasoningLevel.None)
+    expect(normalizeReasoningLevel('unknown-level')).toBe(ReasoningLevel.Medium)
+    expect(normalizeReasoningLevel(' AUTO ')).toBe(ReasoningLevel.Auto)
+    expect(effectiveReasoningLevel(ReasoningLevel.High, levels)).toBe(ReasoningLevel.Medium)
+    const html = await renderModel('gateway/model', levels, ReasoningLevel.None)
+    expect(html).toMatch(/class="trigger-reasoning-label"[^>]*>中<\/span>/)
+    expect(html).not.toContain('关闭')
   })
 
   it('keeps the unconfigured-model fallback', async () => {

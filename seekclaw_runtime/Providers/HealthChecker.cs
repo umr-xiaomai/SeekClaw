@@ -17,7 +17,8 @@ public interface IHealthChecker
 }
 
 /// <summary>Probes a provider's chat/completions or messages endpoint to measure availability and latency.</summary>
-public sealed class HealthChecker(ILlmHttpFactory httpFactory, Configuration.IConfigStore configStore) : IHealthChecker
+public sealed class HealthChecker(ILlmHttpFactory httpFactory, Configuration.IConfigStore configStore,
+    IProviderManager? providerManager = null) : IHealthChecker
 {
     public IReadOnlyList<HealthCheckResult> RunChecks(Workspaces.WorkspaceInfo workspace)
     {
@@ -72,6 +73,20 @@ public sealed class HealthChecker(ILlmHttpFactory httpFactory, Configuration.ICo
 
     public async Task<HealthReport> CheckAsync(ProviderConfig provider, CancellationToken ct = default)
     {
+        if (OpenCodeRouting.IsActive(provider))
+        {
+            if (provider.Models.FirstOrDefault() is not { } model || string.IsNullOrWhiteSpace(model.Id))
+                return new HealthReport(provider.Id, false, 0, "Configure a model before probing OpenCode.");
+            if (providerManager is null)
+                return new HealthReport(provider.Id, false, 0, "The OpenCode model probe is unavailable.");
+            using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            probe.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(provider.TimeoutSeconds, 1, 15)));
+            var result = await providerManager.TestModelAsync(new ModelInfo(provider, model), probe.Token).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return new HealthReport(provider.Id, result.Success, result.LatencyMs,
+                probe.IsCancellationRequested ? "timeout" : result.Detail);
+        }
+
         var isAnthropic = provider.Kind.Equals("anthropic", StringComparison.OrdinalIgnoreCase);
         var url = isAnthropic
             ? LlmUrl.JoinV1(provider.BaseUrl, "messages")
@@ -120,14 +135,7 @@ public sealed class HealthChecker(ILlmHttpFactory httpFactory, Configuration.ICo
             }
         }
 
-        if (provider.Headers is { Count: > 0 })
-        {
-            foreach (var (headerKey, headerVal) in provider.Headers)
-            {
-                if (!string.IsNullOrWhiteSpace(headerKey))
-                    message.Headers.TryAddWithoutValidation(headerKey, headerVal);
-            }
-        }
+        ProviderRequestHeaders.Apply(message, provider, purpose: "provider-probe");
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(provider.TimeoutSeconds, 1, 15)));

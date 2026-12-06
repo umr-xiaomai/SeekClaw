@@ -43,10 +43,13 @@ public sealed partial class Agent
                     Model = candidate.Model,
                     Messages = [ChatMessage.User(input)],
                     System = instruction,
-                    Temperature = 0,
+                    Temperature = OpenCodeRouting.IsActive(candidate.Provider)
+                        ? workspace.Config?.Temperature ?? configStore.Config.Temperature
+                        : 0,
                     MaxTokens = Math.Min(candidate.Model.EffectiveMaxOutput, 1_200),
                     EnableThinking = false,
                     ReasoningLevel = ReasoningLevel.None,
+                    Purpose = "memory-extraction",
                 },
                 workspace, ct, pinnedModel).ConfigureAwait(false);
 

@@ -482,7 +482,7 @@ function loadModelReasoningDefaults(): Map<string, ReasoningLevel> {
     const stored: unknown = JSON.parse(localStorage.getItem(REASONING_DEFAULTS_STORAGE_KEY) ?? '{}')
     if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return defaults
     for (const [model, level] of Object.entries(stored)) {
-      if (model && Object.values(ReasoningLevel).includes(level as ReasoningLevel)) defaults.set(model, level as ReasoningLevel)
+      if (model) defaults.set(model, normalizeReasoningLevel(level))
     }
   } catch { /* A missing or malformed preference leaves the catalog defaults in effect. */ }
   return defaults
@@ -708,7 +708,7 @@ async function prepareDraftSession(thread: ThreadItem, scope: Record<string, unk
 function reasoningForThread(thread: ThreadItem | undefined, modelRef: string): ReasoningLevel {
   const fallback = defaultReasoningFor(modelRef)
   return effectiveReasoningLevel(thread?.sessionId ? thread.reasoningLevel ?? fallback : fallback,
-    reasoningLevelsFor(modelRef), fallback)
+    reasoningLevelsFor(modelRef))
 }
 
 const activeDefaultReasoningLevel = computed(() => defaultReasoningFor(activeModel.value))
@@ -2616,7 +2616,8 @@ async function runMessageTurn(
   const previousAcpUsage = acpTurn && thread.sessionId ? acpUsage.get(thread.sessionId) : undefined
   thread.contextBudgetNotice = undefined
   const { modelRef, reasoningLevel } = modelSettingsFor(thread)
-  const hasUnsavedReasoning = !acpOptions && nextTurnReasoning.has(thread.id)
+  const shouldSendReasoning = !acpOptions && (nextTurnReasoning.has(thread.id)
+    || (thread.reasoningLevel !== undefined && thread.reasoningLevel !== reasoningLevel))
   if (!acpOptions) {
     thread.reasoningLevel = reasoningLevel
     if (!thread.sessionId) thread.modelRef = modelRef
@@ -2690,7 +2691,7 @@ async function runMessageTurn(
       images: plainImages(images),
       sessionId: thread.sessionId,
       supportsUserQuestions: !acpOptions,
-      ...(hasUnsavedReasoning ? { reasoningLevel } : {}),
+      ...(shouldSendReasoning ? { reasoningLevel } : {}),
       ...(localAcp ? { expectedBackend: acpOptions ? 'acp' : 'native' } : {}),
       ...acpOptions,
       ...(resumeGoal ? { resumeGoal: true } : {}),

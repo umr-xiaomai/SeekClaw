@@ -12,6 +12,7 @@ public sealed class SeekClawConfig
 
     private Dictionary<string, ReasoningLevel> _reasoningPreferences = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>New-session reasoning preferences keyed by canonical provider/model reference.</summary>
+    [JsonConverter(typeof(UserReasoningPreferencesJsonConverter))]
     public Dictionary<string, ReasoningLevel> ReasoningPreferences
     {
         get => _reasoningPreferences;
@@ -48,6 +49,8 @@ public sealed class ProviderConfig
     public int TimeoutSeconds { get; set; } = 120;
     /// <summary>Optional URL used by the Desktop "fetch models" action; defaults to the provider /models endpoint.</summary>
     public string? ModelListUrl { get; set; }
+    /// <summary>Opt a custom proxy into OpenCode Go routing and request identity.</summary>
+    public bool IsOpenCode { get; set; }
     public Dictionary<string, string>? Headers { get; set; }
     /// <summary>Optional neutral-level to provider wire-value overrides.</summary>
     public Dictionary<string, string>? ReasoningEffortMap { get; set; }
@@ -73,8 +76,8 @@ public sealed class ModelConfig : IJsonOnDeserialized
 {
     public string Id { get; set; } = "";
     public string? Alias { get; set; }
-    public const int DefaultContextWindow = 128_000;
-    public const int DefaultMaxOutput = 8_192;
+    public const int DefaultContextWindow = 512_000;
+    public const int DefaultMaxOutput = 128_000;
     private const int LegacyContextWindow = 1_000_000;
     private const int LegacyMaxOutput = 128_000;
 
@@ -126,7 +129,35 @@ public sealed class ModelConfig : IJsonOnDeserialized
 
 public sealed class ModelCatalogCapabilities
 {
+    private string? _openCodeDialect;
+    private string? _openCodePlan;
+
     public string? Protocol { get; set; }
+    public string? OpenCodeDialect
+    {
+        get => _openCodeDialect;
+        set => _openCodeDialect = value?.Trim().ToLowerInvariant() switch
+        {
+            "openai" => "openai",
+            "anthropic" => "anthropic",
+            "openai-responses" => "openai-responses",
+            "gemini" => "gemini",
+            _ => null,
+        };
+    }
+    public string? OpenCodePlan
+    {
+        get => _openCodePlan;
+        set => _openCodePlan = value?.Trim().ToLowerInvariant() switch
+        {
+            "go" => "go",
+            "zen" => "zen",
+            _ => null,
+        };
+    }
+    public bool? TemperatureSupported { get; set; }
+    /// <summary>Fingerprint of the configured route that produced these observations.</summary>
+    public string? RouteFingerprint { get; set; }
     public bool? SupportsReasoning { get; set; }
     public bool? ImageInputSupported { get; set; }
     public bool? VisionStreaming { get; set; }
@@ -157,6 +188,7 @@ public sealed class ModelCapabilities
     /// <summary>Manual exact supported levels. Null delegates resolution to the catalog and built-ins; an empty list disables ordinary levels.</summary>
     public List<ReasoningLevel>? SupportedReasoningLevels { get; set; }
     /// <summary>Initial reasoning level for new sessions. Null uses the session fallback.</summary>
+    [JsonConverter(typeof(UserReasoningDefaultJsonConverter))]
     public ReasoningLevel? DefaultReasoningLevel { get; set; }
     public bool Embedding { get; set; }
     public bool Mcp { get; set; } = true;

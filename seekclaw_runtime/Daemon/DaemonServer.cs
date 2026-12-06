@@ -2209,13 +2209,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
     private static ReasoningLevel ParseReasoningLevel(JsonNode? node, ReasoningLevel fallback)
     {
-        if (node is null) return fallback;
-        var value = node is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text)
-            ? text
-            : null;
-        if (ReasoningLevelExtensions.TryParse(value, out var level)) return level;
-        throw new DaemonRequestException(
-            "params.reasoningLevel must be one of: auto, none, low, medium, high, xhigh, max, ultra");
+        return node is null ? fallback.NormalizeUserSelection() : DaemonAdminApi.ParseUserReasoningSelection(node);
     }
 
     private string WorkspaceJson(WorkspaceInfo workspace)

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Tools;
 
 namespace SeekClaw.Runtime.Providers;
@@ -19,7 +20,9 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
         var http = request.SingleSend ? httpFactory.GetSingleSendClient(request.Provider) : httpFactory.GetClient(request.Provider);
-        var url = LlmUrl.Join(request.Provider.BaseUrl, "chat/completions");
+        var url = OpenCodeRouting.IsActive(request.Provider)
+            ? OpenCodeRouting.ResolveEndpoint(request.Provider, request.Model)
+            : LlmUrl.Join(request.Provider.BaseUrl, "chat/completions");
         var hasImages = request.HasImages;
 
         using var message = new HttpRequestMessage(HttpMethod.Post, url)
@@ -53,7 +56,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         using (response)
         {
             if (!response.IsSuccessStatusCode)
-                throw await ApiError(response, request.Provider.Id, headerCts.Token).ConfigureAwait(false);
+                throw await ApiError(response, request.Provider, headerCts.Token).ConfigureAwait(false);
 
             // A few compatible gateways ignore stream=false and still return SSE. In that
             // case use the normal streaming parser instead of waiting for the event stream
@@ -83,7 +86,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                 }
 
                 var completion = DeepSeekOptimizationPolicy.ValidateCompletion(
-                    ParseCompletion(node, request.Provider.Id, request, (int)response.StatusCode), request);
+                    ParseCompletion(node, request.Provider.Id, request, (int)response.StatusCode, DeepSeekOptimizationPolicy.ExtractRetryAfter(response)), request);
                 if (completion.Thinking.Length > 0) yield return new LlmThinkingDelta(completion.Thinking);
                 foreach (var call in completion.ToolCalls)
                     yield return new LlmToolCallStarted(call.Id, call.Name);
@@ -163,6 +166,10 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                     try { node = JsonNode.Parse(sse.Data); }
                     catch (JsonException ex)
                     {
+                        if (sse.Event == "error" && OpenCodeRouting.IsActive(request.Provider))
+                            throw LlmApiErrors.FromResponsePayload(request.Provider, $"{request.Provider.Id} stream error", null,
+                                (int)response.StatusCode, retryable: true, retryAfter: DeepSeekOptimizationPolicy.ExtractRetryAfter(response),
+                                fallback: sse.Data);
                         throw new LlmException(
                             $"{request.Provider.Id} returned a malformed streaming event.",
                             retryable: true,
@@ -170,7 +177,8 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
                     }
 
                     if (sse.Event == "error" || LlmApiErrors.IsErrorPayload(node))
-                        throw LlmApiErrors.FromPayload($"{request.Provider.Id} stream error", node, (int)response.StatusCode, retryable: true);
+                        throw LlmApiErrors.FromResponsePayload(request.Provider, $"{request.Provider.Id} stream error",
+                            node, (int)response.StatusCode, retryable: true, retryAfter: DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
                     foreach (var evt in acc.Consume(node)) yield return evt;
                     if (acc.SawFinishReason) sawTerminalFrame = true;
                 }
@@ -187,14 +195,16 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         }
     }
 
-    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, LlmRequest? request = null, int? status = null)
+    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, LlmRequest? request = null, int? status = null, TimeSpan? retryAfter = null)
     {
         // Some gateways answer with a JSON array or scalar (e.g. a raw error body); the
         // indexer below would otherwise throw "The node must be of type 'JsonObject'.".
         if (root is not JsonObject obj)
             throw new LlmException($"{providerId} returned an invalid non-streaming response.", retryable: false);
         if (LlmApiErrors.IsErrorPayload(obj))
-            throw LlmApiErrors.FromPayload($"{providerId} returned an error", obj, status);
+            throw request is not null && status is { } statusCode
+                ? LlmApiErrors.FromResponsePayload(request.Provider, $"{providerId} returned an error", obj, statusCode, retryAfter: retryAfter)
+                : LlmApiErrors.FromPayload($"{providerId} returned an error", obj, status);
 
         var choice = obj["choices"]?.AsArray().FirstOrDefault();
         var message = choice?["message"];
@@ -289,10 +299,8 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
             message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         if (!string.IsNullOrWhiteSpace(provider.Organization))
             message.Headers.TryAddWithoutValidation("OpenAI-Organization", provider.Organization);
-        if (provider.Headers is not null)
-            foreach (var (name, value) in provider.Headers)
-                message.Headers.TryAddWithoutValidation(name, value);
         DeepSeekOptimizationPolicy.ApplyHeaders(message, request);
+        ProviderRequestHeaders.Apply(message, provider, request.SessionId, request.Purpose);
     }
 
     internal static JsonObject BuildBody(LlmRequest request)
@@ -377,7 +385,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
 
         var body = new JsonObject
         {
-            ["model"] = request.Model.Id,
+            ["model"] = OpenCodeRouting.ModelId(request.Provider, request.Model),
             ["messages"] = messages,
             // Vision gateways are not consistent about emitting a complete SSE response.
             // Use a normal JSON response for image turns; text-only turns retain streaming.
@@ -394,10 +402,11 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         // max_completion_tokens parameter covers it (max_tokens is rejected by OpenAI
         // reasoning endpoints). DeepSeek and other compatible gateways keep max_tokens.
         var useMaxCompletionTokens = ModelCapabilityResolver.HasCompletionTokenBudget(request.Provider, request.Model);
-        if (request.MaxTokens is { } maxTokens)
+        if (OpenCodeRouting.ClampMaxOutput(request.Provider, request.Model, request.MaxTokens) is { } maxTokens)
             body[useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
         var effort = ReasoningLevelAdapter.OpenAiEffort(request);
-        if (request.Temperature is { } temperature && ModelCapabilityResolver.AllowsOpenAiTemperature(request.Model, effort))
+        if (request.Temperature is { } temperature && (OpenCodeRouting.IsActive(request.Provider)
+                ? OpenCodeRouting.AllowsTemperature(request) : ModelCapabilityResolver.AllowsOpenAiTemperature(request.Model, effort)))
             body["temperature"] = temperature;
         if (effort is not null)
             body["reasoning_effort"] = effort;
@@ -442,14 +451,14 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         return content;
     }
 
-    private static async Task<LlmException> ApiError(HttpResponseMessage response, string providerId, CancellationToken ct)
+    private static async Task<LlmException> ApiError(HttpResponseMessage response, ProviderConfig provider, CancellationToken ct)
     {
         var status = (int)response.StatusCode;
         var body = "";
         try { body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false); }
         catch { /* body unavailable */ }
 
-        return LlmApiErrors.FromBody(providerId, status, body, DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
+        return OpenCodeRouting.CreateError(provider, status, body, DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
     }
 
     internal static string ExtractErrorMessage(string body)

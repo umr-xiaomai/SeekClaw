@@ -91,8 +91,8 @@ public sealed class ProviderTests : IDisposable
         foreach (var model in models.Where(m => m.Id != "rich"))
         {
             Assert.Null(model.DetectedContextWindow);
-            Assert.Equal(128_000, model.EffectiveContextWindow);
-            Assert.Equal(8_192, model.EffectiveMaxOutput);
+            Assert.Equal(512_000, model.EffectiveContextWindow);
+            Assert.Equal(128_000, model.EffectiveMaxOutput);
         }
         Assert.Equal(2, _store.Config.Providers[0].Models.Count); // Discovery never imports or saves.
     }
@@ -1504,7 +1504,7 @@ public sealed class ProviderTests : IDisposable
                 return TestRequest(candidate);
             }, null, CancellationToken.None)) { }
         });
-        Assert.Equal([("alpha/big", 200_000), ("beta/tiny", 128_000)], prepared);
+        Assert.Equal([("alpha/big", 200_000), ("beta/tiny", 512_000)], prepared);
         Assert.Equal("beta/tiny", ex.Candidate.Ref);
         Assert.Equal(1, alpha.Calls);
         Assert.Equal(1, beta.Calls);

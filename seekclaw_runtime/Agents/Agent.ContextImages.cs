@@ -160,13 +160,22 @@ public sealed partial class Agent
         return rows;
     }
 
-    private static bool FitsVisionRequestBody(LlmRequest request, int limit)
+    internal static bool FitsVisionRequestBody(LlmRequest request, int limit)
     {
         if (!request.HasImages) return true;
-        if (request.Messages.SelectMany(message => message.Images ?? []).Sum(image => (long)image.Data.Length) >= limit)
+        var wireKind = ContextRequestBudget.WireKind(request).ToLowerInvariant();
+        // These adapters can omit tool images, so only user images give a guaranteed lower bound.
+        var imageRows = wireKind is "gemini" or "openai-responses"
+            ? request.Messages.Where(message => message.Role == ChatRole.User) : request.Messages;
+        if (imageRows.SelectMany(message => message.Images ?? []).Sum(image => (long)image.Data.Length) >= limit)
             return false;
-        var body = ContextRequestBudget.IsAnthropic(request)
-            ? AnthropicClient.BuildBody(request) : OpenAiCompatibleClient.BuildBody(request);
+        var body = wireKind switch
+        {
+            "anthropic" => AnthropicClient.BuildBody(request),
+            "openai-responses" => OpenAiResponsesClient.BuildBody(request),
+            "gemini" => GeminiClient.BuildBody(request),
+            _ => OpenAiCompatibleClient.BuildBody(request),
+        };
         return Encoding.UTF8.GetByteCount(body.ToJsonString()) <= limit;
     }
 

@@ -122,6 +122,8 @@ public sealed record LlmRequest
     public ReasoningLevel ReasoningLevel { get; init; } = ReasoningLevel.Medium;
     /// <summary>Enables the opt-in DeepSeek optimization policy for this request.</summary>
     public bool OptimizeDeepSeek { get; init; }
+    /// <summary>Local conversation identity, hashed before use in provider headers.</summary>
+    public string? SessionId { get; init; }
     /// <summary>Optional transport-level intent tag (e.g. "compaction" or "session-title").</summary>
     public string? Purpose { get; init; }
     internal bool HasImages => Messages.Any(message => message.Images is { Count: > 0 });

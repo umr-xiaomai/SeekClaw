@@ -95,6 +95,39 @@ public sealed class ReasoningCapabilitiesTests
     }
 
     [Fact]
+    public void LegacyOffPreference_FallsBackToMediumAndSendsSupportedEffort()
+    {
+        var request = NewRequest("gpt-5.4", "openai", ReasoningLevel.None);
+        var config = new SeekClawConfig();
+        config.ReasoningPreferences[ModelCapabilityResolver.PreferenceKey(request.Provider, request.Model)] = ReasoningLevel.None;
+
+        var level = ModelCapabilityResolver.ResolveMainDefault(config, request.Provider, request.Model);
+
+        Assert.Equal(ReasoningLevel.Medium, level);
+        Assert.Equal("medium", OpenAiCompatibleClient.BuildBody(request with { ReasoningLevel = level })["reasoning_effort"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void ConfigJson_RecoversUnrecognizedUserSelectionsWithoutDiscardingModelConfig()
+    {
+        var config = JsonSerializer.Deserialize("""
+            {"reasoningPreferences":{"provider/first":"future-level","provider/second":0,"provider/third":"high"},
+             "providers":[{"id":"provider","models":[{"id":"first","capabilities":{
+                "defaultReasoningLevel":"unknown","supportedReasoningLevels":["none","medium","high"]}},
+                {"id":"second","capabilities":{"defaultReasoningLevel":"none"}},{"id":"third"}]}]}
+            """, SeekClawJsonContext.Default.SeekClawConfig)!;
+        var provider = Assert.Single(config.Providers);
+
+        Assert.Equal(ReasoningLevel.Medium, config.ReasoningPreferences["provider/first"]);
+        Assert.Equal(ReasoningLevel.Medium, config.ReasoningPreferences["provider/second"]);
+        Assert.Equal(ReasoningLevel.High, config.ReasoningPreferences["provider/third"]);
+        Assert.Equal(ReasoningLevel.Medium, provider.Models[0].Capabilities.DefaultReasoningLevel);
+        Assert.Equal(ReasoningLevel.Medium, provider.Models[1].Capabilities.DefaultReasoningLevel);
+        Assert.Null(provider.Models[2].Capabilities.DefaultReasoningLevel);
+        Assert.Contains(ReasoningLevel.None, provider.Models[0].Capabilities.SupportedReasoningLevels!);
+    }
+
+    [Fact]
     public void ConfigJson_RoundTripsCatalogManualPreferenceAndDelegationProvenance()
     {
         var config = JsonSerializer.Deserialize("""

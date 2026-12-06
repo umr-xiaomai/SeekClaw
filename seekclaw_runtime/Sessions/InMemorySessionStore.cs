@@ -58,7 +58,7 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
             Workspace = workspace.Root,
             ParentSessionId = string.IsNullOrWhiteSpace(parentSessionId) ? null : parentSessionId,
             ModelRef = modelRef,
-            ReasoningLevel = reasoningLevel,
+            ReasoningLevel = reasoningLevel.NormalizeUserSelection(),
             NetworkEnabled = networkEnabled,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
@@ -211,7 +211,7 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
         {
             var bindingNewModel = modelRef is not null && session.Header.ModelRef is null;
             if (reasoningLevel.HasValue && (!setReasoningLevelOnlyWhenBinding || bindingNewModel))
-                session.Header.ReasoningLevel = reasoningLevel.Value;
+                session.Header.ReasoningLevel = reasoningLevel.Value.NormalizeUserSelection();
             if ((modelRef is not null || clearModelRef) && (!setModelRefIfMissing || session.Header.ModelRef is null))
                 session.Header.ModelRef = modelRef;
         }

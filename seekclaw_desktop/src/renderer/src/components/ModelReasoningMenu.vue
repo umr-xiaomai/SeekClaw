@@ -3,7 +3,7 @@ import { Check, ChevronLeft, ChevronRight, RotateCw, Search } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { formatModelName } from '../app-helpers'
 import { vAppOverlay } from '../app-overlay'
-import { effectiveReasoningLevel, reasoningLevels, supportedReasoningLevels } from '../model-reasoning'
+import { effectiveReasoningLevel, reasoningLevels, selectableReasoningLevels } from '../model-reasoning'
 import { ReasoningLevel } from '../types'
 import ReasoningIntensitySlider from './ReasoningIntensitySlider.vue'
 
@@ -51,9 +51,9 @@ let resizeObserver: ResizeObserver | undefined
 let resizeFrame: number | undefined
 let keyboardOpened = false
 
-const availableLevels = computed(() => props.reasoningLevels ?? supportedReasoningLevels())
+const availableLevels = computed(() => selectableReasoningLevels(props.reasoningLevels))
 const supportsReasoning = computed(() => availableLevels.value.length > 0)
-const effectiveLevel = computed(() => effectiveReasoningLevel(props.reasoningLevel, availableLevels.value, props.defaultReasoningLevel))
+const effectiveLevel = computed(() => effectiveReasoningLevel(props.reasoningLevel, availableLevels.value))
 const hasUltra = computed(() => availableLevels.value.includes(ReasoningLevel.Ultra))
 const resetLevel = computed(() => effectiveReasoningLevel(props.defaultReasoningLevel ?? ReasoningLevel.Auto, availableLevels.value))
 const steps = computed(() => availableLevels.value.flatMap(value => {

@@ -2,6 +2,7 @@
 import { ChevronDown, Gauge, Info, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ReasoningLevel } from '../types'
+import { normalizeReasoningLevel } from '../model-reasoning'
 import { vAppOverlay } from '../app-overlay'
 
 const props = withDefaults(defineProps<{
@@ -22,9 +23,9 @@ const levels = [
   { value: ReasoningLevel.Ultra, label: '超级(ultra)', extended: true }
 ] as const
 
-const labels: Record<ReasoningLevel, string> = {
+const labels: Record<Exclude<ReasoningLevel, ReasoningLevel.None>, string> = {
   [ReasoningLevel.Auto]: '自动',
-  [ReasoningLevel.None]: '关闭(none)',
+  [ReasoningLevel.Minimal]: '最低(minimal)',
   [ReasoningLevel.Low]: '低(low)',
   [ReasoningLevel.Medium]: '中(medium)',
   [ReasoningLevel.High]: '高(high)',
@@ -38,7 +39,8 @@ const trigger = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
 const open = ref(false)
 const menuStyle = ref<Record<string, string>>({})
-const selectedIndex = computed(() => levels.findIndex((level) => level.value === props.modelValue))
+const selectedLevel = computed(() => normalizeReasoningLevel(props.modelValue))
+const selectedIndex = computed(() => levels.findIndex((level) => level.value === selectedLevel.value))
 const fillPercent = computed(() => {
   const index = Math.max(0, selectedIndex.value)
   return `${index / (levels.length - 1) * 100}%`
@@ -144,7 +146,7 @@ onBeforeUnmount(removeListeners)
       @keydown="handleKeydown"
     >
       <Gauge :size="15" />
-      <span>思考深度：{{ labels[modelValue] }}</span>
+      <span>思考深度：{{ labels[selectedLevel] }}</span>
       <ChevronDown :size="13" class="reasoning-chevron" :class="{ rotated: open }" />
     </button>
 
@@ -161,7 +163,7 @@ onBeforeUnmount(removeListeners)
           @keydown="handleKeydown"
         >
           <header class="reasoning-popover-header">
-            <div><strong>思考深度</strong><small>固定档位 · 当前为{{ labels[modelValue] }}</small></div>
+            <div><strong>思考深度</strong><small>固定档位 · 当前为{{ labels[selectedLevel] }}</small></div>
             <button type="button" class="reasoning-close" title="收起" aria-label="收起思考深度设置" @click="hide(true)"><X :size="15" /></button>
           </header>
 

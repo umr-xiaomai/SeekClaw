@@ -35,6 +35,7 @@ internal static class SessionTitleGenerator
             MaxTokens = Math.Min(256, model.Model.EffectiveMaxOutput),
             EnableThinking = false,
             ReasoningLevel = ReasoningLevel.None,
+            Purpose = "session-title",
         }, workspace.Config, ct,
             candidate => string.Equals(candidate.Ref, model.Ref, StringComparison.OrdinalIgnoreCase), pinnedModel).ConfigureAwait(false))
         {

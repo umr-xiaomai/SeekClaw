@@ -12,6 +12,7 @@ export interface ProjectItem {
 export enum ReasoningLevel {
   Auto = 'auto',
   None = 'none',
+  Minimal = 'minimal',
   Low = 'low',
   Medium = 'medium',
   High = 'high',

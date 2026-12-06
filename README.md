@@ -290,7 +290,7 @@ SeekClaw/
 
 ### 全局配置
 
-全局配置位于 `~/.seekclaw/config.json`。下例中的 API Key 和模型 ID 请换成实际值。模型容量可自动解析，也可用 `contextWindow` 和 `maxOutput` 手动设置。未知模型的估算值为 128,000 上下文 Token 和 8,192 输出 Token。
+全局配置位于 `~/.seekclaw/config.json`。下例中的 API Key 和模型 ID 请换成实际值。模型容量可自动解析，也可用 `contextWindow` 和 `maxOutput` 手动设置。缺少供应商检测值和内置容量时，上下文估算为 512,000 Token，输出估算最多为 128,000 Token，且不超过已解析上下文的四分之一。
 
 ```json
 {

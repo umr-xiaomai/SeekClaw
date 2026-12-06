@@ -40,6 +40,52 @@ public sealed class ReasoningLevelJsonConverter : JsonConverter<ReasoningLevel>
         writer.WriteStringValue(value.ToWireValue());
 }
 
+internal sealed class UserReasoningDefaultJsonConverter : JsonConverter<ReasoningLevel?>
+{
+    public override ReasoningLevel? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        ReadSelection(ref reader);
+
+    public override void Write(Utf8JsonWriter writer, ReasoningLevel? value, JsonSerializerOptions options)
+    {
+        if (value is { } level) writer.WriteStringValue(level.NormalizeUserSelection().ToWireValue());
+        else writer.WriteNullValue();
+    }
+
+    internal static ReasoningLevel ReadSelection(ref Utf8JsonReader reader)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+            return ReasoningLevelExtensions.ParseUserSelection(reader.GetString());
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var number))
+            return ((ReasoningLevel)number).NormalizeUserSelection();
+        reader.Skip();
+        return ReasoningLevel.Medium;
+    }
+}
+
+internal sealed class UserReasoningPreferencesJsonConverter : JsonConverter<Dictionary<string, ReasoningLevel>>
+{
+    public override Dictionary<string, ReasoningLevel> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject) throw new JsonException("Expected reasoning preferences object.");
+        var preferences = new Dictionary<string, ReasoningLevel>(StringComparer.OrdinalIgnoreCase);
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            var model = reader.GetString()!;
+            if (!reader.Read()) throw new JsonException("Missing reasoning preference.");
+            preferences[model] = UserReasoningDefaultJsonConverter.ReadSelection(ref reader);
+        }
+        if (reader.TokenType != JsonTokenType.EndObject) throw new JsonException("Incomplete reasoning preferences object.");
+        return preferences;
+    }
+
+    public override void Write(Utf8JsonWriter writer, Dictionary<string, ReasoningLevel> value, JsonSerializerOptions options)
+    {
+        writer.WriteStartObject();
+        foreach (var (model, level) in value) writer.WriteString(model, level.NormalizeUserSelection().ToWireValue());
+        writer.WriteEndObject();
+    }
+}
+
 public static class ReasoningLevelExtensions
 {
     public static string ToWireValue(this ReasoningLevel level) => level switch
@@ -55,6 +101,13 @@ public static class ReasoningLevelExtensions
         ReasoningLevel.Minimal => "minimal",
         _ => throw new ArgumentOutOfRangeException(nameof(level)),
     };
+
+    internal static ReasoningLevel NormalizeUserSelection(this ReasoningLevel level) =>
+        level != ReasoningLevel.None && Enum.IsDefined(level) ? level : ReasoningLevel.Medium;
+
+    internal static ReasoningLevel ParseUserSelection(string? value) =>
+        TryParse(value, out var level) && string.Equals(value?.Trim(), level.ToWireValue(), StringComparison.OrdinalIgnoreCase)
+            ? level.NormalizeUserSelection() : ReasoningLevel.Medium;
 
     public static bool IsOrdinary(this ReasoningLevel level) =>
         level is ReasoningLevel.None or ReasoningLevel.Minimal or ReasoningLevel.Low or ReasoningLevel.Medium
@@ -109,7 +162,8 @@ public static class ReasoningLevelAdapter
     internal static ReasoningLevel ClosestOrdinary(IReadOnlyList<ReasoningLevel> levels, ReasoningLevel requested)
     {
         if (!requested.IsOrdinary()) return ReasoningLevel.Auto;
-        return levels.OrderBy(level => Math.Abs(level.StrengthRank() - requested.StrengthRank()))
+        return levels.Where(level => level != ReasoningLevel.None)
+            .OrderBy(level => Math.Abs(level.StrengthRank() - requested.StrengthRank()))
             .ThenBy(level => level.StrengthRank())
             .FirstOrDefault(ReasoningLevel.Auto);
     }
@@ -181,7 +235,8 @@ public static class ReasoningLevelAdapter
             _ => 0.0,
         };
 
-        var maxOutput = request.MaxTokens ?? request.Model.EffectiveMaxOutput;
+        var requestedOutput = request.MaxTokens ?? ModelCapabilityResolver.ResolveCapacity(request.Provider, request.Model).MaxOutput;
+        var maxOutput = OpenCodeRouting.ClampMaxOutput(request.Provider, request.Model, requestedOutput) ?? requestedOutput;
         if (maxOutput < 2_048) return 0;
         var answerReserve = Math.Min(4_096, Math.Max(1_024, maxOutput / 4));
         var budgetCap = maxOutput - answerReserve;
@@ -189,13 +244,21 @@ public static class ReasoningLevelAdapter
         return Math.Min(requested, budgetCap);
     }
 
-    internal static bool HasWireReasoning(LlmRequest request)
+    // Inspect the candidate dialect without validating the route before ProviderManager handles errors.
+    internal static string WireKind(LlmRequest request) => OpenCodeRouting.IsActive(request.Provider)
+        ? OpenCodeRouting.KindForCapabilities(request.Provider, request.Model) : request.Provider.Kind.ToLowerInvariant();
+
+    internal static bool HasWireReasoning(LlmRequest request) => WireKind(request) switch
     {
-        if (DeepSeekOptimizationPolicy.ThinkingWire(request) is not null) return true;
-        if (ModelCapabilityResolver.IsAnthropic(request.Provider))
-            return AnthropicAdaptiveEffort(request) is not null || AnthropicBudget(request) > 0;
-        return OpenAiEffort(request) is not null;
-    }
+        "openai" => DeepSeekOptimizationPolicy.ThinkingWire(request) is not null || OpenAiEffort(request) is not null,
+        "anthropic" => DeepSeekOptimizationPolicy.UsesThinkingWire(request)
+            ? DeepSeekOptimizationPolicy.ThinkingWire(request) is not null
+                || DeepSeekOptimizationPolicy.AnthropicOutputConfigWire(request) is not null
+            : AnthropicAdaptiveEffort(request) is not null || AnthropicBudget(request) > 0,
+        "openai-responses" => OpenAiEffort(request) is not null,
+        "gemini" => GeminiClient.HasWireReasoning(request),
+        _ => false,
+    };
 
     internal static bool IsDeepSeek(ProviderConfig provider, ModelConfig model) =>
         provider.Id.Contains("deepseek", StringComparison.OrdinalIgnoreCase)

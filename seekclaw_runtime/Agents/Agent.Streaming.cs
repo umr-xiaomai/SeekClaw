@@ -56,8 +56,8 @@ public sealed partial class Agent
             : [];
         var systemPrompt = await ComposeSystemPromptAsync(workspace, model, tools, effectiveNetwork, ct).ConfigureAwait(false);
         systemPrompt = supplementPrompt?.Invoke(systemPrompt) ?? systemPrompt;
-        if (isChild) selection = ModelCapabilityResolver.ResolveChildDefault(model.Provider, model.Model);
-        else if (selection == ReasoningLevel.Ultra) systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools);
+        selection = isChild ? ModelCapabilityResolver.ResolveChildDefault(model.Provider, model.Model) : selection.NormalizeUserSelection();
+        if (!isChild && selection == ReasoningLevel.Ultra) systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools);
 
         const string projectionKey = "history-images-v1";
         var source = BuildContextCompactionSource(session, includeImages: true, turnInstructions, turn);
@@ -75,6 +75,7 @@ public sealed partial class Agent
             ThinkingBudgetTokens = config.Agent.ThinkingBudgetTokens,
             ReasoningLevel = selection,
             OptimizeDeepSeek = config.Routing.DeepSeekOptimizationEnabled,
+            SessionId = session.Header.Id,
         };
         if (model.Provider.MaxVisionRequestBytes is > 0 and var hardLimit && turn.LiveStartIndex is { } live
             && ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model))

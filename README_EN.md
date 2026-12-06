@@ -290,7 +290,7 @@ SeekClaw/
 
 ### Global Configuration
 
-Global configuration lives in `~/.seekclaw/config.json`. Replace the API keys and model IDs in this example with your own. SeekClaw can resolve model capacity automatically, or you can set `contextWindow` and `maxOutput` manually. Unknown models default to an estimated 128,000 context tokens and 8,192 output tokens.
+Global configuration lives in `~/.seekclaw/config.json`. Replace the API keys and model IDs in this example with your own. SeekClaw can resolve model capacity automatically, or you can set `contextWindow` and `maxOutput` manually. When provider metadata and built-in limits are unavailable, context defaults to an estimated 512,000 tokens. The output estimate is capped at 128,000 tokens or one-quarter of the resolved context window, whichever is smaller.
 
 ```json
 {

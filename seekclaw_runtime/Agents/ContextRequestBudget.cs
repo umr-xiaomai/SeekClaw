@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
 
@@ -46,14 +47,18 @@ public static class ContextRequestBudget
         int? outputReserveTokens = null, int? safetyMarginTokens = null, string? projectionKey = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var contextWindow = Math.Max(0, request.Model.EffectiveContextWindow);
-        var outputReserve = Math.Max(0, outputReserveTokens ?? request.MaxTokens ?? request.Model.EffectiveMaxOutput);
+        var wireKind = WireKind(request).ToLowerInvariant();
+        var capacity = ModelCapabilityResolver.ResolveCapacity(request.Provider, request.Model);
+        var contextWindow = Math.Max(0, capacity.ContextWindow);
+        var requestedOutput = request.MaxTokens ?? capacity.MaxOutput;
+        var wireOutput = OpenCodeRouting.ClampMaxOutput(request.Provider, request.Model, requestedOutput) ?? requestedOutput;
+        var outputReserve = Math.Max(0, outputReserveTokens ?? wireOutput);
         var safetyMargin = Math.Max(0, safetyMarginTokens ?? Math.Clamp(contextWindow / 20, 64, 1_500));
-        var usesAnchor = IsCompatible(request, anchor, projectionKey);
-        var input = usesAnchor ? anchor!.RealInputTokens : EstimateFixedInput(request);
+        var usesAnchor = IsCompatible(request, anchor, projectionKey, wireKind);
+        var input = usesAnchor ? anchor!.RealInputTokens : EstimateFixedInput(request, wireKind);
         var start = usesAnchor ? anchor!.PrefixMessageCount : 0;
         for (var index = start; index < request.Messages.Count; index++)
-            input = SaturatingAdd(input, EstimateMessage(request, request.Messages[index]));
+            input = SaturatingAdd(input, EstimateMessage(request, request.Messages[index], wireKind));
         return new ContextRequestEstimate(contextWindow, outputReserve, safetyMargin, input, usesAnchor);
     }
 
@@ -64,7 +69,7 @@ public static class ContextRequestBudget
         ArgumentNullException.ThrowIfNull(usage);
         return usage.GetReported().TotalInputTokens is > 0 and var inputTokens
             ? new ContextInputTokenAnchor(AnchorVersion, ShapeDigest(request, projectionKey), request.Messages.Count,
-                PrefixDigest(request.Messages, request.Messages.Count), inputTokens)
+                PrefixDigest(request.Messages, request.Messages.Count, IsGemini(request)), inputTokens)
             : null;
     }
 
@@ -79,7 +84,8 @@ public static class ContextRequestBudget
 
     private static ToolContextUsage? EstimateToolContext(LlmRequest request)
     {
-        var toolCount = request.Model.Capabilities.ToolCalling ? request.Tools.Count : 0;
+        var gemini = IsGemini(request);
+        var toolCount = SendsToolDefinitions(request, gemini) ? request.Tools.Count : 0;
         var callCount = 0;
         long tokens = 0;
         if (toolCount > 0)
@@ -89,7 +95,7 @@ public static class ContextRequestBudget
         foreach (var message in request.Messages)
         {
             if (message.Role == ChatRole.Tool)
-                tokens = SaturatingAdd(tokens, EstimateToolResult(message));
+                tokens = SaturatingAdd(tokens, EstimateToolResult(message, gemini));
             if (message.Role != ChatRole.Assistant || message.ToolCalls is not { } calls) continue;
             callCount += calls.Count;
             foreach (var call in calls)
@@ -100,13 +106,15 @@ public static class ContextRequestBudget
 
     internal static long EstimateMessageSequence(LlmRequest request, IReadOnlyList<ChatMessage> messages)
     {
+        var wireKind = WireKind(request).ToLowerInvariant();
         long tokens = 0;
-        foreach (var message in messages) tokens = SaturatingAdd(tokens, EstimateMessage(request, message));
+        foreach (var message in messages) tokens = SaturatingAdd(tokens, EstimateMessage(request, message, wireKind));
         return tokens;
     }
 
-    internal static long EstimateToolResult(ChatMessage message) =>
-        MessageOverhead + TextTokens(message.Text) + TextTokens(message.ToolCallId)
+    internal static long EstimateToolResult(ChatMessage message, bool gemini = false) =>
+        MessageOverhead + TextTokens(gemini && message.ToolSuccess && message.ToolStructuredContent is JsonObject structured
+            ? structured.ToJsonString() : message.Text) + TextTokens(message.ToolCallId)
         + (long)(message.Images?.Count ?? 0) * ImageEstimate;
 
     internal static long TextTokens(string? text)
@@ -118,11 +126,13 @@ public static class ContextRequestBudget
         return (quarterTokens + 3) / 4;
     }
 
-    private static long EstimateFixedInput(LlmRequest request)
+    private static bool SendsToolDefinitions(LlmRequest request, bool gemini) => gemini || request.Model.Capabilities.ToolCalling;
+
+    private static long EstimateFixedInput(LlmRequest request, string wireKind)
     {
         var input = (long)MessageOverhead;
         if (!string.IsNullOrEmpty(request.System)) input += MessageOverhead + TextTokens(request.System);
-        if (request.Model.Capabilities.ToolCalling)
+        if (SendsToolDefinitions(request, wireKind == "gemini"))
         {
             foreach (var tool in request.Tools)
                 input += EstimateToolDefinition(tool);
@@ -133,15 +143,18 @@ public static class ContextRequestBudget
     internal static long EstimateToolDefinition(ToolDefinition tool) =>
         MessageOverhead + TextTokens(tool.Name) + TextTokens(tool.Description) + TextTokens(tool.Parameters.ToJsonString());
 
-    private static long EstimateMessage(LlmRequest request, ChatMessage message)
+    private static long EstimateMessage(LlmRequest request, ChatMessage message, string wireKind)
     {
-        if (message.Role == ChatRole.Tool) return EstimateToolResult(message);
+        if (message.Role == ChatRole.Tool) return EstimateToolResult(message, wireKind == "gemini");
         if (message.Role == ChatRole.User)
             return MessageOverhead + TextTokens(message.Text) + (long)(message.Images?.Count ?? 0) * ImageEstimate;
-        if (message.Role != ChatRole.Assistant) return 0; // System is sent separately via LlmRequest.System.
+        if (message.Role == ChatRole.System)
+            return (wireKind is "openai-responses" or "gemini") && !string.IsNullOrEmpty(message.Text)
+                ? MessageOverhead + TextTokens(message.Text) : 0;
+        if (message.Role != ChatRole.Assistant) return 0;
 
         var tokens = MessageOverhead + TextTokens(message.AssistantHistoryText());
-        if (IsAnthropic(request))
+        if (wireKind == "anthropic")
         {
             if (DeepSeekOptimizationPolicy.ShouldPassBackAnthropicThinking(request, message))
             {
@@ -150,7 +163,7 @@ public static class ContextRequestBudget
                     tokens += TextTokens(message.ThinkingSignature);
             }
         }
-        else if (message.FinishReason is not ("error" or "cancelled")
+        else if (wireKind == "openai" && message.FinishReason is not ("error" or "cancelled")
                  && DeepSeekOptimizationPolicy.ShouldPassBackOpenAiReasoning(request, message))
         {
             tokens += TextTokens(message.Thinking);
@@ -166,18 +179,27 @@ public static class ContextRequestBudget
     private static long EstimateToolCall(ToolCallRequest call) =>
         MessageOverhead + TextTokens(call.Id) + TextTokens(call.Name) + TextTokens(call.ArgumentsJson);
 
-    private static bool IsCompatible(LlmRequest request, ContextInputTokenAnchor? anchor, string? projectionKey) =>
+    private static bool IsCompatible(LlmRequest request, ContextInputTokenAnchor? anchor, string? projectionKey,
+        string wireKind) =>
         anchor is { Version: AnchorVersion, RealInputTokens: > 0, PrefixMessageCount: >= 0 }
         && anchor.PrefixMessageCount <= request.Messages.Count
-        && !AppendsToExistingWireMessage(request, anchor.PrefixMessageCount)
+        && !AppendsToExistingWireMessage(request, anchor.PrefixMessageCount, wireKind)
         && string.Equals(anchor.RequestShapeDigest, ShapeDigest(request, projectionKey), StringComparison.Ordinal)
-        && string.Equals(anchor.PrefixDigest, PrefixDigest(request.Messages, anchor.PrefixMessageCount), StringComparison.Ordinal);
+        && string.Equals(anchor.PrefixDigest, PrefixDigest(request.Messages, anchor.PrefixMessageCount, wireKind == "gemini"), StringComparison.Ordinal);
 
-    private static bool AppendsToExistingWireMessage(LlmRequest request, int boundary)
+    private static bool AppendsToExistingWireMessage(LlmRequest request, int boundary, string wireKind)
     {
-        if (!IsAnthropic(request) || boundary == 0 || boundary == request.Messages.Count) return false;
-        var previous = request.Messages[boundary - 1].Role;
+        if (boundary == request.Messages.Count) return false;
         var next = request.Messages[boundary].Role;
+        if (wireKind == "gemini")
+        {
+            // Gemini batches tool results with the preceding call and moves system rows to systemInstruction.
+            return (boundary > 0 && next == ChatRole.Tool
+                && request.Messages[boundary - 1].Role is ChatRole.Assistant or ChatRole.Tool)
+                || request.Messages.Skip(boundary).Any(message => message.Role == ChatRole.System && message.Text.Length > 0);
+        }
+        if (wireKind != "anthropic" || boundary == 0) return false;
+        var previous = request.Messages[boundary - 1].Role;
         if (previous == ChatRole.Tool && next == ChatRole.Tool) return true;
         if (!DeepSeekOptimizationPolicy.Applies(request)) return false;
         // The optimized Anthropic adapter joins user blocks and tool results, even across empty
@@ -191,15 +213,45 @@ public static class ContextRequestBudget
             || message.AssistantHistoryText().Length > 0
             || DeepSeekOptimizationPolicy.ShouldPassBackAnthropicThinking(request, message));
 
+    internal static string WireKind(LlmRequest request) => OpenCodeRouting.ResolveKind(request.Provider, request.Model);
+
     internal static bool IsAnthropic(LlmRequest request) =>
-        string.Equals(request.Provider.Kind, "anthropic", StringComparison.OrdinalIgnoreCase);
+        string.Equals(WireKind(request), "anthropic", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsGemini(LlmRequest request) =>
+        string.Equals(WireKind(request), "gemini", StringComparison.OrdinalIgnoreCase);
+
+    internal static void AddRouteIdentity(ContextContentDigest hash, LlmRequest request)
+    {
+        var provider = request.Provider;
+        var plan = OpenCodeRouting.Plan(provider);
+        hash.Add(provider.Id);
+        hash.Add(WireKind(request));
+        if (plan is not null)
+        {
+            hash.Add(plan);
+            hash.Add(EndpointIdentity(OpenCodeRouting.ResolveEndpoint(provider, request.Model), preserveSpelling: false));
+        }
+        else
+        {
+            hash.Add(EndpointIdentity(provider.BaseUrl, preserveSpelling: true));
+        }
+    }
+
+    private static string? EndpointIdentity(string url, bool preserveSpelling)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        // Keep the legacy spelling when there is nothing to sanitize. Gateway credentials
+        // can be carried in user info or query values, neither of which belongs in a digest.
+        if (preserveSpelling && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0)
+            return url;
+        return uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+    }
 
     private static string ShapeDigest(LlmRequest request, string? projectionKey)
     {
         using var hash = new ContextContentDigest();
-        hash.Add(request.Provider.Id);
-        hash.Add(request.Provider.Kind);
-        hash.Add(request.Provider.BaseUrl);
+        AddRouteIdentity(hash, request);
         hash.Add(request.Provider.Organization);
         hash.Add(request.Model.Id);
         hash.Add(request.Purpose);
@@ -209,9 +261,10 @@ public static class ContextRequestBudget
         hash.Add(request.EnableThinking);
         hash.Add((int)request.ReasoningLevel);
         hash.Add(request.EnableThinking ? request.ThinkingBudgetTokens : 0);
-        hash.Add(request.Model.Capabilities.ToolCalling);
+        var sendsTools = SendsToolDefinitions(request, IsGemini(request));
+        hash.Add(sendsTools);
         hash.Add(request.System);
-        if (request.Model.Capabilities.ToolCalling)
+        if (sendsTools)
         {
             hash.Add(request.Tools.Count);
             foreach (var tool in request.Tools)
@@ -224,11 +277,11 @@ public static class ContextRequestBudget
         return hash.Finish();
     }
 
-    private static string PrefixDigest(IReadOnlyList<ChatMessage> messages, int count)
+    private static string PrefixDigest(IReadOnlyList<ChatMessage> messages, int count, bool gemini)
     {
         using var hash = new ContextContentDigest();
         hash.Add(count);
-        for (var index = 0; index < count; index++) hash.AddMessage(messages[index]);
+        for (var index = 0; index < count; index++) hash.AddMessage(messages[index], includeStructuredToolContent: gemini);
         return hash.Finish();
     }
 
@@ -272,7 +325,7 @@ internal sealed class ContextContentDigest : IDisposable
         }
     }
 
-    public void AddMessage(ChatMessage message)
+    public void AddMessage(ChatMessage message, bool includeStructuredToolContent = false)
     {
         Add((int)message.Role);
         Add(message.Text);
@@ -283,6 +336,8 @@ internal sealed class ContextContentDigest : IDisposable
         Add(message.ToolCallId);
         Add(message.ToolName);
         Add(message.ToolSuccess);
+        if (includeStructuredToolContent && message.Role == ChatRole.Tool && message.ToolSuccess)
+            Add((message.ToolStructuredContent as JsonObject)?.ToJsonString());
         Add(message.ToolCalls?.Count ?? 0);
         if (message.ToolCalls is not null)
         {

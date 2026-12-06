@@ -102,7 +102,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             Workspace = workspace.IsGlobal ? null : Path.GetFullPath(workspace.Root),
             ParentSessionId = string.IsNullOrWhiteSpace(parentSessionId) ? null : parentSessionId,
             ModelRef = modelRef,
-            ReasoningLevel = reasoningLevel,
+            ReasoningLevel = reasoningLevel.NormalizeUserSelection(),
             NetworkEnabled = networkEnabled,
             CreatedAt = now,
             UpdatedAt = now,
@@ -482,7 +482,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
                 assignments.Add(setReasoningLevelOnlyWhenBinding
                     ? "reasoning_level = CASE WHEN model_ref IS NULL THEN $reasoningLevel ELSE reasoning_level END"
                     : "reasoning_level = $reasoningLevel");
-                command.Parameters.AddWithValue("$reasoningLevel", (int)reasoningLevel.Value);
+                command.Parameters.AddWithValue("$reasoningLevel", (int)reasoningLevel.Value.NormalizeUserSelection());
             }
             if (networkEnabled is not null)
             {
@@ -924,7 +924,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         Title = reader.IsDBNull(1) ? null : reader.GetString(1),
         Workspace = reader.IsDBNull(2) ? null : reader.GetString(2),
         Archived = reader.GetInt64(3) != 0,
-        ReasoningLevel = (ReasoningLevel)reader.GetInt32(4),
+        ReasoningLevel = ((ReasoningLevel)reader.GetInt32(4)).NormalizeUserSelection(),
         NetworkEnabled = reader.GetInt64(5) != 0,
         LlmRounds = reader.GetInt64(6),
         ExecutionSteps = reader.GetInt64(7),

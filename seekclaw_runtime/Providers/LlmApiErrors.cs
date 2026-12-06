@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using SeekClaw.Runtime.Configuration;
 
 namespace SeekClaw.Runtime.Providers;
 
@@ -44,6 +45,32 @@ internal static partial class LlmApiErrors
         };
     }
 
+    internal static LlmException FromResponsePayload(ProviderConfig provider, string prefix, JsonNode? payload,
+        int status, bool retryable = false, TimeSpan? retryAfter = null, string? fallback = null)
+    {
+        if (!OpenCodeRouting.IsActive(provider))
+            return FromPayload(prefix, payload, status, retryable, fallback: fallback);
+
+        // The streaming connection can return 200 even when the gateway error frame
+        // carries the upstream status. Keep that status for route and quota diagnostics.
+        var root = payload as JsonObject;
+        var nested = root?["error"] as JsonObject;
+        foreach (var node in new[]
+        {
+            nested?["status"], nested?["status_code"], nested?["statusCode"], nested?["code"],
+            root?["status"], root?["status_code"], root?["statusCode"], root?["code"],
+        })
+            if (int.TryParse(ReadCode(node), out var reported) && reported is >= 400 and <= 599)
+            {
+                status = reported;
+                retryable = reported is 408 or 409 or 429 or >= 500;
+                break;
+            }
+
+        return OpenCodeRouting.ClassifyError(provider,
+            FromPayload(prefix, payload, status, retryable, retryAfter, fallback), payload?.ToJsonString());
+    }
+
     public static bool IsContextOverflow(LlmException failure) =>
         IsContextCode(failure.ErrorCode) || IsContextCode(failure.ErrorType)
         || (failure.StatusCode is null or 200 or 400 or 413 or 422 && IsContextMessage(failure.Message));
@@ -67,5 +94,6 @@ internal static partial class LlmApiErrors
         node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
     private static string? ReadCode(JsonNode? node) => ReadString(node)
-        ?? (node is JsonValue value && value.TryGetValue<long>(out _) ? value.ToJsonString() : null);
+        ?? (node is JsonValue value && (value.TryGetValue<int>(out _) || value.TryGetValue<long>(out _))
+            ? value.ToJsonString() : null);
 }

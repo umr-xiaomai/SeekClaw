@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { Eye, EyeOff, Plus, RefreshCw, Save, Settings2, Trash2, X } from '@lucide/vue'
-import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AppOverlay from './AppOverlay.vue'
 import FieldLabel from './FieldLabel.vue'
 import SelectMenu from './SelectMenu.vue'
 import ModelConfigModal, { type ModelDetailConfig } from './ModelConfigModal.vue'
 import { formatTokenCount } from '../app-helpers'
+import {
+  buildProviderPreviewPayload, enableOpenCodeGo, hasHeaderControlCharacters, headerControlCharacterError,
+  openCodeGoBaseUrl, providerOpenCodePlan, validateProviderHeaders, validateProviderRouting, type ProviderHeaderFields
+} from '../provider-form'
 
 export interface ProviderFormValue {
   id: string
@@ -21,6 +25,8 @@ export interface ProviderFormValue {
   timeoutSeconds: number
   proxy: string
   promptCaching: boolean
+  isOpenCode: boolean
+  headers: Record<string, string>
 }
 
 const props = defineProps<{
@@ -36,9 +42,9 @@ const emit = defineEmits<{
   save: [value: ProviderFormValue]
 }>()
 
-const form = reactive<ProviderFormValue>({
+const form = reactive<Omit<ProviderFormValue, 'headers'>>({
   id: '', name: '', kind: 'openai', baseUrl: '', modelListUrl: '', apiKey: '', models: '',
-  enabled: true, priority: 0, timeoutSeconds: 120, proxy: '', promptCaching: true
+  enabled: true, priority: 0, timeoutSeconds: 120, proxy: '', promptCaching: true, isOpenCode: false
 })
 const modelList = ref<ModelDetailConfig[]>([])
 const newModelInput = ref('')
@@ -46,6 +52,8 @@ const modelConfigModalOpen = ref(false)
 const selectedModelConfig = ref<ModelDetailConfig | null>(null)
 const firstInput = ref<HTMLInputElement | null>(null)
 const nameInput = ref<HTMLInputElement | null>(null)
+const baseUrlInput = ref<HTMLInputElement | null>(null)
+const modelListUrlInput = ref<HTMLInputElement | null>(null)
 let modelConfigTrigger: HTMLButtonElement | null = null
 const revealKey = ref(false)
 const protocolOptions = [
@@ -55,13 +63,107 @@ const protocolOptions = [
 
 const showAdvanced = ref(false)
 
+interface ProviderHeaderRow extends ProviderHeaderFields {
+  id: number
+  revealValue: boolean
+  rejectedPaste: Partial<Record<keyof ProviderHeaderFields, boolean>>
+}
+
+const headerRows = ref<ProviderHeaderRow[]>([])
+const validateHeadersOnSubmit = ref(false)
+const addHeaderButton = ref<HTMLButtonElement | null>(null)
+let nextHeaderId = 0
+let followsOpenCodeBaseUrl = false
+const headerFields = [
+  { key: 'name', label: '请求头名称', placeholder: '名称' },
+  { key: 'value', label: '请求头值', placeholder: '值 / $SESSION_ID' }
+] as const
+const headerValidation = computed(() => validateProviderHeaders(headerRows.value))
+const openCodePlan = computed(() => providerOpenCodePlan(form))
+const routingErrors = computed(() => validateProviderRouting(form))
+
+function createHeaderRow(name = '', value = ''): ProviderHeaderRow {
+  return { id: nextHeaderId++, name, value, revealValue: false, rejectedPaste: {} }
+}
+
+function headerInputId(row: ProviderHeaderRow, field: keyof ProviderHeaderFields): string {
+  return `provider-header-${row.id}-${field}`
+}
+
+function focusHeaderInput(row: ProviderHeaderRow, field: keyof ProviderHeaderFields): void {
+  void nextTick(() => document.getElementById(headerInputId(row, field))?.focus())
+}
+
+function addHeader(): void {
+  const row = createHeaderRow()
+  headerRows.value.push(row)
+  focusHeaderInput(row, 'name')
+}
+
+function removeHeader(index: number): void {
+  headerRows.value.splice(index, 1)
+  const neighbor = headerRows.value[index] ?? headerRows.value[index - 1]
+  if (neighbor) focusHeaderInput(neighbor, 'name')
+  else void nextTick(() => addHeaderButton.value?.focus())
+}
+
+function handleHeaderPaste(event: ClipboardEvent, row: ProviderHeaderRow, field: keyof ProviderHeaderFields): void {
+  // Single-line inputs strip line breaks before v-model sees pasted content.
+  if (hasHeaderControlCharacters(event.clipboardData?.getData('text/plain') ?? '')) {
+    event.preventDefault()
+    row.rejectedPaste[field] = true
+  }
+}
+
+function headerIssue(row: ProviderHeaderRow, index: number, field: keyof ProviderHeaderFields): string | undefined {
+  if (row.rejectedPaste[field]) return headerControlCharacterError
+  return validateHeadersOnSubmit.value ? headerValidation.value.errors[index]?.[field] : undefined
+}
+
+function headersForRequest(): Record<string, string> | null {
+  validateHeadersOnSubmit.value = true
+  for (const [index, row] of headerRows.value.entries()) {
+    const invalidField = headerFields.find(({ key }) => headerIssue(row, index, key))
+    if (invalidField) {
+      showAdvanced.value = true
+      focusHeaderInput(row, invalidField.key)
+      return null
+    }
+  }
+  return headerValidation.value.headers
+}
+
+function setOpenCodeMode(event: Event): void {
+  form.isOpenCode = (event.target as HTMLInputElement).checked
+  if (!form.isOpenCode) {
+    followsOpenCodeBaseUrl = false
+    return
+  }
+  const { baseUrl, modelListUrl, appliedBasePreset } = enableOpenCodeGo(form)
+  followsOpenCodeBaseUrl = appliedBasePreset
+  form.baseUrl = baseUrl
+  form.modelListUrl = modelListUrl
+}
+
+function checkRouting(): boolean {
+  const { baseUrl, modelListUrl } = routingErrors.value
+  if (baseUrl) baseUrlInput.value?.focus()
+  else if (modelListUrl) modelListUrlInput.value?.focus()
+  return !baseUrl && !modelListUrl
+}
+
+watch(() => form.kind, (kind) => {
+  if (followsOpenCodeBaseUrl) form.baseUrl = openCodeGoBaseUrl(kind)
+}, { flush: 'sync' })
+
 function hasCustomAdvancedSettings(val: ProviderFormValue): boolean {
   return (
     (val.timeoutSeconds !== undefined && val.timeoutSeconds !== 120) ||
     (val.priority !== undefined && val.priority !== 0) ||
     Boolean(val.proxy && val.proxy.trim() !== '') ||
     val.enabled === false ||
-    val.promptCaching === false
+    val.promptCaching === false ||
+    val.isOpenCode || Object.keys(val.headers ?? {}).length > 0
   )
 }
 
@@ -76,6 +178,7 @@ function resetAdvancedToDefaults(): void {
 function onAdvancedToggle(): void {
   if (!showAdvanced.value) {
     resetAdvancedToDefaults()
+    for (const row of headerRows.value) row.revealValue = false
   }
 }
 
@@ -101,21 +204,24 @@ const fetching = ref(false)
 const fetchError = ref('')
 const fetchNotice = ref('')
 let fetchSequence = 0
-watch(() => [props.open, form.kind, form.baseUrl, form.modelListUrl, form.apiKey, form.proxy], () => {
+watch(() => [props.open, form.kind, form.baseUrl, form.modelListUrl, form.apiKey, form.proxy,
+  form.timeoutSeconds, form.isOpenCode, headerRows.value.map(({ name, value }) => [name, value])], () => {
   fetchSequence++
   fetching.value = false
   fetchError.value = ''
   fetchNotice.value = ''
-}, { flush: 'sync' })
+}, { deep: true, flush: 'sync' })
 async function fetchModels(): Promise<void> {
+  if (!checkRouting()) return
+  const headers = headersForRequest()
+  if (headers === null) return
   const sequence = ++fetchSequence
   fetching.value = true
   fetchError.value = ''
   fetchNotice.value = ''
   try {
-    const result = await window.seekclaw.daemon.request('provider.models.preview', { editingId: props.editingId,
-      draft: { id: form.id, kind: form.kind, baseUrl: form.baseUrl, modelListUrl: form.modelListUrl,
-        apiKey: form.apiKey, timeoutSeconds: form.timeoutSeconds, proxy: form.proxy } })
+    const parameters = buildProviderPreviewPayload({ ...form, headers }, props.editingId)
+    const result = await window.seekclaw.daemon.request('provider.models.preview', parameters)
     if (sequence !== fetchSequence || !props.open) return
     const fetched = JSON.parse(result.data) as ModelDetailConfig[]
     let added = 0
@@ -190,13 +296,16 @@ function close(): void {
 }
 
 function save(): void {
-  if (modelConfigModalOpen.value || !form.id.trim() || props.saving) return
+  if (modelConfigModalOpen.value || !form.id.trim() || props.saving || !checkRouting()) return
+  const headers = headersForRequest()
+  if (headers === null) return
   if (!showAdvanced.value) {
     resetAdvancedToDefaults()
   }
   const currentModels = modelList.value.map((m) => m.id).filter(Boolean)
   emit('save', {
     ...form,
+    headers,
     id: form.id.trim(),
     name: form.name.trim(),
     baseUrl: form.baseUrl.trim(),
@@ -236,7 +345,11 @@ watch(() => props.open, (open) => {
     if (modelConfigModalOpen.value) closeModelConfig()
     return
   }
-  Object.assign(form, props.value)
+  const { headers, ...savedForm } = props.value
+  followsOpenCodeBaseUrl = false
+  Object.assign(form, savedForm, { isOpenCode: savedForm.isOpenCode ?? false })
+  headerRows.value = Object.entries(headers ?? {}).map(([name, value]) => createHeaderRow(name, value))
+  validateHeadersOnSubmit.value = false
   syncModelsFromProps()
   newModelInput.value = ''
   showAdvanced.value = Boolean(props.editingId && hasCustomAdvancedSettings(props.value))
@@ -288,7 +401,13 @@ onBeforeUnmount(() => { fetchSequence++ })
                 </label>
                 <label>
                   <FieldLabel en="Base URL" zh="API 地址" help="模型服务的 API 根地址。OpenAI 兼容服务通常以 /v1 结尾。" required />
-                  <input v-model="form.baseUrl" placeholder="https://api.openai.com/v1" spellcheck="false" />
+                  <input ref="baseUrlInput" v-model="form.baseUrl" placeholder="https://api.openai.com/v1" spellcheck="false"
+                    :aria-invalid="!!routingErrors.baseUrl" :aria-describedby="routingErrors.baseUrl ? 'provider-base-url-error' : (openCodePlan ? 'provider-opencode-plan' : undefined)"
+                    @input="followsOpenCodeBaseUrl = false" />
+                  <small v-if="routingErrors.baseUrl" id="provider-base-url-error" class="provider-field-error" role="alert">{{ routingErrors.baseUrl }}</small>
+                  <small v-else-if="openCodePlan" id="provider-opencode-plan" class="provider-headers-help" role="status">{{
+                    form.isOpenCode ? '已启用 OpenCode Go' : `按 API 地址自动使用 OpenCode ${openCodePlan === 'go' ? 'Go' : 'Zen'}`
+                  }}</small>
                 </label>
                 <label>
                   <FieldLabel en="API Key" zh="API 密钥" help="直接查看和修改此模型提供商保存的访问密钥；清空后保存会删除密钥。" />
@@ -304,8 +423,10 @@ onBeforeUnmount(() => { fetchSequence++ })
                   </span>
                 </label>
                 <label>
-                  <FieldLabel en="Model List URL" zh="模型列表 URL" help="获取模型目录的地址；留空时自动使用 API 地址下的 /models 接口。" />
-                  <input v-model="form.modelListUrl" placeholder="留空自动推断 /models" spellcheck="false" />
+                  <FieldLabel en="Model List URL" zh="模型列表 URL" help="获取模型目录的地址；留空时按 API 地址自动选择。" />
+                  <input ref="modelListUrlInput" v-model="form.modelListUrl" placeholder="留空自动推断" spellcheck="false"
+                    :aria-invalid="!!routingErrors.modelListUrl" :aria-describedby="routingErrors.modelListUrl ? 'provider-model-list-url-error' : undefined" />
+                  <small v-if="routingErrors.modelListUrl" id="provider-model-list-url-error" class="provider-field-error" role="alert">{{ routingErrors.modelListUrl }}</small>
                 </label>
               </div>
 
@@ -318,6 +439,50 @@ onBeforeUnmount(() => { fetchSequence++ })
                 <div v-if="showAdvanced" id="provider-advanced-options" class="provider-advanced-content">
                   <div class="provider-section-heading">
                     <strong>请求与路由</strong>
+                  </div>
+                  <label class="provider-enabled-row provider-opencode-row">
+                    <span>
+                      <strong id="provider-opencode-label">OpenCode Go</strong>
+                      <small id="provider-opencode-help">开启后自动填入 Go API 地址（留空时），并将已知的官方 Zen 地址切换为 Go。关闭后按 API 地址自动识别。</small>
+                    </span>
+                    <input :checked="form.isOpenCode" class="sr-only" type="checkbox" aria-labelledby="provider-opencode-label"
+                      aria-describedby="provider-opencode-help" @change="setOpenCodeMode" />
+                    <span class="toggle-switch" aria-hidden="true"><span /></span>
+                  </label>
+                  <div class="provider-headers" role="group" aria-labelledby="provider-headers-label" aria-describedby="provider-headers-help">
+                    <div class="provider-headers-heading">
+                      <strong id="provider-headers-label">自定义请求头</strong>
+                      <button ref="addHeaderButton" type="button" class="secondary-button compact-button" @click="addHeader">
+                        <Plus :size="13" /> 添加请求头
+                      </button>
+                    </div>
+                    <p id="provider-headers-help" class="provider-headers-help">
+                      可在值中使用 <code>$SESSION_ID</code> 引用当前会话 ID。<template v-if="openCodePlan">OpenCode 自动设置 <code>User-Agent</code> 和 <code>x-opencode-session</code>，同名自定义值不会发送。</template>
+                    </p>
+                    <div v-for="(row, index) in headerRows" :key="row.id" class="provider-header-row">
+                      <span v-for="field in headerFields" :key="field.key" :class="{ 'password-control header-value-control': field.key === 'value' }">
+                        <input :id="headerInputId(row, field.key)" v-model="row[field.key]" class="provider-header-input"
+                          :type="field.key === 'value' && !row.revealValue ? 'password' : 'text'" :placeholder="field.placeholder"
+                          :aria-label="`${field.label} ${index + 1}`" :aria-invalid="!!headerIssue(row, index, field.key)"
+                          :aria-describedby="headerIssue(row, index, field.key) ? `${headerInputId(row, field.key)}-error` : undefined"
+                          :autocomplete="field.key === 'value' ? 'new-password' : 'off'" spellcheck="false"
+                          @paste="handleHeaderPaste($event, row, field.key)" @input="row.rejectedPaste[field.key] = false" />
+                        <button v-if="field.key === 'value'" type="button" :title="row.revealValue ? '隐藏值' : '显示值'"
+                          :aria-label="`${row.revealValue ? '隐藏' : '显示'}请求头值 ${index + 1}`" :aria-pressed="row.revealValue"
+                          @click="row.revealValue = !row.revealValue">
+                          <EyeOff v-if="row.revealValue" :size="14" />
+                          <Eye v-else :size="14" />
+                        </button>
+                      </span>
+                      <button type="button" class="icon-button compact danger-icon" title="删除请求头"
+                        :aria-label="`删除请求头 ${index + 1}`" @click="removeHeader(index)">
+                        <Trash2 :size="14" />
+                      </button>
+                      <template v-for="field in headerFields" :key="field.key">
+                        <p v-if="headerIssue(row, index, field.key)" :id="`${headerInputId(row, field.key)}-error`"
+                          class="provider-field-error" role="alert">{{ headerIssue(row, index, field.key) }}</p>
+                      </template>
+                    </div>
                   </div>
                   <div class="provider-form-grid">
                     <label>
@@ -510,6 +675,7 @@ onBeforeUnmount(() => { fetchSequence++ })
 }
 
 .provider-form-grid input,
+.provider-header-input,
 .model-add-input {
   width: 100%;
   min-width: 0;
@@ -523,11 +689,13 @@ onBeforeUnmount(() => { fetchSequence++ })
 }
 
 .provider-form-grid input:hover,
+.provider-header-input:hover,
 .model-add-input:hover {
   border-color: color-mix(in srgb, var(--text-muted) 58%, var(--border));
 }
 
 .provider-form-grid input:focus,
+.provider-header-input:focus,
 .model-add-input:focus {
   border-color: color-mix(in srgb, var(--accent) 66%, var(--border));
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
@@ -628,6 +796,60 @@ onBeforeUnmount(() => { fetchSequence++ })
 
 .provider-advanced-content {
   margin-top: 16px;
+}
+
+.provider-opencode-row { margin-top: 0; }
+
+.provider-headers {
+  display: grid;
+  gap: 7px;
+  margin-block: 12px 16px;
+  font-size: 13px;
+}
+
+.provider-headers-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.provider-headers-help,
+.provider-field-error {
+  margin: 0;
+  font-size: 11px;
+}
+
+.provider-headers-help { color: var(--text-muted); }
+
+.provider-header-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.provider-header-input {
+  min-height: 32px;
+  padding: 5px 7px;
+  font-size: 12px;
+}
+
+.provider-form-grid input[aria-invalid="true"],
+.provider-header-input[aria-invalid="true"] { border-color: var(--danger); }
+
+.header-value-control input { padding-inline-end: 30px; }
+
+.header-value-control button {
+  inset-inline: auto 3px;
+  width: 26px;
+  height: 26px;
+}
+
+.provider-field-error {
+  grid-column: 1 / -1;
+  color: var(--danger-text);
 }
 
 .provider-models-block {

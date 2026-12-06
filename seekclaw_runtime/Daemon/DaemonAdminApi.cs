@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text;
 using System.IO;
+using System.Security.Cryptography;
 using Cronos;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Coordination;
@@ -173,6 +174,7 @@ internal sealed partial class DaemonAdminApi(
             MaxTokens = maxTokens,
             EnableThinking = false,
             ReasoningLevel = ReasoningLevel.Medium,
+            Purpose = "prompt-optimization",
         };
 
         var optimized = new StringBuilder();
@@ -397,6 +399,7 @@ internal sealed partial class DaemonAdminApi(
         if (parameters.ContainsKey("modelListUrl"))
             provider.ModelListUrl = OptionalString(parameters, "modelListUrl");
         provider.PromptCaching = parameters["promptCaching"]?.GetValue<bool?>() ?? provider.PromptCaching;
+        ApplyProviderHeaderSettings(parameters, provider, "params");
 
         if (parameters["clearApiKey"]?.GetValue<bool>() == true)
             provider.ApiKey = null;
@@ -452,6 +455,8 @@ internal sealed partial class DaemonAdminApi(
             throw new DaemonRequestException("At least one model is required");
         }
 
+        ValidateProviderRouting(provider);
+        RemoveStaleCatalogMetadata(provider, existingProvider);
         if (existingProvider is null) config.Providers.Add(provider);
         else config.Providers[config.Providers.IndexOf(existingProvider)] = provider;
         if (existingProvider is not null) ModelCapabilityResolver.ClearReasoningRejections(existingProvider);
@@ -578,13 +583,21 @@ internal sealed partial class DaemonAdminApi(
         var provider = new ProviderConfig
         {
             Id = OptionalString(draft, "id") ?? existing?.Id ?? "draft", Kind = kind,
-            BaseUrl = OptionalString(draft, "baseUrl") ?? throw new DaemonRequestException("Provider baseUrl is required"),
+            BaseUrl = (draft.ContainsKey("baseUrl") ? OptionalString(draft, "baseUrl") : existing?.BaseUrl)
+                ?? throw new DaemonRequestException("Provider baseUrl is required"),
             ApiKey = draft.ContainsKey("apiKey") ? OptionalString(draft, "apiKey") : existing?.ApiKey,
-            Proxy = OptionalString(draft, "proxy"), TimeoutSeconds = draft["timeoutSeconds"]?.GetValue<int>() ?? 120,
-            Organization = existing?.Organization, Headers = existing?.Headers,
+            Proxy = draft.ContainsKey("proxy") ? OptionalString(draft, "proxy") : existing?.Proxy,
+            TimeoutSeconds = draft["timeoutSeconds"]?.GetValue<int>() ?? existing?.TimeoutSeconds ?? 120,
+            ModelListUrl = draft.ContainsKey("modelListUrl") ? OptionalString(draft, "modelListUrl") : existing?.ModelListUrl,
+            Organization = existing?.Organization,
+            IsOpenCode = existing?.IsOpenCode ?? false,
+            Headers = existing?.Headers,
         };
-        var models = await runtime.Providers.FetchModelDetailsAsync(provider, OptionalString(draft, "modelListUrl"), ct).ConfigureAwait(false);
-        return new JsonArray(models.Select(model => (JsonNode)ModelDetailJson(provider, model, includeCatalog: true)).ToArray()).ToJsonString();
+        ApplyProviderHeaderSettings(draft, provider, "params.draft");
+        ValidateProviderRouting(provider);
+        var models = await runtime.Providers.FetchModelDetailsAsync(provider, provider.ModelListUrl, ct).ConfigureAwait(false);
+        StampCatalogRoute(models, provider, provider.ModelListUrl);
+        return new JsonArray(models.Select(model => (JsonNode)ModelDetailJson(provider, model)).ToArray()).ToJsonString();
     }
 
     public async Task<string> FetchProviderModelsAsync(JsonObject parameters, CancellationToken ct)
@@ -594,6 +607,7 @@ internal sealed partial class DaemonAdminApi(
                        ?? throw new DaemonRequestException($"Provider not found: {id}");
         var url = OptionalString(parameters, "url") ?? provider.ModelListUrl;
         var fetched = await runtime.Providers.FetchModelDetailsAsync(provider, url, ct).ConfigureAwait(false);
+        StampCatalogRoute(fetched, provider, provider.ModelListUrl);
         var existing = provider.Models.ToDictionary(model => model.Id, StringComparer.OrdinalIgnoreCase);
         foreach (var detected in fetched)
         {
@@ -1204,7 +1218,7 @@ internal sealed partial class DaemonAdminApi(
             ? parameters["title"]?.GetValue<string>() ?? ""
             : null;
         var reasoningLevel = parameters.ContainsKey("reasoningLevel")
-            ? ParseReasoningLevel(parameters["reasoningLevel"], "params.reasoningLevel")
+            ? ParseUserReasoningSelection(parameters["reasoningLevel"])
             : (ReasoningLevel?)null;
         var networkEnabled = parameters.ContainsKey("networkEnabled")
             ? parameters["networkEnabled"]?.GetValue<bool?>() ?? true
@@ -1253,9 +1267,8 @@ internal sealed partial class DaemonAdminApi(
     private static void ValidateReasoningSelection(ModelInfo model, ReasoningLevel level)
     {
         var ordinary = ModelCapabilityResolver.ResolveReasoning(model.Provider, model.Model).OrdinaryLevels;
-        // None was an explicit choice in older clients. Retain it on the RPC wire.
-        if (level is ReasoningLevel.Ultra or ReasoningLevel.None
-            || (level == ReasoningLevel.Auto ? ordinary.Count == 0 : ordinary.Contains(level))) return;
+        if (level is ReasoningLevel.Ultra or ReasoningLevel.Medium
+            || (level == ReasoningLevel.Auto ? ordinary.All(option => option == ReasoningLevel.None) : ordinary.Contains(level))) return;
         throw new DaemonRequestException($"Reasoning level '{level.ToWireValue()}' is not available for {model.Ref}");
     }
 
@@ -1265,7 +1278,7 @@ internal sealed partial class DaemonAdminApi(
         var model = runtime.Models.Resolve(reference) is { Provider.Enabled: true } enabled
             ? enabled : throw new DaemonRequestException($"Unknown model {reference}");
         var level = parameters.ContainsKey("reasoningLevel")
-            ? ParseReasoningLevel(parameters["reasoningLevel"], "params.reasoningLevel") : (ReasoningLevel?)null;
+            ? ParseUserReasoningSelection(parameters["reasoningLevel"]) : (ReasoningLevel?)null;
         if (level is { } selected) ValidateReasoningSelection(model, selected);
         SaveNewSessionDefault(model, level, savePreference: level.HasValue);
         return $"switched to {model.Ref}";
@@ -1290,10 +1303,9 @@ internal sealed partial class DaemonAdminApi(
         foreach (var (reference, level) in preferences)
         {
             if (runtime.Models.Resolve(reference) is not { } model
-                || !reference.Equals(model.Ref, StringComparison.OrdinalIgnoreCase)
-                || level is not JsonValue value || !value.TryGetValue<string>(out var text)
-                || !ReasoningLevelExtensions.TryParse(text, out var selection)) continue;
-            changed |= config.ReasoningPreferences.TryAdd(ModelCapabilityResolver.PreferenceKey(model.Provider, model.Model), selection);
+                || !reference.Equals(model.Ref, StringComparison.OrdinalIgnoreCase)) continue;
+            changed |= config.ReasoningPreferences.TryAdd(ModelCapabilityResolver.PreferenceKey(model.Provider, model.Model),
+                ParseUserReasoningSelection(level));
         }
         if (changed) runtime.ConfigStore.Save();
         return ModelCatalog();
@@ -1417,6 +1429,96 @@ internal sealed partial class DaemonAdminApi(
         return checks.ToJsonString();
     }
 
+    private static void ApplyProviderHeaderSettings(JsonObject input, ProviderConfig provider, string path)
+    {
+        if (input.TryGetPropertyValue("isOpenCode", out var flag))
+        {
+            if (flag is not JsonValue value || !value.TryGetValue<bool>(out var isOpenCode))
+                throw new DaemonRequestException($"{path}.isOpenCode must be a boolean");
+            provider.IsOpenCode = isOpenCode;
+        }
+
+        if (input.TryGetPropertyValue("headers", out var headers))
+            provider.Headers = ReadProviderHeaders(headers, $"{path}.headers");
+    }
+
+    private static Dictionary<string, string>? ReadProviderHeaders(JsonNode? node, string path)
+    {
+        if (node is null) return null;
+        if (node is not JsonObject headers)
+            throw new DaemonRequestException($"{path} must be an object of header names and string values or null");
+
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var (rawName, rawValue) in headers)
+            {
+                var text = rawValue is JsonValue value && value.TryGetValue<string>(out var stringValue) ? stringValue : null;
+                var (name, headerValue) = ProviderRequestHeaders.Normalize(rawName, text);
+                if (!result.TryAdd(name, headerValue))
+                    throw new DaemonRequestException($"{path} contains duplicate header '{name}'");
+            }
+        }
+        catch (LlmException ex)
+        {
+            throw new DaemonRequestException($"{path}: {ex.Message}");
+        }
+        catch (ArgumentException)
+        {
+            // JsonObject can materialize a parsed object lazily and reject exact duplicate names here.
+            throw new DaemonRequestException($"{path} contains duplicate header names");
+        }
+        return result;
+    }
+
+    private static void ValidateProviderRouting(ProviderConfig provider)
+    {
+        try
+        {
+            OpenCodeRouting.ValidateProvider(provider);
+        }
+        catch (LlmException ex)
+        {
+            throw new DaemonRequestException(ex.Message);
+        }
+    }
+
+    private static void StampCatalogRoute(IEnumerable<ModelConfig> models, ProviderConfig provider, string? catalogUrl)
+    {
+        var route = CatalogRouteFingerprint(provider, catalogUrl);
+        foreach (var model in models)
+            if (model.CatalogCapabilities is { } catalog) catalog.RouteFingerprint = route;
+    }
+
+    private static void RemoveStaleCatalogMetadata(ProviderConfig provider, ProviderConfig? existing)
+    {
+        var currentRoute = CatalogRouteFingerprint(provider, provider.ModelListUrl);
+        var changedRoute = existing is not null && currentRoute != CatalogRouteFingerprint(existing, existing.ModelListUrl);
+        var plan = OpenCodeRouting.Plan(provider);
+        foreach (var model in provider.Models)
+        {
+            var catalog = model.CatalogCapabilities;
+            var hasOpenCodeMetadata = catalog?.OpenCodePlan is not null || catalog?.OpenCodeDialect is not null;
+            if (plan is null && (existing is null || !OpenCodeRouting.IsActive(existing)) && !hasOpenCodeMetadata) continue;
+            var incompatiblePlan = hasOpenCodeMetadata
+                && catalog?.OpenCodePlan != plan;
+            var stampedRoute = catalog?.RouteFingerprint;
+            if (incompatiblePlan || (stampedRoute is null ? changedRoute : stampedRoute != currentRoute))
+            {
+                model.CatalogCapabilities = null;
+                model.DetectedContextWindow = null;
+                model.DetectedMaxOutput = null;
+            }
+        }
+    }
+
+    private static string CatalogRouteFingerprint(ProviderConfig provider, string? catalogUrl)
+    {
+        // Use only configured route inputs. A catalog response cannot supply an execution URL.
+        var route = $"{OpenCodeRouting.Plan(provider)}\n{provider.Kind}\n{provider.BaseUrl.Trim().TrimEnd('/')}\n{catalogUrl?.Trim().TrimEnd('/')}";
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(route)));
+    }
+
     private static JsonObject ProviderJson(ProviderConfig provider, bool active) => new()
     {
         ["id"] = provider.Id,
@@ -1432,6 +1534,10 @@ internal sealed partial class DaemonAdminApi(
         ["timeoutSeconds"] = provider.TimeoutSeconds,
         ["modelListUrl"] = provider.ModelListUrl,
         ["promptCaching"] = provider.PromptCaching,
+        ["isOpenCode"] = provider.IsOpenCode,
+        ["headers"] = provider.Headers is { } headers
+            ? new JsonObject(headers.Select(pair => new KeyValuePair<string, JsonNode?>(pair.Key, JsonValue.Create(pair.Value))))
+            : new JsonObject(),
         ["proxy"] = provider.Proxy,
         ["active"] = active,
     };
@@ -1464,7 +1570,7 @@ internal sealed partial class DaemonAdminApi(
 
     private static string CapacitySource(ModelCapacitySource source) => source.ToString().ToLowerInvariant();
 
-    private static JsonObject ModelDetailJson(ProviderConfig provider, ModelConfig model, bool includeCatalog = false)
+    private static JsonObject ModelDetailJson(ProviderConfig provider, ModelConfig model)
     {
         var capacity = ModelCapabilityResolver.ResolveCapacity(provider, model);
         var result = new JsonObject
@@ -1481,23 +1587,30 @@ internal sealed partial class DaemonAdminApi(
             ["reasoning"] = ResolvedReasoningJson(provider, model),
             ["capabilities"] = ModelCapabilitiesJson(model.Capabilities),
         };
-        if (includeCatalog)
-            result["catalogCapabilities"] = model.CatalogCapabilities is { } catalog ? new JsonObject
-            {
-                ["protocol"] = catalog.Protocol,
-                ["supportsReasoning"] = catalog.SupportsReasoning,
-                ["imageInputSupported"] = catalog.ImageInputSupported,
-                ["visionStreaming"] = catalog.VisionStreaming,
-                ["supportedReasoningLevels"] = catalog.SupportedReasoningLevels is { } levels
-                    ? Strings(levels.Select(level => level.ToWireValue())) : null,
-                ["defaultReasoningLevel"] = catalog.DefaultReasoningLevel?.ToWireValue(),
-            } : null;
+        result["catalogCapabilities"] = model.CatalogCapabilities is { } catalog ? new JsonObject
+        {
+            ["protocol"] = catalog.Protocol,
+            ["openCodeDialect"] = catalog.OpenCodeDialect,
+            ["openCodePlan"] = catalog.OpenCodePlan,
+            ["temperatureSupported"] = catalog.TemperatureSupported,
+            ["routeFingerprint"] = catalog.RouteFingerprint,
+            ["supportsReasoning"] = catalog.SupportsReasoning,
+            ["imageInputSupported"] = catalog.ImageInputSupported,
+            ["visionStreaming"] = catalog.VisionStreaming,
+            ["supportedReasoningLevels"] = catalog.SupportedReasoningLevels is { } levels
+                ? Strings(levels.Select(level => level.ToWireValue())) : null,
+            ["defaultReasoningLevel"] = catalog.DefaultReasoningLevel?.ToWireValue(),
+        } : null;
         return result;
     }
 
     private static ModelCatalogCapabilities ReadCatalogCapabilities(JsonObject node) => new()
     {
         Protocol = node["protocol"]?.GetValue<string>(),
+        OpenCodeDialect = node["openCodeDialect"]?.GetValue<string>(),
+        OpenCodePlan = node["openCodePlan"]?.GetValue<string>(),
+        TemperatureSupported = node["temperatureSupported"]?.GetValue<bool?>(),
+        RouteFingerprint = node["routeFingerprint"]?.GetValue<string>(),
         SupportsReasoning = node["supportsReasoning"]?.GetValue<bool?>(),
         ImageInputSupported = node["imageInputSupported"]?.GetValue<bool?>(),
         VisionStreaming = node["visionStreaming"]?.GetValue<bool?>(),
@@ -1511,11 +1624,11 @@ internal sealed partial class DaemonAdminApi(
     private static JsonObject ResolvedReasoningJson(ProviderConfig provider, ModelConfig model)
     {
         var resolved = ModelCapabilityResolver.ResolveReasoning(provider, model);
-        IReadOnlyList<ReasoningLevel> ordinary = resolved.OrdinaryLevels;
+        var ordinary = resolved.OrdinaryLevels.Where(level => level != ReasoningLevel.None).ToArray();
         return new JsonObject
         {
             ["ordinaryLevels"] = Strings(ordinary.Select(level => level.ToWireValue())),
-            ["selectionLevels"] = Strings((ordinary.Count == 0 ? new[] { ReasoningLevel.Auto, ReasoningLevel.Ultra }
+            ["selectionLevels"] = Strings((ordinary.Length == 0 ? new[] { ReasoningLevel.Auto, ReasoningLevel.Ultra }
                 : ordinary.Append(ReasoningLevel.Ultra)).Select(level => level.ToWireValue())),
             ["configuredDefault"] = resolved.ConfiguredDefault?.ToWireValue(),
             ["catalogDefault"] = resolved.CatalogDefault?.ToWireValue(),
@@ -1573,10 +1686,15 @@ internal sealed partial class DaemonAdminApi(
 
             var defaultLevel = capabilities.DefaultReasoningLevel;
             if (hasDefault)
-                defaultLevel = defaultNode is null ? null : ParseReasoningLevel(defaultNode, defaultPath, wireNamesOnly: true);
-            if (defaultLevel is { } selected && selected is not (ReasoningLevel.None or ReasoningLevel.Ultra)
+                defaultLevel = defaultNode switch
+                {
+                    null => null,
+                    JsonValue value when value.TryGetValue<string>(out var text) => ReasoningLevelExtensions.ParseUserSelection(text),
+                    _ => throw new DaemonRequestException($"{defaultPath} must be a reasoning level or null"),
+                };
+            if (defaultLevel is { } selected && selected is not (ReasoningLevel.None or ReasoningLevel.Medium or ReasoningLevel.Ultra)
                 && supported is not null && !supported.Contains(selected))
-                throw new DaemonRequestException($"{defaultPath} must be a supported level, none, or null");
+                throw new DaemonRequestException($"{defaultPath} must be a supported level, medium, or null");
 
             capabilities.SupportedReasoningLevels = supported;
             capabilities.DefaultReasoningLevel = defaultLevel;
@@ -1693,6 +1811,9 @@ internal sealed partial class DaemonAdminApi(
     private static string RequiredString(JsonObject parameters, string name) =>
         OptionalString(parameters, name)
         ?? throw new DaemonRequestException($"params.{name} is required");
+
+    internal static ReasoningLevel ParseUserReasoningSelection(JsonNode? node) =>
+        ReasoningLevelExtensions.ParseUserSelection(node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null);
 
     private static ReasoningLevel ParseReasoningLevel(JsonNode? node, string parameterName, bool wireNamesOnly = false)
     {

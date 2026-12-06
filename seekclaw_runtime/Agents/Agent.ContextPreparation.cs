@@ -303,7 +303,8 @@ public sealed partial class Agent
     {
         var instruction = promptProvider.TryGet("builtin/summarize");
         if (instruction is null) return null;
-        var maxOutput = Math.Min(request.Model.EffectiveMaxOutput, Math.Clamp((int)(baseline.TargetLine / 4), 32, 4_096));
+        var capacity = ModelCapabilityResolver.ResolveCapacity(request.Provider, request.Model);
+        var maxOutput = Math.Min(capacity.MaxOutput, Math.Clamp((int)(baseline.TargetLine / 4), 32, 4_096));
         if (maxOutput <= 0) return null;
         var summaryRequest = new LlmRequest
         {
@@ -313,7 +314,7 @@ public sealed partial class Agent
             System = instruction,
             MaxTokens = maxOutput,
             EnableThinking = false,
-            ReasoningLevel = ModelCapabilityResolver.IsAnthropic(request.Provider)
+            ReasoningLevel = ContextRequestBudget.IsAnthropic(request)
                 || ReasoningLevelAdapter.IsDeepSeek(request.Provider, request.Model)
                 ? ReasoningLevel.None : ReasoningLevel.Auto,
             OptimizeDeepSeek = request.OptimizeDeepSeek,
@@ -425,26 +426,25 @@ public sealed partial class Agent
         hash.Add(session.FilePath);
         hash.Add(session.Scope);
         hash.Add(session.Header.Id);
-        hash.Add(request.Provider.Id);
-        hash.Add(request.Provider.Kind);
-        hash.Add(request.Provider.BaseUrl);
+        ContextRequestBudget.AddRouteIdentity(hash, request);
         hash.Add(request.Model.Id);
-        hash.Add(request.Model.EffectiveContextWindow);
-        hash.Add(request.MaxTokens ?? 0);
+        hash.Add(ModelCapabilityResolver.ResolveCapacity(request.Provider, request.Model).ContextWindow);
+        hash.Add(OpenCodeRouting.ClampMaxOutput(request.Provider, request.Model, request.MaxTokens) ?? 0);
         hash.Add(request.OptimizeDeepSeek);
         hash.Add(request.System);
+        var gemini = ContextRequestBudget.IsGemini(request);
         hash.Add(prefix is not null);
         if (prefix is null)
         {
             hash.Add(request.Messages.Count);
-            foreach (var message in request.Messages) hash.AddMessage(message);
+            foreach (var message in request.Messages) hash.AddMessage(message, includeStructuredToolContent: gemini);
         }
         else
         {
             hash.Add(summary is not null);
-            if (summary is not null) hash.AddMessage(summary);
+            if (summary is not null) hash.AddMessage(summary, includeStructuredToolContent: gemini);
             hash.Add(end - start);
-            for (var index = start; index < end; index++) hash.AddMessage(prefix[index]);
+            for (var index = start; index < end; index++) hash.AddMessage(prefix[index], includeStructuredToolContent: gemini);
         }
         return hash.Finish();
     }

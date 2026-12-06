@@ -7,12 +7,13 @@ namespace SeekClaw.Tests;
 public sealed class ModelCapacityTests
 {
     [Theory]
-    [InlineData("{}", true, true, 128000, 8192)]
-    [InlineData("{\"contextWindowAuto\":false,\"maxOutputAuto\":false}", true, true, 128000, 8192)]
-    [InlineData("{\"contextWindow\":1000000,\"maxOutput\":128000}", true, true, 128000, 8192)]
-    [InlineData("{\"contextWindow\":500000,\"maxOutput\":128000}", false, true, 500000, 8192)]
-    [InlineData("{\"contextWindow\":1000000,\"maxOutput\":45000}", true, false, 128000, 45000)]
-    [InlineData("{\"contextWindow\":500000,\"maxOutput\":65000,\"contextWindowAuto\":true,\"maxOutputAuto\":true}", true, true, 128000, 8192)]
+    [InlineData("{}", true, true, 512000, 128000)]
+    [InlineData("{\"contextWindowAuto\":false,\"maxOutputAuto\":false}", true, true, 512000, 128000)]
+    [InlineData("{\"contextWindow\":1000000,\"maxOutput\":128000}", true, true, 512000, 128000)]
+    [InlineData("{\"contextWindow\":500000,\"maxOutput\":128000}", false, true, 500000, 125000)]
+    [InlineData("{\"contextWindow\":128000}", false, true, 128000, 32000)]
+    [InlineData("{\"contextWindow\":1000000,\"maxOutput\":45000}", true, false, 512000, 45000)]
+    [InlineData("{\"contextWindow\":128000,\"maxOutput\":8192,\"contextWindowAuto\":true,\"maxOutputAuto\":true}", true, true, 512000, 128000)]
     [InlineData("{\"contextWindow\":1000000,\"maxOutput\":128000,\"contextWindowAuto\":false,\"maxOutputAuto\":false}", false, false, 1000000, 128000)]
     [InlineData("{\"contextWindowAuto\":false,\"maxOutputAuto\":false,\"contextWindow\":1000000,\"maxOutput\":128000}", false, false, 1000000, 128000)]
     [InlineData("{\"contextWindow\":128000,\"maxOutput\":8192}", false, false, 128000, 8192)]
@@ -67,11 +68,26 @@ public sealed class ModelCapacityTests
         Assert.Equal(expected, ModelCapabilityResolver.ResolveCapacity(reloaded));
     }
 
+    [Theory]
+    [InlineData("custom", null, null, 32_000, ModelCapacitySource.Estimate)]
+    [InlineData("custom", 64_000, null, 64_000, ModelCapacitySource.Manual)]
+    [InlineData("custom", null, 64_000, 64_000, ModelCapacitySource.Detected)]
+    [InlineData("gpt-5.2", null, null, 128_000, ModelCapacitySource.BuiltIn)]
+    public void Capacity_OnlyEstimatedOutputIsCappedByContext(string modelId, int? manual, int? detected,
+        int expected, ModelCapacitySource source)
+    {
+        var model = new ModelConfig { Id = modelId, DetectedContextWindow = 128_000, DetectedMaxOutput = detected };
+        if (manual is { } output) model.MaxOutput = output;
+
+        Assert.Equal(new ResolvedModelCapacity(128_000, expected, ModelCapacitySource.Detected, source),
+            ModelCapabilityResolver.ResolveCapacity(model));
+    }
+
     [Fact]
     public void Capacity_UnknownModelUsesIndependentDetectionAndEstimate()
     {
         var model = new ModelConfig { Id = "gpt-6.2-sol-unknown", DetectedMaxOutput = 16_000 };
-        Assert.Equal(new(128_000, 16_000, ModelCapacitySource.Estimate, ModelCapacitySource.Detected),
+        Assert.Equal(new(512_000, 16_000, ModelCapacitySource.Estimate, ModelCapacitySource.Detected),
             ModelCapabilityResolver.ResolveCapacity(model));
     }
 }

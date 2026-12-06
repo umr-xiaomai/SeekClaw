@@ -514,10 +514,12 @@ public sealed class ToolAndAgentTests
 
             // Global task with the 联网 toggle ON: both web tools reach the provider.
             var online = runtime.Sessions.Create(globalWorkspace, networkEnabled: true);
-            await runtime.Agent.RunTurnAsync(online, globalWorkspace, "请搜索花濑HoiLai", CancellationToken.None);
-            var onlineNames = capture.LastRequest!.Tools.Select(tool => tool.Name).ToList();
+            var onlineTurn = await runtime.Agent.RunTurnAsync(online, globalWorkspace, "请搜索花濑HoiLai", CancellationToken.None);
+            Assert.Null(onlineTurn.Error);
+            var onlineRequest = Assert.IsType<LlmRequest>(capture.LastRequest);
+            Assert.Equal(32_000, onlineRequest.MaxTokens);
+            var onlineNames = onlineRequest.Tools.Select(tool => tool.Name).ToList();
             Assert.Contains("web_search", onlineNames);
-            Assert.Contains("web_fetch", onlineNames);
             Assert.Contains("web_fetch", onlineNames);
             Assert.Contains("read_file", onlineNames);
             Assert.Contains("write_file", onlineNames);
@@ -525,8 +527,9 @@ public sealed class ToolAndAgentTests
             // Global task with the toggle OFF: neither web tool is sent.
             capture.Reset();
             var offline = runtime.Sessions.Create(globalWorkspace, networkEnabled: false);
-            await runtime.Agent.RunTurnAsync(offline, globalWorkspace, "请搜索花濑HoiLai", CancellationToken.None);
-            var offlineNames = capture.LastRequest!.Tools.Select(tool => tool.Name).ToList();
+            var offlineTurn = await runtime.Agent.RunTurnAsync(offline, globalWorkspace, "请搜索花濑HoiLai", CancellationToken.None);
+            Assert.Null(offlineTurn.Error);
+            var offlineNames = Assert.IsType<LlmRequest>(capture.LastRequest).Tools.Select(tool => tool.Name).ToList();
             Assert.DoesNotContain("web_search", offlineNames);
             Assert.DoesNotContain("web_fetch", offlineNames);
             Assert.Contains("read_file", offlineNames);
@@ -536,8 +539,9 @@ public sealed class ToolAndAgentTests
             capture.Reset();
             store.Config.Agent.NetworkEnabled = false;
             var globallyDisabled = runtime.Sessions.Create(globalWorkspace, networkEnabled: true);
-            await runtime.Agent.RunTurnAsync(globallyDisabled, globalWorkspace, "请搜索花濑HoiLai", CancellationToken.None);
-            var disabledNames = capture.LastRequest!.Tools.Select(tool => tool.Name).ToList();
+            var disabledTurn = await runtime.Agent.RunTurnAsync(globallyDisabled, globalWorkspace, "请搜索花濑HoiLai", CancellationToken.None);
+            Assert.Null(disabledTurn.Error);
+            var disabledNames = Assert.IsType<LlmRequest>(capture.LastRequest).Tools.Select(tool => tool.Name).ToList();
             Assert.DoesNotContain("web_search", disabledNames);
             Assert.DoesNotContain("web_fetch", disabledNames);
             Assert.Contains("read_file", disabledNames);

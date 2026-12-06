@@ -359,6 +359,8 @@ public static class RuntimeServiceCollectionExtensions
         services.AddSingleton<ILlmHttpFactory, LlmHttpFactory>();
         services.AddSingleton<ILlmClient, OpenAiCompatibleClient>();
         services.AddSingleton<ILlmClient, AnthropicClient>();
+        services.AddSingleton<ILlmClient, OpenAiResponsesClient>();
+        services.AddSingleton<ILlmClient, GeminiClient>();
         services.AddSingleton<ILlmClientFactory, LlmClientFactory>();
         services.AddSingleton<IModelRegistry, ModelRegistry>();
         services.AddSingleton<IUsageTracker>(sp => new UsageTracker(sp.GetRequiredService<IEventBus>()));

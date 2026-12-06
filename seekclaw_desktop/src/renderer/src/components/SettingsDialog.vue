@@ -98,6 +98,8 @@ interface ProviderInfo {
   timeoutSeconds: number
   proxy?: string
   promptCaching: boolean
+  isOpenCode?: boolean | null
+  headers?: Record<string, string> | null
   active: boolean
 }
 
@@ -245,7 +247,8 @@ const editingProviderId = ref<string | null>(null)
 const providerForm = reactive<ProviderFormValue>({
   id: '', name: '', kind: 'openai', baseUrl: '',
   apiKey: '', models: '', modelDetails: [], enabled: true, priority: 0,
-  modelListUrl: '', timeoutSeconds: 120, proxy: '', promptCaching: true
+  modelListUrl: '', timeoutSeconds: 120, proxy: '', promptCaching: true,
+  isOpenCode: false, headers: {}
 })
 
 const activeModel = computed(() => models.value.find((model) => model.active))
@@ -1094,7 +1097,8 @@ function newProvider(): void {
   editingProviderId.value = null
   Object.assign(providerForm, {
     id: '', name: '', kind: 'openai', baseUrl: '', apiKey: '',
-    models: '', modelDetails: [], enabled: true, priority: 0, modelListUrl: '', timeoutSeconds: 120, proxy: '', promptCaching: true
+    models: '', modelDetails: [], enabled: true, priority: 0, modelListUrl: '', timeoutSeconds: 120, proxy: '', promptCaching: true,
+    isOpenCode: false, headers: {}
   })
   providerEditorOpen.value = true
 }
@@ -1115,7 +1119,9 @@ function editProvider(provider: ProviderInfo): void {
     priority: provider.priority,
     timeoutSeconds: provider.timeoutSeconds,
     proxy: provider.proxy ?? '',
-    promptCaching: provider.promptCaching ?? true
+    promptCaching: provider.promptCaching ?? true,
+    isOpenCode: provider.isOpenCode ?? false,
+    headers: { ...provider.headers }
   })
   providerEditorOpen.value = true
 }

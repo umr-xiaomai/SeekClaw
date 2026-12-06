@@ -24,13 +24,15 @@ public sealed class LlmHttpFactory : ILlmHttpFactory, IDisposable
 
     private HttpClient GetClient(ProviderConfig provider, bool singleSend)
     {
-        var key = $"{provider.Id}|{provider.BaseUrl}|{provider.Proxy}|{provider.TimeoutSeconds}|{singleSend}";
+        var allowRedirect = !singleSend && provider.Headers is not { Count: > 0 } && !OpenCodeRouting.IsActive(provider);
+        var key = $"{provider.Id}|{provider.BaseUrl}|{provider.Proxy}|{provider.TimeoutSeconds}|{singleSend}|{allowRedirect}";
         return _clients.GetOrAdd(key, _ =>
         {
             var handler = new SocketsHttpHandler
             {
                 ConnectTimeout = TimeSpan.FromSeconds(Math.Clamp(provider.TimeoutSeconds, 1, 30)),
-                AllowAutoRedirect = !singleSend,
+                // Redirects can forward custom credentials and managed OpenCode headers to a different origin.
+                AllowAutoRedirect = allowRedirect,
                 // Replay on a fresh connection to avoid resending on a stale pooled connection.
                 PooledConnectionLifetime = singleSend ? TimeSpan.Zero : TimeSpan.FromMinutes(10),
                 AutomaticDecompression = DecompressionMethods.All,

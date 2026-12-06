@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Save, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { ordinaryReasoningOptions, type ModelReasoningCapabilities, type ResolvedModelReasoning } from '../model-reasoning'
+import { normalizeReasoningLevel, ordinaryReasoningOptions, type ModelReasoningCapabilities, type ResolvedModelReasoning } from '../model-reasoning'
 import { ReasoningLevel } from '../types'
 import AppOverlay from './AppOverlay.vue'
 import ComboboxInput, { ComboboxOption } from './ComboboxInput.vue'
@@ -82,8 +82,10 @@ const defaultOptions = computed(() => [
     || (manualLevels.value ? selectedLevels.value : props.model?.reasoning?.ordinaryLevels)?.includes(value)),
   ...(defaultReasoning.value === ReasoningLevel.Ultra ? [{ value: ReasoningLevel.Ultra, label: 'Ultra（现有默认值）' }] : [])
 ])
-const resolvedLevelLabels = computed(() => props.model?.reasoning?.ordinaryLevels.map(value =>
-  ordinaryReasoningOptions.find(option => option.value === value)?.label ?? value).join('、') || '自动')
+const resolvedLevelLabels = computed(() => (props.model?.reasoning?.ordinaryLevels ?? []).flatMap(value => {
+  const option = ordinaryReasoningOptions.find(option => option.value === value)
+  return option ? [option.label] : []
+}).join('、') || '自动')
 const sourceLabels: Record<string, string> = { catalog: '供应商目录', builtin: '内置规则', manual: '手动配置', rejected: '接口未接受强度参数' }
 const resolvedSource = computed(() => sourceLabels[props.model?.reasoning?.source ?? ''] ?? '暂无已确认的普通档')
 
@@ -105,7 +107,8 @@ function handleSave(): void {
   const previousDefault = props.model?.capabilities?.defaultReasoningLevel
   const selectedDefault = defaultReasoning.value === 'auto' ? null : defaultReasoning.value
   const defaultValue = manualLevels.value && selectedDefault !== previousDefault
-    && selectedDefault !== null && !selectedLevels.value.some(level => level === selectedDefault) ? null : selectedDefault
+    && selectedDefault !== null && selectedDefault !== ReasoningLevel.Medium
+    && !selectedLevels.value.some(level => level === selectedDefault) ? null : selectedDefault
   emit('save', {
     ...props.model,
     id: form.id,
@@ -154,7 +157,8 @@ watch(() => props.open, (open) => {
     manualLevels.value = capabilities?.supportedReasoningLevels != null
     selectedLevels.value = ordinaryReasoningOptions.map(({ value }) => value)
       .filter(value => capabilities?.supportedReasoningLevels?.includes(value))
-    defaultReasoning.value = capabilities?.defaultReasoningLevel ?? 'auto'
+    defaultReasoning.value = capabilities?.defaultReasoningLevel == null
+      ? ReasoningLevel.Auto : normalizeReasoningLevel(capabilities.defaultReasoningLevel)
     subAgentEligibility.value = props.model.subAgentEnabled == null ? 'unset' : props.model.subAgentEnabled ? 'enabled' : 'disabled'
   }
   document.addEventListener('keydown', handleKeydown)

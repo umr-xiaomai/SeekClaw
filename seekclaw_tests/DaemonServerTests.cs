@@ -189,7 +189,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         var model = Assert.Single(provider["modelDetails"]!.AsArray())!;
         Assert.Equal(240_000, model["effectiveContextWindow"]!.GetValue<int>());
         Assert.Equal("detected", model["contextWindowSource"]!.GetValue<string>());
-        Assert.Equal(8_192, model["effectiveMaxOutput"]!.GetValue<int>());
+        Assert.Equal(60_000, model["effectiveMaxOutput"]!.GetValue<int>());
         Assert.Equal("estimate", model["maxOutputSource"]!.GetValue<string>());
 
         await connection.SendAsync(2, "model.update", new JsonObject
@@ -321,7 +321,10 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         await connection.SendAsync(2, "provider.use", new JsonObject { ["id"] = "reasoning-test" });
         Assert.Equal("result", (await connection.ReadAsync())["event"]!.GetValue<string>());
         await AssertNewSessionReasoning(3, new JsonObject(), "low");
-        await AssertNewSessionReasoning(5, new JsonObject { ["modelRef"] = "reasoning-test/sparse", ["reasoningLevel"] = "none" }, "none");
+        await AssertNewSessionReasoning(5, new JsonObject { ["modelRef"] = "reasoning-test/sparse", ["reasoningLevel"] = "none" }, "medium");
+        var migratedId = await AssertNewSessionReasoning(51, new JsonObject { ["modelRef"] = "reasoning-test/sparse", ["reasoningLevel"] = "unknown-level" }, "medium");
+        await connection.SendAsync(53, "session.update", new JsonObject { ["id"] = migratedId, ["reasoningLevel"] = "none" });
+        Assert.Equal("medium", ParseData(await connection.ReadAsync())["reasoningLevel"]!.GetValue<string>());
         await AssertNewSessionReasoning(7, new JsonObject { ["modelRef"] = "reasoning-test/sparse", ["reasoningLevel"] = "ultra" }, "ultra");
         await AssertNewSessionReasoning(9, new JsonObject { ["modelRef"] = "reasoning-test/gpt-5" }, "medium");
 
@@ -356,13 +359,15 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         });
         Assert.Null(ParseData(await connection.ReadAsync())["capabilities"]!["supportedReasoningLevels"]);
 
-        async Task AssertNewSessionReasoning(int requestId, JsonObject parameters, string expected)
+        async Task<string> AssertNewSessionReasoning(int requestId, JsonObject parameters, string expected)
         {
             await connection.SendAsync(requestId, "session.new", parameters);
             var created = await connection.ReadAsync();
             Assert.Equal("result", created["event"]!.GetValue<string>());
-            await connection.SendAsync(requestId + 1, "session.get", new JsonObject { ["id"] = created["data"]!.GetValue<string>() });
+            var id = created["data"]!.GetValue<string>();
+            await connection.SendAsync(requestId + 1, "session.get", new JsonObject { ["id"] = id });
             Assert.Equal(expected, ParseData(await connection.ReadAsync())["reasoningLevel"]!.GetValue<string>());
+            return id;
         }
     }
 

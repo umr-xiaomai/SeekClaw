@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using SeekClaw.Runtime.Configuration;
 
@@ -35,29 +37,38 @@ public static class ModelCapabilityResolver
     private static readonly ReasoningLevel[] Binary = [ReasoningLevel.Low, ReasoningLevel.High];
     private static readonly ConcurrentDictionary<EndpointModel, byte> Rejections = new();
 
-    private readonly record struct EndpointModel(string ProviderId, string Endpoint, string ModelId)
+    private readonly record struct EndpointModel(string ProviderId, string EndpointDigest, string ModelId)
     {
-        public static EndpointModel For(ProviderConfig provider, string modelId)
+        public static EndpointModel For(ProviderConfig provider, ModelConfig model)
         {
-            var endpoint = IsAnthropic(provider)
-                ? LlmUrl.JoinV1(provider.BaseUrl, "messages")
-                : LlmUrl.Join(provider.BaseUrl, "chat/completions");
+            var endpoint = provider.BaseUrl;
+            try { endpoint = OpenCodeRouting.ResolveEndpoint(provider, model); }
+            catch (LlmException) { /* Validate the route when it is used, not when checking capability hints. */ }
+
+            // HttpRequestUrl omits user info and fragments. Hash the query with the endpoint
+            // because it can select a deployment or API version as well as carry credentials.
             if (Uri.TryCreate(endpoint, UriKind.Absolute, out var uri))
                 endpoint = uri.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped);
-            return new(provider.Id.ToUpperInvariant(), endpoint, modelId.ToUpperInvariant());
+            var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
+            return new(provider.Id.ToUpperInvariant(), digest, OpenCodeRouting.ModelId(provider, model).ToUpperInvariant());
         }
     }
 
     /// <summary>Resolves each limit independently. Supplier detection belongs to this provider's model entry.</summary>
-    public static ResolvedModelCapacity ResolveCapacity(ProviderConfig provider, ModelConfig model) => ResolveCapacity(model);
+    public static ResolvedModelCapacity ResolveCapacity(ProviderConfig provider, ModelConfig model) =>
+        ResolveCapacity(model, useDetected: model.CatalogCapabilities?.OpenCodePlan is null
+            || OpenCodeRouting.Catalog(provider, model) is not null);
 
-    public static ResolvedModelCapacity ResolveCapacity(ModelConfig model)
+    public static ResolvedModelCapacity ResolveCapacity(ModelConfig model) => ResolveCapacity(model, useDetected: true);
+
+    private static ResolvedModelCapacity ResolveCapacity(ModelConfig model, bool useDetected)
     {
         var builtIn = BuiltInCapacity(model);
         var (context, contextSource) = ResolveLimit(model.ContextWindowAuto, model.ContextWindow,
-            model.DetectedContextWindow, builtIn.ContextWindow, ModelConfig.DefaultContextWindow);
+            useDetected ? model.DetectedContextWindow : null, builtIn.ContextWindow, ModelConfig.DefaultContextWindow);
+        var estimatedMaxOutput = Math.Clamp(context / 4, 1, ModelConfig.DefaultMaxOutput);
         var (output, outputSource) = ResolveLimit(model.MaxOutputAuto, model.MaxOutput,
-            model.DetectedMaxOutput, builtIn.MaxOutput, ModelConfig.DefaultMaxOutput);
+            useDetected ? model.DetectedMaxOutput : null, builtIn.MaxOutput, estimatedMaxOutput);
         return new(context, output, contextSource, outputSource);
     }
 
@@ -89,16 +100,19 @@ public static class ModelCapabilityResolver
     };
 
     public static bool SupportsImageInput(ProviderConfig provider, ModelConfig model) =>
-        model.Capabilities.ImageInputSupported ?? VisionCatalog(provider, model)?.ImageInputSupported ?? true;
+        model.Capabilities.ImageInputSupported ?? MatchingCatalog(provider, model)?.ImageInputSupported ?? true;
 
     internal static bool CanStreamVision(LlmRequest request) => request.Model.Capabilities.Streaming
         && SupportsImageInput(request.Provider, request.Model)
-        && (request.Model.Capabilities.VisionStreaming ?? VisionCatalog(request.Provider, request.Model)?.VisionStreaming) == true;
+        && (request.Model.Capabilities.VisionStreaming ?? MatchingCatalog(request.Provider, request.Model)?.VisionStreaming) == true;
 
-    private static ModelCatalogCapabilities? VisionCatalog(ProviderConfig provider, ModelConfig model) =>
-        model.CatalogCapabilities is { } catalog
+    private static ModelCatalogCapabilities? MatchingCatalog(ProviderConfig provider, ModelConfig model)
+    {
+        if (OpenCodeRouting.IsActive(provider)) return OpenCodeRouting.Catalog(provider, model);
+        return model.CatalogCapabilities is { OpenCodePlan: null } catalog
             && (catalog.Protocol is null || string.Equals(catalog.Protocol, Protocol(provider), StringComparison.OrdinalIgnoreCase))
                 ? catalog : null;
+    }
 
     public static ResolvedReasoningCapabilities ResolveReasoning(ProviderConfig provider, ModelConfig model) =>
         ResolveDeclaredReasoning(provider, model, suppressRejected: true);
@@ -106,9 +120,7 @@ public static class ModelCapabilityResolver
     private static ResolvedReasoningCapabilities ResolveDeclaredReasoning(
         ProviderConfig provider, ModelConfig model, bool suppressRejected)
     {
-        var catalog = model.CatalogCapabilities;
-        if (catalog?.Protocol is { } protocol && !protocol.Equals(Protocol(provider), StringComparison.OrdinalIgnoreCase))
-            catalog = null;
+        var catalog = MatchingCatalog(provider, model);
 
         var configuredDefault = model.Capabilities.DefaultReasoningLevel;
         var catalogDefault = catalog?.DefaultReasoningLevel;
@@ -132,10 +144,11 @@ public static class ModelCapabilityResolver
     {
         var capability = ResolveReasoning(provider, model);
         if (config.ReasoningPreferences.TryGetValue(PreferenceKey(provider, model), out var preferred)
-            && IsMainDefault(preferred, capability))
-            return preferred;
-        if (capability.ConfiguredDefault is { } configured && IsMainDefault(configured, capability))
-            return configured;
+            && IsMainDefault(preferred.NormalizeUserSelection(), capability))
+            return preferred.NormalizeUserSelection();
+        if (capability.ConfiguredDefault is { } configured
+            && IsMainDefault(configured.NormalizeUserSelection(), capability))
+            return configured.NormalizeUserSelection();
         return DefaultOrdinary(capability);
     }
 
@@ -143,32 +156,41 @@ public static class ModelCapabilityResolver
         DefaultOrdinary(ResolveReasoning(provider, model));
 
     internal static bool WasReasoningRejected(ProviderConfig provider, ModelConfig model) =>
-        Rejections.ContainsKey(EndpointModel.For(provider, model.Id));
+        Rejections.ContainsKey(EndpointModel.For(provider, model));
 
     internal static void RecordReasoningRejection(ProviderConfig provider, ModelConfig model) =>
-        Rejections.TryAdd(EndpointModel.For(provider, model.Id), 0);
+        Rejections.TryAdd(EndpointModel.For(provider, model), 0);
 
     /// <summary>Clears observed rejections for this provider's request endpoint, optionally for a single model.</summary>
     public static void ClearReasoningRejections(ProviderConfig provider, string? modelId = null)
     {
         if (modelId is not null)
         {
-            Rejections.TryRemove(EndpointModel.For(provider, modelId), out _);
+            var model = provider.Models.FirstOrDefault(model => string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase))
+                ?? new ModelConfig { Id = modelId };
+            var endpoint = EndpointModel.For(provider, model);
+            foreach (var key in Rejections.Keys)
+                if (key.ProviderId == endpoint.ProviderId && key.ModelId == endpoint.ModelId
+                    && (OpenCodeRouting.IsActive(provider) || key.EndpointDigest == endpoint.EndpointDigest))
+                    Rejections.TryRemove(key, out _);
             return;
         }
 
-        var endpoint = EndpointModel.For(provider, "");
+        var providerEndpoint = EndpointModel.For(provider, new ModelConfig());
         foreach (var key in Rejections.Keys)
-            if (key.ProviderId == endpoint.ProviderId && key.Endpoint == endpoint.Endpoint)
+            if (key.ProviderId == providerEndpoint.ProviderId
+                && (OpenCodeRouting.IsActive(provider) || key.EndpointDigest == providerEndpoint.EndpointDigest))
                 Rejections.TryRemove(key, out _);
     }
 
     private static bool IsMainDefault(ReasoningLevel level, ResolvedReasoningCapabilities capability) =>
-        level == ReasoningLevel.Ultra
-        || (level == ReasoningLevel.Auto ? capability.OrdinaryLevels.Count == 0 : capability.OrdinaryLevels.Contains(level));
+        level is ReasoningLevel.Ultra or ReasoningLevel.Medium
+        || (level == ReasoningLevel.Auto
+            ? capability.OrdinaryLevels.All(option => option == ReasoningLevel.None)
+            : capability.OrdinaryLevels.Contains(level));
 
     private static ReasoningLevel DefaultOrdinary(ResolvedReasoningCapabilities capability) =>
-        capability.CatalogDefault is { } catalog && capability.OrdinaryLevels.Contains(catalog)
+        capability.CatalogDefault is { } catalog && catalog != ReasoningLevel.None && capability.OrdinaryLevels.Contains(catalog)
             ? catalog
             : ReasoningLevelAdapter.ClosestOrdinary(capability.OrdinaryLevels, ReasoningLevel.Medium);
 
@@ -176,6 +198,8 @@ public static class ModelCapabilityResolver
         Array.AsReadOnly(levels.Where(level => level.IsOrdinary()).Distinct().OrderBy(level => level.StrengthRank()).ToArray());
 
     internal static bool IsAnthropic(ProviderConfig provider) => provider.Kind.Equals("anthropic", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsAnthropic(ProviderConfig provider, ModelConfig model) => OpenCodeRouting.IsActive(provider)
+        ? OpenCodeRouting.KindForCapabilities(provider, model) == "anthropic" : IsAnthropic(provider);
     internal static string Protocol(ProviderConfig provider) => IsAnthropic(provider) ? "anthropic" : "openai";
     private static string ModelFamily(ModelConfig model) => SnapshotSuffix.Replace(model.Id.ToLowerInvariant(), "");
 
@@ -185,7 +209,7 @@ public static class ModelCapabilityResolver
         var id = ModelFamily(model);
         if (UsesDeepSeekReasoningProtocol(model))
             return DeepSeekLevels;
-        if (IsAnthropic(provider))
+        if (IsAnthropic(provider, model))
         {
             if (UsesAnthropicAdaptiveThinking(provider, model))
                 return id is "claude-sonnet-4-6" or "claude-opus-4-6" ? [.. Common, ReasoningLevel.Max] : WithMax;
@@ -219,7 +243,7 @@ public static class ModelCapabilityResolver
         ModelFamily(model) is "deepseek-flash" or "deepseek-v4-flash" or "deepseek-v4-pro";
 
     internal static bool UsesAnthropicAdaptiveThinking(ProviderConfig provider, ModelConfig model) =>
-        IsAnthropic(provider) && ModelFamily(model) is "claude-sonnet-4-6" or "claude-opus-4-6" or "claude-opus-4-7"
+        IsAnthropic(provider, model) && ModelFamily(model) is "claude-sonnet-4-6" or "claude-opus-4-6" or "claude-opus-4-7"
             or "claude-opus-4-8" or "claude-opus-5" or "claude-opus-5-5" or "claude-sonnet-5" or "claude-sonnet-5-5"
             or "claude-haiku-5-5" or "claude-fable-5" or "claude-fable-5-1" or "claude-fable-5-2"
             or "claude-mythos-5" or "claude-mythos-5-1" or "claude-mythos-5-2";

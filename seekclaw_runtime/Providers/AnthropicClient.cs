@@ -1,7 +1,9 @@
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Configuration;
 
 namespace SeekClaw.Runtime.Providers;
 
@@ -16,7 +18,9 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
         var http = request.SingleSend ? httpFactory.GetSingleSendClient(request.Provider) : httpFactory.GetClient(request.Provider);
-        var url = LlmUrl.JoinV1(request.Provider.BaseUrl, "messages");
+        var url = OpenCodeRouting.IsActive(request.Provider)
+            ? OpenCodeRouting.ResolveEndpoint(request.Provider, request.Model)
+            : LlmUrl.JoinV1(request.Provider.BaseUrl, "messages");
         var hasImages = request.HasImages;
 
         using var message = new HttpRequestMessage(HttpMethod.Post, url)
@@ -54,7 +58,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 var status = (int)response.StatusCode;
                 var body = "";
                 try { body = await response.Content.ReadAsStringAsync(headerCts.Token).ConfigureAwait(false); } catch { }
-                throw LlmApiErrors.FromBody(request.Provider.Id, status, body,
+                throw OpenCodeRouting.CreateError(request.Provider, status, body,
                     DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
             }
 
@@ -85,7 +89,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 }
 
                 var completion = DeepSeekOptimizationPolicy.ValidateCompletion(
-                    ParseCompletion(node, request.Provider.Id, (int)response.StatusCode), request);
+                    ParseCompletion(node, request.Provider.Id, (int)response.StatusCode, request.Provider, DeepSeekOptimizationPolicy.ExtractRetryAfter(response)), request);
                 if (completion.Thinking.Length > 0) yield return new LlmThinkingDelta(completion.Thinking);
                 foreach (var call in completion.ToolCalls)
                     yield return new LlmToolCallStarted(call.Id, call.Name);
@@ -152,16 +156,21 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                     try { node = JsonNode.Parse(sse.Data); }
                     catch (JsonException ex)
                     {
+                        if (sse.Event == "error" && OpenCodeRouting.IsActive(request.Provider))
+                            throw LlmApiErrors.FromResponsePayload(request.Provider, $"{request.Provider.Id} stream error", null,
+                                (int)response.StatusCode, retryable: true, retryAfter: DeepSeekOptimizationPolicy.ExtractRetryAfter(response),
+                                fallback: sse.Data);
                         throw new LlmException(
                             $"{request.Provider.Id} returned a malformed streaming event.",
                             retryable: true,
                             inner: ex);
                     }
 
-                    var type = node?["type"]?.GetValue<string>() ?? sse.Event ?? "";
                     if (sse.Event == "error" || LlmApiErrors.IsErrorPayload(node))
-                        throw LlmApiErrors.FromPayload($"{request.Provider.Id} stream error", node, (int)response.StatusCode, retryable: true);
+                        throw LlmApiErrors.FromResponsePayload(request.Provider, $"{request.Provider.Id} stream error",
+                            node, (int)response.StatusCode, retryable: true, retryAfter: DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
 
+                    var type = node?["type"]?.GetValue<string>() ?? sse.Event ?? "";
                     foreach (var evt in acc.Consume(type, node)) yield return evt;
                     if (type == "message_stop")
                     {
@@ -182,14 +191,16 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         }
     }
 
-    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, int? status = null)
+    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, int? status = null, ProviderConfig? provider = null, TimeSpan? retryAfter = null)
     {
         // Non-object payloads must not reach the indexer below ("The node must be of
         // type 'JsonObject'."); report them as a clean provider error instead.
         if (root is not JsonObject obj)
             throw new LlmException($"{providerId} returned an invalid non-streaming response.", retryable: false);
         if (LlmApiErrors.IsErrorPayload(obj))
-            throw LlmApiErrors.FromPayload($"{providerId} returned an error", obj, status);
+            throw provider is not null && status is { } statusCode
+                ? LlmApiErrors.FromResponsePayload(provider, $"{providerId} returned an error", obj, statusCode, retryAfter: retryAfter)
+                : LlmApiErrors.FromPayload($"{providerId} returned an error", obj, status);
 
         if (obj["content"] is not JsonArray content)
             throw new LlmException($"{providerId} returned no completion content.", retryable: false);
@@ -270,12 +281,15 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         var provider = request.Provider;
         var key = provider.ResolveApiKey();
         if (!string.IsNullOrWhiteSpace(key))
-            message.Headers.TryAddWithoutValidation("x-api-key", key);
+        {
+            if (OpenCodeRouting.IsOfficial(provider))
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            else
+                message.Headers.TryAddWithoutValidation("x-api-key", key);
+        }
         message.Headers.TryAddWithoutValidation("anthropic-version", ApiVersion);
-        if (provider.Headers is not null)
-            foreach (var (name, value) in provider.Headers)
-                message.Headers.TryAddWithoutValidation(name, value);
         DeepSeekOptimizationPolicy.ApplyHeaders(message, request);
+        ProviderRequestHeaders.Apply(message, provider, request.SessionId, request.Purpose);
     }
 
     internal static JsonObject BuildBody(LlmRequest request)
@@ -404,9 +418,10 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
 
         var body = new JsonObject
         {
-            ["model"] = request.Model.Id,
+            ["model"] = OpenCodeRouting.ModelId(request.Provider, request.Model),
             ["messages"] = messages,
-            ["max_tokens"] = request.MaxTokens ?? request.Model.EffectiveMaxOutput,
+            ["max_tokens"] = OpenCodeRouting.ClampMaxOutput(request.Provider, request.Model,
+                request.MaxTokens ?? ModelCapabilityResolver.ResolveCapacity(request.Provider, request.Model).MaxOutput),
             // Some Anthropic-compatible vision gateways keep an image SSE request open
             // without emitting message_stop. Use the complete response path for image turns.
             ["stream"] = request.StreamResponse,
@@ -430,7 +445,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                 body["thinking"] = thinkingWire;
             if (DeepSeekOptimizationPolicy.AnthropicOutputConfigWire(request) is { } outputConfig)
                 body["output_config"] = outputConfig;
-            if (request.Temperature is { } temp)
+            if (request.Temperature is { } temp && OpenCodeRouting.AllowsTemperature(request))
                 body["temperature"] = temp;
         }
         else if (ReasoningLevelAdapter.AnthropicAdaptiveEffort(request) is { } effort)
@@ -447,7 +462,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
                     ["type"] = "enabled",
                     ["budget_tokens"] = thinkingBudget,
                 };
-            else if (request.Temperature is { } temperature)
+            else if (request.Temperature is { } temperature && OpenCodeRouting.AllowsTemperature(request))
                 body["temperature"] = temperature; // temperature must stay default when thinking is on
         }
 

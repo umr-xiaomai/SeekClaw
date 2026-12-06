@@ -115,6 +115,10 @@ public sealed class ProviderManager(
         if (!configStore.Config.Routing.FailoverEnabled && chain.Count > 0)
             return [chain[0]];
 
+        // Keep an OpenCode primary on its plan even when circuits or image capability reorder candidates.
+        if (chain.Count > 0 && OpenCodeRouting.Plan(chain[0].Provider) is { } primaryPlan)
+            chain.RemoveAll(model => OpenCodeRouting.Plan(model.Provider) is { } plan && plan != primaryPlan);
+
         // Skip open circuits, but never filter down to nothing.
         var healthy = chain.Where(m => !Breaker.IsOpen(m.Ref)).ToList();
         return healthy.Count > 0 ? healthy : chain;
@@ -167,12 +171,19 @@ public sealed class ProviderManager(
         // fallback's error -- e.g. a default cloud provider that has no API key configured.
         var failures = new List<(string Ref, LlmException Error)>();
 
-        for (var candidateIndex = 0; candidateIndex < candidates.Count; candidateIndex++)
+        string? openCodePlan = null;
+        HashSet<string>? quotaFallbackRefs = null;
+        ModelInfo? previous = null;
+        foreach (var model in candidates)
         {
-            var model = candidates[candidateIndex];
-            if (candidateIndex > 0)
-                eventBus.Publish(new ProviderSwitchedEvent(
-                    candidates[candidateIndex - 1].Ref, model.Ref, lastError?.Message ?? "failover"));
+            var plan = OpenCodeRouting.Plan(model.Provider);
+            if (openCodePlan is not null && plan is not null && plan != openCodePlan) continue;
+            if (quotaFallbackRefs is not null && (plan != "go" || !quotaFallbackRefs.Contains(model.Ref))) continue;
+            openCodePlan ??= plan;
+            var isFirst = previous is null;
+            if (previous is not null)
+                eventBus.Publish(new ProviderSwitchedEvent(previous.Ref, model.Ref, lastError?.Message ?? "failover"));
+            previous = model;
 
             var probeAcquired = Breaker.TryBeginHalfOpenProbe(model.Ref);
             var retriedReasoning = false;
@@ -198,7 +209,7 @@ public sealed class ProviderManager(
                     {
                         try
                         {
-                            var client = clientFactory.GetClient(model.Provider.Kind);
+                            var client = clientFactory.GetClient(OpenCodeRouting.ResolveKind(model.Provider, model.Model));
                             stream = client.StreamAsync(request, ct).GetAsyncEnumerator(ct);
                         }
                         catch (LlmException ex)
@@ -261,6 +272,7 @@ public sealed class ProviderManager(
                     }
 
                     failure ??= new LlmException($"{model.Provider.Id} stream ended without a completed response.");
+                    failure = OpenCodeRouting.ClassifyError(model.Provider, failure);
                     lastError = failure;
                     RecordUsage(model, null, stopwatch, success: false);
                     if (failure is LlmContextOverflowException) throw failure;
@@ -269,6 +281,13 @@ public sealed class ProviderManager(
                     if (failure.Retryable)
                         Breaker.RecordFailure(model.Ref);
                     if (singleSend) throw failure;
+                    if (plan == "go" && failure.ErrorCode == OpenCodeRouting.QuotaCode)
+                    {
+                        if (hasOutput || !configStore.Config.Routing.FailoverEnabled) throw failure;
+                        quotaFallbackRefs ??= configStore.Config.Routing.Fallback.Select(registry.Resolve)
+                            .OfType<ModelInfo>().Select(candidate => candidate.Ref).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        break;
+                    }
 
                     // Only repeat this model invocation, whose tool calls have not been
                     // committed. Earlier tool executions remain in request history.
@@ -294,7 +313,7 @@ public sealed class ProviderManager(
                             var maxDelay = TimeSpan.FromSeconds(Math.Max(1, Retry.MaxDelaySeconds));
                             if (retryAfter > maxDelay)
                             {
-                                if (hasOutput || candidateIndex == 0 && !configStore.Config.Routing.FailoverEnabled)
+                                if (hasOutput || isFirst && !configStore.Config.Routing.FailoverEnabled)
                                     throw failure;
                                 break;
                             }
@@ -312,7 +331,7 @@ public sealed class ProviderManager(
 
                     // Do not splice another provider into a partially displayed answer.
                     // Non-retryable errors of the selected provider also remain explicit.
-                    if (hasOutput || (candidateIndex == 0 && !failure.Retryable)) throw failure;
+                    if (hasOutput || (isFirst && !failure.Retryable)) throw failure;
                     break;
                 }
             }
@@ -370,27 +389,37 @@ public sealed class ProviderManager(
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            var client = clientFactory.GetClient(model.Provider.Kind);
+            var activeOpenCode = OpenCodeRouting.IsActive(model.Provider);
+            var client = clientFactory.GetClient(OpenCodeRouting.ResolveKind(model.Provider, model.Model));
             var request = new LlmRequest
             {
                 Provider = model.Provider,
                 Model = model.Model,
                 Messages = [ChatMessage.User("Reply with the single word: ok")],
-                MaxTokens = 16,
+                MaxTokens = activeOpenCode ? 128 : 16,
+                ReasoningLevel = activeOpenCode ? ReasoningLevel.Auto : ReasoningLevel.Medium,
+                Purpose = "provider-probe",
             };
 
-            var text = "";
+            LlmCompletion? completion = null;
             await foreach (var evt in client.StreamAsync(request, ct).ConfigureAwait(false))
-                if (evt is LlmCompleted done)
-                    text = done.Completion.Text;
+            {
+                if (evt is not LlmCompleted done) continue;
+                completion = done.Completion;
+                if (activeOpenCode) break;
+            }
 
             stopwatch.Stop();
+            var text = completion?.Text;
+            if (activeOpenCode && (completion?.CanCaptureContextUsage != true || string.IsNullOrWhiteSpace(text)))
+                return (false, completion?.ErrorMessage ?? "The model returned no probe reply.", stopwatch.Elapsed.TotalMilliseconds);
             return (true, string.IsNullOrWhiteSpace(text) ? "(empty reply)" : text.Trim(), stopwatch.Elapsed.TotalMilliseconds);
         }
         catch (Exception ex) when (ex is LlmException or HttpRequestException or OperationCanceledException)
         {
             stopwatch.Stop();
-            return (false, ex.Message, stopwatch.Elapsed.TotalMilliseconds);
+            var detail = ex is LlmException error ? OpenCodeRouting.ClassifyError(model.Provider, error).Message : ex.Message;
+            return (false, detail, stopwatch.Elapsed.TotalMilliseconds);
         }
     }
 
@@ -402,17 +431,15 @@ public sealed class ProviderManager(
         string? url = null,
         CancellationToken ct = default)
     {
-        var endpoint = string.IsNullOrWhiteSpace(url)
-            ? provider.Kind.Equals("anthropic", StringComparison.OrdinalIgnoreCase)
-                ? LlmUrl.JoinV1(provider.BaseUrl, "models")
-                : LlmUrl.Join(provider.BaseUrl, "models")
-            : url.Trim();
+        var endpoint = OpenCodeRouting.ResolveModelListEndpoint(provider, url);
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
             || uri.Scheme is not ("http" or "https"))
             throw new LlmException($"Invalid model list URL: {endpoint}", retryable: false);
 
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        ApplyModelListHeaders(request, provider);
+        // A cross-origin catalog does not inherit OpenCode credentials or request identity.
+        if (OpenCodeRouting.CanSendCatalogHeaders(provider, uri))
+            ApplyModelListHeaders(request, provider);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(provider.TimeoutSeconds, 5, 120)));
 
@@ -437,6 +464,9 @@ public sealed class ProviderManager(
             var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                if (OpenCodeRouting.IsActive(provider))
+                    throw OpenCodeRouting.CreateError(provider, (int)response.StatusCode, body,
+                        DeepSeekOptimizationPolicy.ExtractRetryAfter(response));
                 var detail = body.Length > 240 ? body[..240] : body;
                 throw new LlmException(
                     $"Model list request failed for {provider.Id} (HTTP {(int)response.StatusCode}): {detail}",
@@ -470,6 +500,9 @@ public sealed class ProviderManager(
         var id = ModelId(node)?.Trim();
         if (string.IsNullOrEmpty(id)) return null;
         var obj = node as JsonObject;
+        var openCode = OpenCodeRouting.IsActive(provider);
+        if (openCode && OpenCodeRouting.ReadString(obj?["type"]) is { } type
+            && !type.Equals("chat", StringComparison.OrdinalIgnoreCase)) return null;
         static int? Positive(params JsonNode?[] values)
         {
             foreach (var value in values)
@@ -482,7 +515,8 @@ public sealed class ProviderManager(
             DetectedContextWindow = Positive(obj?["context_window"], obj?["context_length"], obj?["max_context_length"], (obj?["limit"] as JsonObject)?["context"]),
             DetectedMaxOutput = Positive(obj?["max_output_tokens"], obj?["max_completion_tokens"], obj?["max_output"], (obj?["limit"] as JsonObject)?["output"], (obj?["top_provider"] as JsonObject)?["max_completion_tokens"]),
         };
-        model.CatalogCapabilities = ParseCapabilityMetadata(provider, model, obj);
+        model.CatalogCapabilities = openCode ? OpenCodeRouting.ParseCatalog(provider, obj)
+            : ParseCapabilityMetadata(provider, model, obj);
         return model;
     }
 
@@ -601,7 +635,7 @@ public sealed class ProviderManager(
     private static void ApplyModelListHeaders(HttpRequestMessage request, ProviderConfig provider)
     {
         var key = provider.ResolveApiKey();
-        if (provider.Kind.Equals("anthropic", StringComparison.OrdinalIgnoreCase))
+        if (!OpenCodeRouting.IsActive(provider) && provider.Kind.Equals("anthropic", StringComparison.OrdinalIgnoreCase))
         {
             if (!string.IsNullOrWhiteSpace(key)) request.Headers.TryAddWithoutValidation("x-api-key", key);
             request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
@@ -612,9 +646,7 @@ public sealed class ProviderManager(
         }
         if (!string.IsNullOrWhiteSpace(provider.Organization))
             request.Headers.TryAddWithoutValidation("OpenAI-Organization", provider.Organization);
-        if (provider.Headers is not null)
-            foreach (var (name, value) in provider.Headers)
-                request.Headers.TryAddWithoutValidation(name, value);
+        ProviderRequestHeaders.Apply(request, provider, includeSession: false);
     }
 
     private static string? ModelId(JsonNode? node)
