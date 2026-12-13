@@ -114,7 +114,7 @@ button:disabled {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--text-muted) 38%, transparent) transparent;
+  scrollbar-color: color-mix(in srgb, var(--text-muted) 14%, transparent) transparent;
 }
 
 button:focus-visible,
@@ -2307,6 +2307,18 @@ body.is-resizing-sidebar .app-body {
   border: 1px solid rgb(255 255 255 / 38%);
   border-radius: 50%;
   box-shadow: 0 2px 6px rgb(0 0 0 / 24%);
+  transition: opacity 120ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .composer-image-card:not(:hover, :has(> :focus-visible)) > .composer-image-remove {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-image-remove { transition: none; }
 }
 
 .composer-image-notice {
@@ -5205,7 +5217,7 @@ input:focus-visible + .toggle-switch,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text-muted) 42%, transparent);
+  background: color-mix(in srgb, var(--text-muted) 16%, transparent);
   background-clip: padding-box;
   border: 3px solid transparent;
   border-radius: 8px;
@@ -7526,7 +7538,7 @@ body.is-resizing-git-panel .git-tree-resize-handle::after {
 }
 
 .timeline-track:is(:hover, :focus-within) {
-  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-color: color-mix(in srgb, var(--border-strong) 24%, transparent) transparent;
 }
 
 .timeline-node-btn {

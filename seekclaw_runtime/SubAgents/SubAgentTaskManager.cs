@@ -44,8 +44,6 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
     public JsonArray List(string parent) => new(records.List("subagent", parent)
         .Select(r => (JsonNode)Get(parent, r["id"]!.GetValue<string>())).ToArray());
 
-    internal IEnumerable<JsonObject> ListRecords(string parent) => records.List("subagent", parent);
-
     internal void PublishDetached(string parent, SubAgentActivityEvent activity) =>
         events?.Publish(new DetachedSubAgentEvent(parent, activity));
 
@@ -78,8 +76,7 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
         Func<AgentSteeringQueue, CancellationToken, Task<AgentTurnResult>> run, CancellationToken ct) =>
         StartAsync(parent, providerId: null, _ => Task.FromResult(new StartPlan(record, run)), ct);
 
-    internal sealed record StartPlan(JsonObject Record, Func<AgentSteeringQueue, CancellationToken, Task<AgentTurnResult>> Run,
-        string? ExpectedPreviousRunId = null);
+    internal sealed record StartPlan(JsonObject Record, Func<AgentSteeringQueue, CancellationToken, Task<AgentTurnResult>> Run);
 
     // Use the validated admission route for the run's lifetime. Downstream
     // failover still belongs to the provider pipeline. The public callback-only
@@ -173,8 +170,6 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
             var existing = records.Get("subagent", id);
             if (existing is not null && existing["parent"]?.GetValue<string>() != parent)
                 throw new InvalidOperationException("Sub-agent task belongs to another conversation.");
-            if (plan.ExpectedPreviousRunId is { } previousRunId && existing?["runId"]?.GetValue<string>() != previousRunId)
-                throw new SubAgentBusyException("The automatic Ultra worker changed before it could be reused.");
             if (_running.TryGetValue(id, out var active) && !active.Task.IsCompleted)
                 throw new InvalidOperationException("Sub-agent is already running; wait or cancel it before sending another instruction.");
             if (_running.TryRemove(id, out var previous)) previous.Cancellation.Dispose();

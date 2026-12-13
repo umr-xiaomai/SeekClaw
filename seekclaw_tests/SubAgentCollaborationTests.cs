@@ -370,7 +370,7 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Contains("test/selected-only", selectedRequest.System);
         var actualRequest = factory.Requests.First(request => request.Provider.Id == "actual");
         Assert.Equal(ReasoningLevel.Ultra, actualRequest.ReasoningLevel);
-        Assert.Contains("bulk file reading", actualRequest.System);
+        Assert.Contains(actualRequest.Tools, tool => tool.Name == "invoke_subagent");
         Assert.Contains("actual/option-00 (Quick reader)", actualRequest.System);
         Assert.Equal(12, actualRequest.System!.Split('\n').Count(line => line.StartsWith("- actual/option-", StringComparison.Ordinal)));
         Assert.DoesNotContain("actual/option-12", actualRequest.System);
@@ -378,19 +378,15 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.DoesNotContain("actual/legacy", actualRequest.System);
         Assert.DoesNotContain("actual/hidden", actualRequest.System);
         Assert.DoesNotContain(new string('z', 200), actualRequest.System);
-        var children = factory.Requests.Where(request => request.ReasoningLevel != ReasoningLevel.Ultra).ToArray();
-        Assert.Equal(2, children.Length);
-        Assert.All(children, child =>
-        {
-            Assert.Equal("actual", child.Provider.Id);
-            Assert.Equal("primary", child.Model.Id);
-            Assert.Equal(ReasoningLevel.Auto, child.ReasoningLevel);
-            Assert.DoesNotContain("# Commander mode", child.System);
-            Assert.DoesNotContain(child.Tools, tool => tool.Name is "invoke_subagent" or "subagent");
-        });
-        var tasks = runtime.SubAgentTasks.List(parent.Header.Id);
-        Assert.Equal(2, tasks.Count);
-        Assert.All(tasks, task => Assert.Equal("actual/primary", task!["model"]!.GetValue<string>()));
+        var child = Assert.Single(factory.Requests, request => request.ReasoningLevel != ReasoningLevel.Ultra);
+        Assert.Equal("actual", child.Provider.Id);
+        Assert.Equal("primary", child.Model.Id);
+        Assert.Equal(ReasoningLevel.Auto, child.ReasoningLevel);
+        Assert.DoesNotContain("# Commander mode", child.System);
+        Assert.DoesNotContain(child.Tools, tool => tool.Name is "invoke_subagent" or "subagent");
+        var task = Assert.Single(runtime.SubAgentTasks.List(parent.Header.Id))!;
+        Assert.Equal("delegation", task["sourceToolId"]!.GetValue<string>());
+        Assert.Equal("actual/primary", task["model"]!.GetValue<string>());
     }
 
     [Fact]
@@ -462,37 +458,38 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal(new[] { expected, expected }, factory.Requests.Select(request => $"{request.Provider.Id}/{request.Model.Id}"));
     }
 
-    [Fact]
-    public async Task Ultra_NoToolCapability_AllowsLocalDelegationAndDiscardsForgedTools()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ultra_NoToolCapability_DiscardsForgedToolsAndPromptsForTextOnce(bool repeatsForgery)
     {
         var config = Config();
         config.Config.Agent.Mode = "auto";
         config.Config.Providers[0].Models[0].Capabilities.ToolCalling = false;
         config.Config.Providers[0].Models.Add(new ModelConfig { Id = "option", SubAgentEnabled = true });
-        var factory = new ScriptedFactory((index, request, _) => Task.FromResult(index == 1
-            ? new LlmCompletion { ToolCalls = [new ToolCallRequest("forged", "invoke_subagent",
+        var factory = new ScriptedFactory((index, _, _) => Task.FromResult(index == 1 || (index == 2 && repeatsForgery)
+            ? new LlmCompletion { ToolCalls = [new ToolCallRequest($"forged-{index}", "invoke_subagent",
                 """{"role":"general","task":"This provider call must never execute"}""")], FinishReason = "tool_calls" }
-            : new LlmCompletion { Text = request.ReasoningLevel == ReasoningLevel.Ultra ? "Done" : "Child evidence",
-                FinishReason = "stop" }));
+            : new LlmCompletion { Text = "Done", FinishReason = "stop" }));
         await using var runtime = Runtime(config, factory);
         var parent = runtime.Sessions.Create(runtime.Workspace);
         var result = await runtime.Agent.RunTurnAsync(parent, runtime.Workspace, "Review the source", CancellationToken.None,
             reasoningLevel: ReasoningLevel.Ultra);
         Assert.Null(result.Error);
-        Assert.Equal("Done", result.Text);
-        var tasks = runtime.SubAgentTasks.List(parent.Header.Id);
-        Assert.Equal(2, tasks.Count);
-        Assert.All(tasks, task => Assert.Equal("researcher", task!["role"]!.GetValue<string>()));
-        var requests = factory.Requests.Where(request => request.ReasoningLevel == ReasoningLevel.Ultra).ToArray();
+        if (!repeatsForgery) Assert.Equal("Done", result.Text);
+        Assert.Empty(runtime.SubAgentTasks.List(parent.Header.Id));
+        var requests = factory.Requests.ToArray();
         Assert.Equal(2, requests.Length);
         Assert.All(requests, request =>
         {
-            Assert.Contains("# Commander mode", request.System);
+            Assert.Equal(ReasoningLevel.Ultra, request.ReasoningLevel);
             Assert.DoesNotContain("Optional child model IDs", request.System);
             Assert.Empty(request.Tools);
             Assert.DoesNotContain(request.Messages, message => message.Role == ChatRole.Tool || message.ToolCalls is { Count: > 0 });
         });
-        Assert.Contains(requests[1].Messages, message => message.Role == ChatRole.User && message.Text.Contains("Child evidence"));
+        Assert.Single(requests[1].Messages, message => message.Role == ChatRole.User
+            && message.Text.Contains("This model cannot call tools", StringComparison.Ordinal));
+        Assert.DoesNotContain(parent.Messages, message => message.Role == ChatRole.Tool || message.ToolCalls is { Count: > 0 });
     }
 
     [Fact]

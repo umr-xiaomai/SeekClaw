@@ -36,14 +36,42 @@
   background: transparent;
 }
 
+:root[data-material="mica"][data-runtime-mode="desktop"] .settings-dialog {
+  background: transparent;
+}
+
 :root[data-material="mica"][data-runtime-mode="desktop"] .two-pane-layout {
   background: var(--mica-rail-paint);
-  -webkit-backdrop-filter: blur(30px) saturate(140%);
-  backdrop-filter: blur(30px) saturate(140%);
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .settings-dialog .two-pane-layout {
+  background: var(--mica-rail-paint);
 }
 
 :root[data-material="mica"][data-runtime-mode="desktop"] .two-pane-sidebar {
   background: var(--mica-rail-paint);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  backdrop-filter: blur(30px) saturate(140%);
+  border: 0;
+}
+
+:root[data-material="mica"][data-runtime-mode="desktop"] .settings-dialog .two-pane-sidebar {
+  background: var(--mica-rail-paint);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  backdrop-filter: blur(30px) saturate(140%);
+  border: 0;
+}
+
+:root[data-material="mica"]:not([data-runtime-mode="web"]) .settings-dialog {
+  background: transparent !important;
+}
+
+:root[data-material="mica"]:not([data-runtime-mode="web"]) .settings-dialog .two-pane-layout {
+  background: var(--mica-rail-paint);
+}
+
+:root[data-material="mica"]:not([data-runtime-mode="web"]) .settings-dialog .two-pane-sidebar {
+  background: var(--mica-rail-paint) !important;
   -webkit-backdrop-filter: blur(30px) saturate(140%);
   backdrop-filter: blur(30px) saturate(140%);
   border: 0;

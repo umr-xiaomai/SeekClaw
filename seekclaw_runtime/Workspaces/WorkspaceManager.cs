@@ -122,8 +122,14 @@ public sealed class WorkspaceManager : IWorkspaceManager
 
     private string? FindRoot(string start)
     {
+        var stateDirectory = new DirectoryInfo(_seekClawHome);
+        var profile = stateDirectory.Parent?.FullName;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
         {
+            if (dir.FullName.Equals(profile, comparison) || dir.FullName.Equals(stateDirectory.FullName, comparison))
+                break;
+
             if (RootMarkers.Any(marker => Directory.Exists(Path.Combine(dir.FullName, marker))
                     || File.Exists(Path.Combine(dir.FullName, marker))))
                 return dir.FullName;

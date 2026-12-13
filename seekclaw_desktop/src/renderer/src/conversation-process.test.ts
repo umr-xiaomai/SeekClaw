@@ -66,11 +66,30 @@ describe('conversation process projection', () => {
 
   it('keeps errors and result cards outside history even when no final text was returned', () => {
     const failed = item('a1', 'assistant', '', { errorMessage: 'Provider disconnected', tools: [tool('read', 'error')] })
-    const result = item('a2', 'assistant', '', { tools: [tool('save')] })
+    const result = item('a2', 'assistant', 'Saving the report', { finishReason: 'tool_calls', tools: [tool('save')] })
     const widget: ConversationWidget = { version: 1, kind: 'artifact', id: 'artifact:report', title: 'Report', path: '/report.txt', mediaType: 'text/plain' }
     result.widgets = [widget]
-    expect(projectConversationTurns([failed])[0]).toMatchObject({ user: null, process: [], response: failed })
-    expect(projectConversationTurns([result])[0]?.response).toBe(result)
+    expect(projectConversationTurns([failed])[0]).toMatchObject({ user: null, process: [], response: failed, missingFinalReply: false })
+    expect(projectConversationTurns([result])[0]).toMatchObject({
+      response: null, missingFinalReply: true, resultWidgets: [widget], process: [{ message: result.message, widgets: [] }]
+    })
+    expect(result.widgets).toEqual([widget])
+  })
+
+  it('keeps a saved reply visible when an empty tail carries its result cards', () => {
+    const report: ConversationWidget = { version: 1, kind: 'artifact', id: 'artifact:report', title: 'Report', path: '/report.txt', mediaType: 'text/plain' }
+    const answer: ChatMessage = { id: 'answer', role: 'assistant', content: 'Here is the result.', finishReason: 'stop', createdAt: 2 }
+    const { turns: [turn] } = buildConversationProjection([
+      { id: 'user', role: 'user', content: 'Prepare a report', createdAt: 0 },
+      { id: 'work', role: 'assistant', content: '', tools: [{ ...tool('save'), widgets: [report] }], createdAt: 1 },
+      answer,
+      { id: 'empty', role: 'assistant', content: '', createdAt: 3 }
+    ])
+    expect(turn).toMatchObject({
+      response: { message: answer, isIntermediate: false, showFooter: true },
+      missingFinalReply: false, resultWidgets: [report]
+    })
+    expect(turn?.process.every(step => step.widgets.length === 0)).toBe(true)
   })
 
   it('marks only the owning turn as running and tolerates user-only and empty histories', () => {

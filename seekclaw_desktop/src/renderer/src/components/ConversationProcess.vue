@@ -88,6 +88,7 @@ const responseTools = computed(() => props.turn.response ? visibleNonSubAgentToo
 const hasProcessError = computed(() => props.turn.process.some(({ message }) =>
   Boolean(message.errorMessage?.trim())
 ))
+const processTitle = computed(() => props.turn.missingFinalReply ? '工作记录' : '已完成工作')
 
 type ActivityStep = {
   kind: 'activity'; id: string; tools: DisplayToolActivity[]; reasoning: string[]; explorationGrouped?: boolean
@@ -401,11 +402,11 @@ function onToggle(event: Event): void {
     <details v-if="hasHistory" :open="turn.running || isExpanded"
       :class="turn.running ? 'process-live-timeline' : ['conversation-process', { 'is-entering': detailsEntering }]"
       @toggle="onToggle">
-      <summary v-show="!turn.running" :title="turn.running ? undefined : turnDurationLabel || '已完成工作'">
+      <summary v-show="!turn.running" :title="turn.running ? undefined : turnDurationLabel || processTitle">
         <template v-if="!turn.running">
           <CircleAlert v-if="hasProcessError" :size="14" class="process-state is-error" aria-label="工作过程包含异常" />
-          <Check v-else :size="14" class="process-state" aria-hidden="true" />
-          <span class="process-title">已完成工作</span>
+          <Check v-else-if="!turn.missingFinalReply" :size="14" class="process-state" aria-hidden="true" />
+          <span class="process-title">{{ processTitle }}</span>
           <span v-if="turnDurationLabel" class="process-description">{{ turnDurationLabel }}</span>
           <ChevronRight :size="14" class="process-chevron" aria-hidden="true" />
         </template>
@@ -454,12 +455,13 @@ function onToggle(event: Event): void {
 
     <div ref="wipeHostRef" class="collapse-wipe-host" aria-hidden="true" />
 
+    <p v-if="turn.missingFinalReply" class="turn-response-note" role="status">本轮未记录最终回复</p>
     <div v-if="turn.response" class="turn-response-host">
       <ConversationMessage :message="turn.response.message"
         :data-search-current-hit="searchHitId === turn.response.message.id ? '' : undefined"
         :tabindex="searchHitId === turn.response.message.id ? -1 : undefined"
         :image-sources="imageSources"
-        :widgets="turn.response.widgets" :turn-diff="turnDiff" :session-id="sessionId" :workspace="workspace"
+        :widgets="turn.resultWidgets" :turn-diff="turnDiff" :session-id="sessionId" :workspace="workspace"
         :streaming="isStreaming(turn.response.message)" :show-footer="showsFooter(turn.response)"
         :smooth-output="!query.trim()" :read-only="readOnly"
         hide-tools
@@ -468,7 +470,8 @@ function onToggle(event: Event): void {
         @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
         @open-sub-agent="emit('openSubAgent', $event)" />
     </div>
-    <ConversationWidgets v-else-if="turnDiff" :widgets="[]" :diff="turnDiff"
+    <ConversationWidgets v-else-if="turn.resultWidgets.length || turnDiff"
+      :widgets="turn.resultWidgets" :diff="turnDiff" :session-id="sessionId" :workspace="workspace"
       @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
     <div v-if="liveStatus" class="process-tail-status" :class="{ 'process-thinking-row': liveStatus.shimmer }"
       role="status" aria-live="polite">
@@ -499,6 +502,7 @@ function onToggle(event: Event): void {
 .process-history { gap: 1px; margin: 4px 0 9px 6px; padding: 2px 0 2px 12px; border-inline-start: 1px solid var(--border); overflow: clip; block-size: auto; opacity: 1; transition: block-size 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease; }
 @starting-style { .conversation-process[open] > .process-history { block-size: 0; opacity: 0; } }
 .process-step { display: flow-root; min-width: 0; }
+.turn-response-note { margin: 4px 0 12px; color: var(--text-secondary); font-size: 14px; line-height: 1.5; }
 .process-tail-status { display: flex; align-items: center; min-height: 27px; padding: 1px 0; margin: 4px 0; color: var(--text-muted); font-size: 14px; line-height: 1.5; }
 .process-thinking-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-response-host { display: flow-root; min-width: 0; }

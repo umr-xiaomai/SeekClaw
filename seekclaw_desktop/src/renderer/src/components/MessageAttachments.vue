@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ImageOff } from '@lucide/vue'
 import { fileBadgeText, fileExtClass } from '../app-helpers'
 import { requestImagePreview } from '../image-preview'
 import type { FileAttachment, ImageAttachment } from '../types'
@@ -24,14 +25,11 @@ function revealFile(path: string): void {
       <span class="file-chip-name">{{ file.name }}</span>
     </button>
     <button v-for="image in images" :key="image.id" type="button" class="image-attachment"
-      :title="`预览 ${image.name}`" :aria-label="`预览 ${image.name}`" :disabled="!imageSources[image.id]"
-      @click="requestImagePreview(imageSources[image.id], image.name, $event)">
+      :title="imageSources[image.id] ? '预览图片' : '图片预览不可用'"
+      :aria-label="imageSources[image.id] ? `预览 ${image.name}` : `图片预览不可用：${image.name}`"
+      :disabled="!imageSources[image.id]" @click="requestImagePreview(imageSources[image.id], image.name, $event)">
       <img v-if="imageSources[image.id]" :src="imageSources[image.id]" alt="" loading="lazy">
-      <span v-else class="image-attachment-placeholder" aria-hidden="true" />
-      <span class="image-attachment-label">
-        <strong>{{ image.name }}</strong>
-        <small>图片</small>
-      </span>
+      <ImageOff v-else :size="18" aria-hidden="true" />
     </button>
   </div>
 </template>
@@ -48,45 +46,26 @@ function revealFile(path: string): void {
 }
 
 .image-attachment {
-  display: inline-grid;
-  grid-template-columns: 36px minmax(0, 1fr);
-  align-items: center;
-  gap: 8px;
-  width: min(100%, 158px);
-  min-width: 0;
-  padding: 7px;
-  color: var(--text);
+  display: grid;
+  place-items: center;
+  width: min(100%, 96px);
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text-muted);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  text-align: left;
 }
 
-.image-attachment:hover:not(:disabled) { background: var(--surface-hover); }
+.image-attachment:hover:not(:disabled) { border-color: var(--border-strong); }
 
-.image-attachment img,
-.image-attachment-placeholder {
-  width: 36px;
-  height: 36px;
-  object-fit: cover;
-  border-radius: 5px;
-  background: var(--surface-hover);
-}
-
-.image-attachment-label {
-  display: grid;
+.image-attachment img {
+  display: block;
+  width: 100%;
+  height: 100%;
   min-width: 0;
-  gap: 3px;
-  font-size: 12px;
-  line-height: 1.35;
+  min-height: 0;
+  object-fit: cover;
 }
-
-.image-attachment-label strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 600;
-}
-
-.image-attachment-label small { color: var(--text-muted); }
 </style>

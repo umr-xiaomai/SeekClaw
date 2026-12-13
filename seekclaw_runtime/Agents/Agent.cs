@@ -13,6 +13,7 @@ using SeekClaw.Runtime.Memory;
 using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
+using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Tools;
 using SeekClaw.Runtime.Verification;
 using SeekClaw.Runtime.Workspaces;
@@ -57,8 +58,7 @@ public sealed partial class Agent(
     SeekClaw.Runtime.Skills.SkillManager? skills = null,
     SessionGoalStore? goals = null,
     IMcpManager? mcp = null,
-    CircuitBreaker? circuitBreaker = null,
-    SeekClaw.Runtime.SubAgents.ISubAgentRegistry? subAgentRegistry = null)
+    CircuitBreaker? circuitBreaker = null)
 {
     public async Task<AgentTurnResult> RunTurnAsync(
         AgentSession session,
@@ -194,7 +194,7 @@ public sealed partial class Agent(
                 turnSelection = null;
             else if (pinSessionModel && session.Header.ModelRef is not null)
                 turnSelection ??= session.Header.ReasoningLevel;
-            var ultraDelegationSettled = false;
+            SubAgentTurnBudget? subAgentBudget = null;
             var nudgedUnsupportedUltraCalls = false;
             events.Publish(new WorkflowEvent(0, "start", "开始任务"));
             while (true)
@@ -265,46 +265,6 @@ public sealed partial class Agent(
                 if (unsupportedUltraCalls)
                     completion = completion with { ToolCalls = [] };
 
-                using var ultraApprovals = !ultraDelegationSettled && !isChild && invokedSelection == ReasoningLevel.Ultra
-                    && !finalizingGoal && completion.CanCaptureContextUsage ? new SemaphoreSlim(1) : null;
-                var authoredAssignments = ultraApprovals is null ? [] : AuthoredUltraAssignments(completion.ToolCalls, tools);
-
-                Task<UltraDelegationBatch?> TryDelegateUltraAsync(string? authoredBatchId = null)
-                {
-                    if (ultraApprovals is null || ultraDelegationSettled || ct.IsCancellationRequested)
-                        return Task.FromResult<UltraDelegationBatch?>(null);
-                    goal?.Refresh();
-                    if (goal?.IsPaused == true || goal?.HasCompletionRequest == true)
-                        return Task.FromResult<UltraDelegationBatch?>(null);
-
-                    // Settle at the accepted-response boundary. Candidate preparation, retries and
-                    // context-overflow replays cannot start the same batch again.
-                    ultraDelegationSettled = true;
-                    if (authoredAssignments.Length >= UltraDelegationTarget)
-                        return Task.FromResult<UltraDelegationBatch?>(null);
-                    return DelegateUltraAsync(session, workspace, sessionWorkspace, invokedModel,
-                        effectiveNetworkEnabled, turnRequestId, goal, step, authoredAssignments.SingleOrDefault().Task,
-                        authoredBatchId, ultraApprovals, ct);
-                }
-
-                void AppendUltraFindings(UltraDelegationReport report)
-                {
-                    var instruction = ChatMessage.User(report.Text);
-                    sessionStore.Append(session, instruction, suggestInputTitle: false);
-                    turnInstructions.Add(instruction);
-                }
-
-                // A tool-free response may be a draft that ignored Commander's delegation request.
-                // Hold off on persisting it until the runtime knows whether it has findings to synthesize.
-                UltraDelegationReport? ultraReport = null;
-                if (completion.ToolCalls.Count == 0 && !ct.IsCancellationRequested)
-                    ultraReport = PersistUltraDelegation(session,
-                        await TryDelegateUltraAsync().ConfigureAwait(false), ct);
-                var synthesizeUltra = ultraReport?.HasFindings == true;
-                if (synthesizeUltra && (completion.Text.Length > 0 || completion.Thinking.Length > 0))
-                    events.Publish(new AssistantStreamResetEvent(invokedModel.Ref,
-                        completion.Text.Length, completion.Thinking.Length));
-
                 var assistant = new ChatMessage
                 {
                     Role = ChatRole.Assistant,
@@ -318,25 +278,16 @@ public sealed partial class Agent(
                     ToolBatchId = completion.ToolCalls.Count > 0 ? Guid.NewGuid().ToString("N") : null,
                     ContextCompacted = contextState.PendingCompaction,
                 };
-                var historyMessage = synthesizeUltra
-                    ? new ChatMessage
-                    {
-                        Role = ChatRole.User,
-                        Text = ultraReport!.Text,
-                        ContextCompacted = assistant.ContextCompacted,
-                    }
-                    : assistant;
                 if (completion.RequestUsage is { } requestUsage && requestUsage.Step > lastUsageStep)
                 {
                     turnUsage = SessionTurnUsage.Add(turnUsage, requestUsage);
                     lastUsageStep = requestUsage.Step;
-                    sessionStore.AppendWithTurnUsage(session, historyMessage, turnMessageIndex, turnUsage);
+                    sessionStore.AppendWithTurnUsage(session, assistant, turnMessageIndex, turnUsage);
                 }
                 else
                 {
-                    sessionStore.Append(session, historyMessage, suggestInputTitle: false);
+                    sessionStore.Append(session, assistant, suggestInputTitle: false);
                 }
-                if (synthesizeUltra) turnInstructions.Add(historyMessage);
                 contextState.PendingCompaction = false;
                 PinFirstAnswer(pinnedModel, invokedModel, invokedSelection, completion);
                 if (completion.ErrorMessage is { } completionError)
@@ -349,20 +300,12 @@ public sealed partial class Agent(
                 // persisting that text instead of reporting the cancelled request as completed.
                 ct.ThrowIfCancellationRequested();
 
-                if (synthesizeUltra)
-                {
-                    finalText = "";
-                    truncatedSteps = 0;
-                    isContinuation = false;
-                    continue;
-                }
                 if (unsupportedUltraCalls && !nudgedUnsupportedUltraCalls && string.IsNullOrWhiteSpace(completion.Text))
                 {
                     nudgedUnsupportedUltraCalls = true;
-                    if (ultraReport is not null)
-                        AppendUltraFindings(ultraReport);
-                    else
-                        AppendUltraFindings(new UltraDelegationReport(UltraFindingsPrefix + "\n" + UltraNoToolsNotice, false));
+                    var instruction = ChatMessage.User(UltraNoToolsNotice);
+                    sessionStore.Append(session, instruction, suggestInputTitle: false);
+                    turnInstructions.Add(instruction);
                     truncatedSteps = 0;
                     isContinuation = false;
                     continue;
@@ -440,35 +383,54 @@ public sealed partial class Agent(
                         continue;
                     }
 
+                    var ultraBudget = !isChild && invokedSelection == ReasoningLevel.Ultra
+                        ? (subAgentBudget ??= new SubAgentTurnBudget()) : null;
+                    using var ultraApprovals = ultraBudget is not null
+                        && AgentModeExtensions.Parse(workspace.Config?.Mode ?? agentConfig.Mode).RequiresProcessIsolation()
+                        ? new SemaphoreSlim(1) : null;
                     var readOnlyBatch = new List<ToolCallRequest>();
-                    Task<UltraDelegationBatch?>? concurrentUltra = null;
-                    UltraDelegationReport? toolFollowupReport = null;
+                    var completedCalls = 0;
+
+                    void AppendToolResult(ChatMessage message)
+                    {
+                        sessionStore.Append(session, message);
+                        completedCalls++;
+                    }
+
+                    async Task<ToolExecution> RunReadOnlyToolAsync(ToolCallRequest call)
+                    {
+                        try
+                        {
+                            return await ExecuteToolAsync(call, workspace, sessionWorkspace, invokedModel, invokedSelection, session,
+                                effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId, ultraBudget,
+                                call.Name.Equals(InvokeSubAgentTool.ToolName, StringComparison.OrdinalIgnoreCase) ? ultraApprovals : null)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            const string reason = "Tool execution was cancelled.";
+                            events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, reason, TimeSpan.Zero));
+                            return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, reason, false), false);
+                        }
+                    }
 
                     async Task RunReadOnlyBatchAsync()
                     {
-                        var canTopUp = authoredAssignments is [{ Call.Name: UltraDelegationToolName } single]
-                            && readOnlyBatch.Contains(single.Call);
-                        foreach (var readOnly in readOnlyBatch) PublishWorkflow(step, "tool", readOnly.Name);
-                        var runningTools = Task.WhenAll(readOnlyBatch.Select(c =>
-                            ExecuteToolAsync(c, workspace, sessionWorkspace, invokedModel, invokedSelection, session,
-                                effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId,
-                                canTopUp ? ultraApprovals : null)));
-                        if (canTopUp)
+                        IEnumerable<IReadOnlyList<ToolCallRequest>> waves = ultraBudget is null
+                            ? [readOnlyBatch] : SplitUltraToolBatch(readOnlyBatch);
+                        foreach (var wave in waves)
                         {
-                            // Join before proceeding to the next ordered tool, but persist the synthetic exchange
-                            // only after the provider-authored calls and their results have been paired.
-                            concurrentUltra = TryDelegateUltraAsync(assistant.ToolBatchId);
-                            await Task.WhenAll(runningTools, concurrentUltra).ConfigureAwait(false);
-                        }
-                        var results = await runningTools.ConfigureAwait(false);
-                        for (var i = 0; i < results.Length; i++)
-                        {
-                            var result = results[i];
-                            mutated |= result.ToolMutated;
-                            var message = AppendRepeatToolReminderIfNeeded(
-                                readOnlyBatch[i], result.Message, model,
-                                ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
-                            sessionStore.Append(session, message);
+                            ct.ThrowIfCancellationRequested();
+                            foreach (var call in wave) PublishWorkflow(step, "tool", call.Name);
+                            var results = await Task.WhenAll(wave.Select(RunReadOnlyToolAsync)).ConfigureAwait(false);
+                            for (var i = 0; i < results.Length; i++)
+                            {
+                                var result = results[i];
+                                mutated |= result.ToolMutated;
+                                var message = AppendRepeatToolReminderIfNeeded(wave[i], result.Message, model,
+                                    ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
+                                AppendToolResult(message);
+                            }
                         }
                         readOnlyBatch.Clear();
                     }
@@ -483,6 +445,7 @@ public sealed partial class Agent(
                                 // Supply a result for every requested ID, including calls
                                 // skipped when an earlier call in this batch stopped the turn.
                                 SkipToolCall(session, call, "Tool not executed because this turn stopped after repeated command attempts without progress.");
+                                completedCalls++;
                                 continue;
                             }
                             var resolved = toolRegistry.Resolve(call.Name);
@@ -498,23 +461,27 @@ public sealed partial class Agent(
                             {
                                 if (readOnlyBatch.Count > 0)
                                     await RunReadOnlyBatchAsync().ConfigureAwait(false);
+                                ct.ThrowIfCancellationRequested();
 
                                 var preparedCall = commandLoop.Prepare(call, out var rejection);
                                 if (rejection is not null)
                                 {
                                     SkipToolCall(session, call, rejection);
+                                    completedCalls++;
                                     continue;
                                 }
                                 PublishWorkflow(step, "tool", call.Name);
                                 var started = Stopwatch.GetTimestamp();
                                 var singleResult = await ExecuteToolAsync(
-                                    preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session, effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId).ConfigureAwait(false);
+                                    preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session,
+                                    effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId, ultraBudget)
+                                    .ConfigureAwait(false);
                                 var elapsed = Stopwatch.GetElapsedTime(started);
                                 mutated |= singleResult.ToolMutated;
                                 var singleMessage = AppendRepeatToolReminderIfNeeded(
                                     call, singleResult.Message, model,
                                     ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
-                                sessionStore.Append(session, singleMessage);
+                                AppendToolResult(singleMessage);
                                 commandLoop.Observe(preparedCall, singleResult.Message, elapsed);
                                 if (singleResult.ToolMutated && singleResult.Message.ToolFilePath is not null
                                     && !string.IsNullOrEmpty(singleResult.Message.ToolDiff))
@@ -524,11 +491,11 @@ public sealed partial class Agent(
                         if (readOnlyBatch.Count > 0)
                             await RunReadOnlyBatchAsync().ConfigureAwait(false);
                     }
-                    finally
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
-                        if (concurrentUltra is not null)
-                            toolFollowupReport = PersistUltraDelegation(session,
-                                await concurrentUltra.ConfigureAwait(false), ct);
+                        foreach (var call in completion.ToolCalls.Skip(completedCalls))
+                            sessionStore.Append(session, ChatMessage.ToolResult(call.Id, call.Name, "Tool execution was cancelled.", false));
+                        throw;
                     }
                     ct.ThrowIfCancellationRequested();
                     // Steering must be appended only after every tool result for this
@@ -549,11 +516,6 @@ public sealed partial class Agent(
                         events.Publish(new AssistantMessageCompletedEvent(stopReason));
                         break;
                     }
-                    // Leave genuine tool exchanges paired before feeding locally delegated findings back.
-                    toolFollowupReport ??= PersistUltraDelegation(session,
-                        await TryDelegateUltraAsync().ConfigureAwait(false), ct);
-                    ct.ThrowIfCancellationRequested();
-                    if (toolFollowupReport is not null) AppendUltraFindings(toolFollowupReport);
                     truncatedSteps = 0;
                     isContinuation = false;
                     continue;

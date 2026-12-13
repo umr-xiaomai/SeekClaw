@@ -22,13 +22,14 @@ public sealed class WorkspaceManagerTests : IDisposable
     [Fact]
     public void Detect_PlainFolderInsideProfile_DoesNotResolveToProfile()
     {
-        // On Windows the test temp directory lives under the real user profile, whose
-        // ~/.seekclaw is SeekClaw's own state — it must not hijack a plain folder.
-        var project = CreateDir(Path.Combine(_dir, "plain-project"));
+        var profile = CreateDir(Path.Combine(_dir, "profile"));
+        Directory.CreateDirectory(Path.Combine(profile, ".git"));
+        var project = CreateDir(Path.Combine(profile, "plain-project"));
+        var manager = new WorkspaceManager(Path.Combine(profile, ".seekclaw"));
 
-        var info = new WorkspaceManager().Detect(project);
+        var info = manager.Detect(project);
 
-        Assert.Equal(Path.GetFullPath(project), info.Root);
+        Assert.Equal(project, info.Root);
     }
 
     [Fact]

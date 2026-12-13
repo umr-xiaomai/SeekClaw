@@ -17,12 +17,16 @@ export interface ConversationTurnProjection<T extends ConversationProcessItem = 
   process: T[]
   response: T | null
   running: boolean
+  missingFinalReply: boolean
+  resultWidgets: ConversationWidget[]
+}
+
+function hasMessageBody(message: ChatMessage): boolean {
+  return Boolean(message.content.trim() || message.errorMessage?.trim() || message.images?.length || message.files?.length)
 }
 
 export function hasVisibleProcessMessage(item: ConversationProcessItem): boolean {
-  const message = item.message
-  return Boolean(message.content.trim() || message.errorMessage?.trim()
-    || message.images?.length || message.files?.length || item.widgets.length)
+  return hasMessageBody(item.message) || item.widgets.length > 0
 }
 
 export interface ConversationProcessOptions {
@@ -30,14 +34,19 @@ export interface ConversationProcessOptions {
   assistantId?: string
 }
 
-function hasResponse(item: ConversationProcessItem, running: boolean): boolean {
+function hasFinalReply(item: ConversationProcessItem, running: boolean): boolean {
   const message = item.message
-  // Errors and result cards must stay reachable outside the collapsed history.
-  if (message.errorMessage?.trim() || item.widgets.length > 0) return true
-  if (!message.content.trim() && !message.images?.length && !message.files?.length) return false
-  // A tool-bearing step remains in the progress stream even after its last call
-  // settles. The next model invocation will create its own message for the answer.
-  return !running || !message.tools?.length && !message.preparingTool
+  if (message.errorMessage?.trim()) return true
+  if (message.finishReason === 'tool_calls' || message.finishReason === 'tool_use' || message.finishReason === 'function_call') return false
+  if (running && (message.tools?.length || message.preparingTool)) return false
+  return hasMessageBody(message)
+}
+
+function isEmptyAssistant(item: ConversationProcessItem): boolean {
+  const message = item.message
+  return !hasMessageBody(message) && !message.thinking?.trim() && !message.tools?.length
+    && !message.preparingTool && !message.subAgents?.length && !message.subAgentEvents?.length
+    && !message.contextCompacted && !message.finishReason && message.state !== 'error'
 }
 
 /**
@@ -71,13 +80,21 @@ export function projectConversationTurns<T extends ConversationProcessItem>(
       || turn.assistants.length === 0
       || turn.assistants.some((item) => item.message.id === options.assistantId))
     const tail = turn.assistants.at(-1)
-    const response = tail && hasResponse(tail, running) ? tail : null
+    const candidate = running ? tail : turn.assistants.findLast(item => !isEmptyAssistant(item))
+    const reply = candidate && hasFinalReply(candidate, running) ? candidate : null
+    const resultWidgets = tail?.widgets.length ? tail.widgets : reply?.widgets ?? []
+    const process = turn.assistants.flatMap(item => {
+      if (item === reply) return []
+      return [item === tail && item.widgets.length ? { ...item, widgets: [] } : item]
+    })
     return {
       id: turn.id,
       user: turn.user,
-      process: response ? turn.assistants.slice(0, -1) : turn.assistants,
-      response,
-      running
+      process,
+      response: reply && reply !== tail ? { ...reply, isIntermediate: false, showFooter: true } : reply,
+      running,
+      missingFinalReply: !running && Boolean(candidate) && !reply,
+      resultWidgets
     }
   })
 }

@@ -9,7 +9,8 @@ public sealed class InvokeSubAgentTool(
     IPromptProvider prompts,
     SubAgentRunner runner) : BuiltinTool(prompts)
 {
-    public override string Name => "invoke_subagent";
+    internal const string ToolName = "invoke_subagent";
+    public override string Name => ToolName;
     public override string StatusLabel => "Deploying sub-agent";
     public override bool Mutating => false;
     public override bool RequiresWorkspace => true;

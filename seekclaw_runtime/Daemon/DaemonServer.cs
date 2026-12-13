@@ -820,6 +820,12 @@ public sealed partial class DaemonServer : IAsyncDisposable
                             break;
                         }
 
+                        if (SeekClawPaths.IsForbiddenProjectPath(fullPath))
+                        {
+                            await WriteAsync(context.Writer, id, "error", $"The user profile or the SeekClaw state directory cannot be opened as a project: {fullPath}", context.ConnectionCt).ConfigureAwait(false);
+                            break;
+                        }
+
                         if (!Directory.Exists(fullPath))
                         {
                             await WriteAsync(context.Writer, id, "error", $"Workspace directory not found: {fullPath}", context.ConnectionCt).ConfigureAwait(false);

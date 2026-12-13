@@ -65,16 +65,10 @@ public sealed class AgentModelBindingTests : IDisposable
         }
 
         Assert.Null((await pending).Error);
-        var parentRequests = expected == ReasoningLevel.Ultra
-            ? factory.Requests.Where(request => request.MainContext is not null).ToArray()
-            : [Assert.Single(factory.Requests)];
-        Assert.Equal(expected == ReasoningLevel.Ultra ? 2 : 1, parentRequests.Length);
-        Assert.All(parentRequests, request =>
-        {
-            Assert.Equal(expected, request.ReasoningLevel);
-            Assert.Equal("first", request.Provider.Id);
-            Assert.Equal("preferred", request.Model.Id);
-        });
+        var request = Assert.Single(factory.Requests);
+        Assert.Equal(expected, request.ReasoningLevel);
+        Assert.Equal("first", request.Provider.Id);
+        Assert.Equal("preferred", request.Model.Id);
         Assert.Equal("first/preferred", session.Header.ModelRef);
         Assert.Equal(ReasoningLevel.Low, session.Header.ReasoningLevel);
         var durable = runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!;

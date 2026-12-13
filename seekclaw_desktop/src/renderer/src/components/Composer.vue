@@ -1021,8 +1021,9 @@ watch(() => props.supportsImages, async (supported) => {
           <button type="button" class="composer-image-preview" :title="`预览 ${image.name}`" @click="requestImagePreview(imageUrl(image), image.name, $event)">
             <img :src="imageUrl(image)" :alt="image.name">
           </button>
-          <button type="button" class="composer-image-remove" :title="`移除 ${image.name}`" @click="removeImage(image.id)">
-            <X :size="12" />
+          <button type="button" class="composer-image-remove"
+            :title="`移除 ${image.name}`" :aria-label="`移除图片 ${image.name}`" @click="removeImage(image.id)">
+            <X :size="12" aria-hidden="true" />
           </button>
         </div>
       </div>

@@ -147,6 +147,7 @@ import { computeConversationVirtualWindow, correctConversationMeasurement } from
 
 const PROJECTS_STORAGE_KEY = 'seekclaw-projects-v2'
 const IMPLICIT_DOCUMENTS_MIGRATION_KEY = 'seekclaw-projects-remove-implicit-documents-v2'
+const FORBIDDEN_PROJECT_FOLDER = '用户主目录本身及 SeekClaw 数据目录不能用作项目。请选择具体的项目文件夹。'
 // The daemon starts a chat turn within milliseconds of receiving the request,
 // so a request that produces no event at all within this window is stuck (for
 // example the payload never reached the daemon). Reject it instead of leaving
@@ -463,6 +464,7 @@ const threads = ref<ThreadItem[]>([])
 const activeThreadId = ref('')
 const selectedProjectId = ref('')
 const runtimeWorkspacePath = ref('')
+let lastOpenedProjectPath = ''
 const models = ref<string[]>([])
 const modelCatalog = ref<RuntimeModelCatalogItem[]>([])
 const defaultModel = ref('')
@@ -961,25 +963,20 @@ function loadStoredProjects(): ProjectItem[] {
   }
 }
 
-function ensureProject(path: string, name?: string): ProjectItem {
-  const existing = projects.value.find((project) => samePath(project.path, path))
-  if (existing) {
-    if (name) existing.name = name
-    return existing
-  }
-  const project: ProjectItem = { id: makeId(), name: name || pathName(path), path, loaded: false }
-  projects.value.push(project)
-  return project
+function daemonErrorDetail(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.replace(/^Error invoking remote method 'daemon:request': (?:Error: )?/, '')
 }
 
 async function saveProject(project: ProjectItem, name = project.name): Promise<ProjectItem> {
   const oldId = project.id
-  const response = await window.seekclaw.daemon.request('project.upsert', {
-    id: project.id,
-    path: project.path,
-    name
-  })
-  const saved = JSON.parse(response.data) as RuntimeProject
+  let saved: RuntimeProject
+  try {
+    const response = await window.seekclaw.daemon.request('project.upsert', { id: oldId, path: project.path, name })
+    saved = JSON.parse(response.data) as RuntimeProject
+  } catch (error) {
+    throw new Error(`无法保存项目文件夹“${project.path}”。${daemonErrorDetail(error)}`)
+  }
   const duplicate = projects.value.find((item) => item !== project && item.id === saved.id)
   if (duplicate) {
     duplicate.path = saved.path
@@ -1393,6 +1390,7 @@ async function loadRuntimeState(): Promise<void> {
     const workspace = JSON.parse(workspaceResponse.data) as RuntimeWorkspace
     const currentProject = projects.value.find((project) => samePath(project.path, workspace.path))
     runtimeWorkspacePath.value = workspace.path
+    lastOpenedProjectPath = ''
     if (!projects.value.some((project) => project.id === selectedProjectId.value))
       selectedProjectId.value = currentProject?.id ?? ''
     models.value = available
@@ -1499,17 +1497,28 @@ function openWorkspace(): void {
   createProjectOpen.value = true
 }
 
+let creatingProject = false
 async function handleCreateProjectSubmitted(payload: { name: string; path: string }): Promise<void> {
-  createProjectOpen.value = false
   const path = payload.path
-  if (!path) return
+  if (!path || creatingProject) return
   if (isForbiddenProjectPath(path, appInfo.value.userProfilePath)) {
-    window.alert('不能把用户主目录或 SeekClaw 数据目录添加为项目，请选择具体的项目文件夹。')
+    window.alert(`无法添加项目文件夹“${path}”。${FORBIDDEN_PROJECT_FOLDER}`)
     return
   }
-  const item = ensureProject(path)
-  if (payload.name.trim()) item.name = payload.name.trim()
-  const project = await saveProject(item)
+  const item = projects.value.find((project) => samePath(project.path, path))
+    ?? reactive<ProjectItem>({ id: makeId(), name: pathName(path), path, loaded: false })
+  creatingProject = true
+  let project: ProjectItem
+  try {
+    project = await saveProject(item, payload.name.trim() || item.name)
+  } catch (error) {
+    window.alert(daemonErrorDetail(error))
+    return
+  } finally {
+    creatingProject = false
+  }
+  if (!projects.value.includes(project)) projects.value.push(project)
+  createProjectOpen.value = false
   isGlobalExplicit.value = false
   selectedProjectId.value = project.id
   const ssh = parseSshWorkspacePath(project.path)
@@ -1798,11 +1807,26 @@ async function handleEditConfirm(revertFiles: boolean): Promise<void> {
 }
 
 async function ensureRuntimeProject(project: ProjectItem): Promise<void> {
-  if (samePath(runtimeWorkspacePath.value, project.path)) return
-  const response = await window.seekclaw.daemon.request('workspace.open', { path: project.path })
-  const opened = JSON.parse(response.data) as RuntimeWorkspace
-  project.path = opened.path
-  await saveProject(project)
+  const path = project.path
+  const profile = appInfo.value.userProfilePath
+  const message = `无法打开项目文件夹“${path}”。`
+  if (isForbiddenProjectPath(path, profile)) {
+    throw new Error(`${message}${FORBIDDEN_PROJECT_FOLDER}`)
+  }
+  if (samePath(runtimeWorkspacePath.value, path) || samePath(lastOpenedProjectPath, path)) return
+  let opened: RuntimeWorkspace
+  try {
+    const response = await window.seekclaw.daemon.request('workspace.open', { path })
+    opened = JSON.parse(response.data) as RuntimeWorkspace
+  } catch (error) {
+    throw new Error(`${message}${daemonErrorDetail(error)}`)
+  }
+  if (isForbiddenProjectPath(opened.path, profile)) {
+    runtimeWorkspacePath.value = ''
+    lastOpenedProjectPath = ''
+    throw new Error(`${message}运行时将其识别为受保护目录“${opened.path}”。`)
+  }
+  lastOpenedProjectPath = path
   runtimeWorkspacePath.value = opened.path
   mode.value = opened.mode
 }
@@ -2104,7 +2128,8 @@ async function regenerateMessage(message: ChatMessage): Promise<void> {
     return
   }
   const thread = activeThread.value
-  if (!thread || thread.running || thread.archived || !thread.sessionId || pendingManualCompaction(thread.id)) return
+  if (!thread || thread.running || thread.archived || pendingManualCompaction(thread.id)
+    || (!thread.sessionId && !message.errorMessage)) return
   const index = thread.messages.findIndex((item) => item.id === message.id)
   if (index < 0) return
   // Locate the originating user prompt so retrying replaces only its response cleanly without duplicating the prompt.
@@ -2726,7 +2751,7 @@ async function runMessageTurn(
     }
   } catch (error) {
     thread.titleGenerating = false
-    const detail = error instanceof Error ? error.message : String(error)
+    const detail = daemonErrorDetail(error)
     backendMismatch = localAcp && detail.includes('The selected conversation backend is ')
     if (acpOptions) acpNotice.value = `Antigravity ACP 未完成本轮。${detail}`
     const requestId = error instanceof Error
@@ -2740,7 +2765,7 @@ async function runMessageTurn(
     failedAssistant.state = 'error'
     if (!failedAssistant.content && !failedAssistant.errorMessage) {
       failedAssistant.errorMessage = acpOptions ? `Antigravity ACP 未完成本轮。${detail}`
-        : resumeGoal ? `继续目标失败。${detail}` : `无法连接 SeekClaw Daemon: ${detail}`
+        : resumeGoal ? `继续目标失败。${detail}` : `发送消息失败。${detail}`
     }
   } finally {
     // A terminal event may already have started the next queued turn. Do not let

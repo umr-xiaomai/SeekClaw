@@ -6,6 +6,7 @@ using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Goals;
 using SeekClaw.Runtime.Providers;
+using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Runtime.Tools;
@@ -38,6 +39,7 @@ public sealed class ToolContext
     public ModelInfo? InvokedModel { get; init; }
     /// <summary>The parent turn's internal selection captured before routing or provider request mapping.</summary>
     public ReasoningLevel ReasoningSelection { get; init; } = ReasoningLevel.Auto;
+    internal SubAgentTurnBudget? SubAgentBudget { get; init; }
     /// <summary>Approval gate inherited by nested tool executions and sub-agents.</summary>
     public IToolApprovalGate? ApprovalGate { get; init; }
     internal string? ApprovedWritePath { get; init; }

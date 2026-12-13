@@ -10,6 +10,7 @@ using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Tools;
 using SeekClaw.Runtime.Sessions;
+using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Tools.Builtin;
 using SeekClaw.Runtime.Workspaces;
 
@@ -33,6 +34,7 @@ public sealed partial class Agent
         GoalExecution? goal,
         IReadOnlyList<ITool> advertisedTools,
         string? toolBatchId,
+        SubAgentTurnBudget? subAgentBudget = null,
         SemaphoreSlim? serializedApprovals = null)
     {
         var sessionId = session.Header.Id;
@@ -55,11 +57,7 @@ public sealed partial class Agent
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
 
-        // Only the runtime's policy-filtered invoke_subagent batch may run without provider tool support.
-        var runtimeDelegation = toolBatchId?.StartsWith(UltraToolBatchPrefix, StringComparison.Ordinal) == true
-            && tool.Name == UltraDelegationToolName
-            && advertisedTools.Contains(tool);
-        if (!model.Capabilities.ToolCalling && !runtimeDelegation)
+        if (!model.Capabilities.ToolCalling)
         {
             const string message = "Tool execution denied: the active model does not support tool calling.";
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
@@ -79,6 +77,14 @@ public sealed partial class Agent
         {
             var message = $"Tool execution denied: '{tool.Name}' is disabled in this workspace.";
             if (UiToolRouting.IsBrowser(tool.Name)) message += " " + UiToolRouting.NoBrowserFallback;
+            events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
+            return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
+        }
+
+        if (tool.Name is InvokeSubAgentTool.ToolName or "subagent"
+            && !advertisedTools.Any(advertised => advertised.Name.Equals(tool.Name, StringComparison.OrdinalIgnoreCase)))
+        {
+            const string message = "Sub-agent tools are unavailable for this request. Continue directly.";
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
@@ -208,7 +214,7 @@ public sealed partial class Agent
             CallId = call.Id,
             ToolBatchId = toolBatchId,
             SessionId = sessionId,
-            CanReadSession = tool.Name is ReadSessionTool.ToolName or "invoke_subagent" or "subagent"
+            CanReadSession = tool.Name is ReadSessionTool.ToolName or InvokeSubAgentTool.ToolName or "subagent"
                 ? subAgentScope is { Depth: > 0 } ? subAgentScope.CanReadSession : SessionHistory.CreateAccess(session)
                 : null,
             GoalExecution = goal,
@@ -221,6 +227,7 @@ public sealed partial class Agent
             SubAgentDepth = subAgentScope?.Depth ?? 0,
             InvokedModel = model,
             ReasoningSelection = reasoningSelection,
+            SubAgentBudget = subAgentBudget,
             ApprovalGate = approvalGate,
             ApprovedWritePath = approvedWritePath,
         };

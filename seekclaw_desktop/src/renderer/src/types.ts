@@ -112,6 +112,7 @@ export interface ChatMessage {
   modelRef?: string
   /** A context checkpoint was saved before this assistant message. */
   contextCompacted?: boolean
+  finishReason?: string
   state?: 'thinking' | 'streaming' | 'done' | 'error'
   /** Transient runtime flag while thinking deltas are actively arriving on this step. */
   thinkingActive?: boolean

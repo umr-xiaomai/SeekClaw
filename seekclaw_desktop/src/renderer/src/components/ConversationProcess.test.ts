@@ -393,10 +393,15 @@ describe('conversation process presentation', () => {
       const { turns: [turn] } = buildConversationProjection(messages)
       const render = (expanded: boolean) => renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: turn!, expanded }) }))
       const collapsed = await render(false)
-      expect(collapsed).toMatch(/class="process-title"[^>]*>已完成工作/)
       expect(executionGroups(collapsed)).toBe(0)
-      if (final) expect(collapsed.indexOf(final)).toBeGreaterThan(collapsed.indexOf('class="turn-response-host"'))
-      else expect(collapsed).not.toContain('turn-response-host')
+      if (final) {
+        expect(collapsed).toMatch(/class="process-title"[^>]*>已完成工作/)
+        expect(collapsed.indexOf(final)).toBeGreaterThan(collapsed.indexOf('class="turn-response-host"'))
+      } else {
+        expect(collapsed).toMatch(/class="process-title"[^>]*>工作记录/)
+        expect(collapsed).toContain('本轮未记录最终回复')
+        expect(collapsed).not.toContain('turn-response-host')
+      }
 
       const expanded = await render(true)
       expect(executionGroups(expanded)).toBe(1)
@@ -446,6 +451,46 @@ describe('conversation process presentation', () => {
     expect(html).toContain('项目检查结果已准备好')
     expect(html).toContain('检查报告')
     expect(html).toContain('打开交互预览')
+  })
+
+  it.each([true, false])('shows a missing reply after restoring a saved tool turn (empty last step: %s)', async (emptyTail) => {
+    const progress = '检查已通过，正在整理结果。'
+    const saved = hydrateMessages({ id: 'saved', createdAt: '2026-12-11', updatedAt: '2026-12-11', messages: [
+      { role: 'user', text: '完成检查后关机' },
+      { role: 'assistant', text: progress, finishReason: 'tool_calls', toolCalls: [{ id: 'edit', name: 'edit_file' }] },
+      { role: 'tool', text: '已编辑', toolCallId: 'edit', toolFilePath: 'src/app.ts',
+        toolDiff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-before\n+after\n',
+        toolWidgets: [{ version: 1, kind: 'artifact', id: 'artifact:result', title: '已保存的检查报告', path: '/report.txt', mediaType: 'text/plain' }] },
+      ...(emptyTail ? [
+        { role: 'assistant' as const, text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'poll', name: 'write_stdin' }] },
+        { role: 'tool' as const, text: '命令仍在运行', toolCallId: 'poll' }
+      ] : [])
+    ] })
+    const render = (messages: ChatMessage[], expanded = false, running = false) => {
+      const { turns: [turn] } = buildConversationProjection(messages, { running })
+      return renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: turn!, expanded }) }))
+    }
+
+    const collapsed = await render(saved)
+    expect(collapsed).toContain('工作记录')
+    expect(collapsed).toContain('本轮未记录最终回复')
+    expect(collapsed).not.toContain('已完成工作')
+    expect(collapsed).not.toContain(progress)
+    expect(collapsed).not.toContain('turn-response-host')
+    expect(collapsed).toContain('查看代码变更')
+    expect(collapsed).toContain('已保存的检查报告')
+
+    const expanded = await render(saved, true)
+    expect(expanded).toContain(progress)
+    expect(expanded.indexOf('本轮未记录最终回复')).toBeGreaterThan(expanded.lastIndexOf('</details>'))
+    expect(expanded.indexOf('已保存的检查报告')).toBeGreaterThan(expanded.lastIndexOf('</details>'))
+    expect(await render(saved, false, true)).not.toContain('本轮未记录最终回复')
+
+    const finished = await render([...saved, { id: 'final', role: 'assistant', content: '检查和交付均已完成。', createdAt: 5 }])
+    expect(finished).toContain('已完成工作')
+    expect(finished).toContain('检查和交付均已完成。')
+    expect(finished).not.toContain('本轮未记录最终回复')
+    expect(finished.indexOf('查看代码变更')).toBeGreaterThan(finished.indexOf('检查和交付均已完成。'))
   })
 
   it('keeps a combined patch card with the finished response, independent of collapsed tool details', async () => {
@@ -1087,9 +1132,11 @@ describe('conversation process presentation', () => {
       turn: turn!, imageSources, expanded: true, activityDisclosures
     }) }))
     expect(messages[1]).not.toHaveProperty('viewedImages')
-    expect(html.match(/class="image-attachment"/g)).toHaveLength(1)
-    expect(html).toContain('aria-label="预览 diagram.png"')
-    expect(html).toContain('src="data:image/png;base64,aGVsbG8="')
+    const attachment = html.match(/<button[^>]*class="image-attachment"[^>]*>([\s\S]*?)<\/button>/g) ?? []
+    expect(attachment).toHaveLength(1)
+    expect(attachment[0]).toContain('aria-label="预览 diagram.png"')
+    expect(attachment[0]).toContain('src="data:image/png;base64,aGVsbG8="')
+    expect(attachment[0]).not.toMatch(/>[^<]*(?:diagram\.png|图片)[^<]*</)
     expect(html).not.toMatch(/已查看\s+\d+\s+张图像/)
     expect(html).not.toContain('等待模型响应…')
     expect(html).toContain('已查看图像，已截图')

@@ -1487,6 +1487,14 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         });
         var missing = await connection.ReadAsync();
         Assert.Equal("error", missing["event"]!.GetValue<string>());
+
+        await connection.SendAsync(6, "workspace.open", new JsonObject { ["path"] = SeekClawPaths.Home });
+        var forbidden = await connection.ReadAsync();
+        Assert.Equal("error", forbidden["event"]!.GetValue<string>());
+        Assert.Contains(SeekClawPaths.Home, forbidden["data"]!.GetValue<string>());
+
+        await connection.SendAsync(7, "workspace.get");
+        Assert.Equal(opened["path"]!.GetValue<string>(), ParseData(await connection.ReadAsync())["path"]!.GetValue<string>());
     }
 
     [Fact]

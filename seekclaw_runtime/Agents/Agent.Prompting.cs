@@ -58,17 +58,23 @@ public sealed partial class Agent
     {
         const string instructions = """
             # Commander mode
-            Break complex tasks into independent, bounded assignments. Prioritize delegating bulk file reading,
-            code search, and other independent exploration to preserve the main conversation's context.
-            When delegation tools are available, prefer a batch of at least two distinct, independent assignments
-            via parallel invoke_subagent calls within existing permissions and concurrency limits. Give each child a
-            focused task and ask for concise findings. Verify and integrate child findings supplied by the Runtime,
-            and delegate distinct additional work when useful. Continue directly when delegation is unavailable.
+            First understand the user's goal. Answer greetings, thanks, simple questions, and small focused tasks directly.
+            For complex work, identify the smallest useful set of independent assignments before delegating.
             """;
         var prompt = systemPrompt + "\n\n" + instructions;
         if (SubAgentModelRouting.CanDisplayRef(model.Ref))
             prompt += $"\nThe model serving this request is {model.Ref}.";
-        if (!tools.Any(tool => tool.Name is "invoke_subagent" or "subagent")) return prompt;
+        if (!tools.Any(tool => tool.Name is InvokeSubAgentTool.ToolName or "subagent"))
+            return prompt + "\nSub-agent tools are unavailable for this request. Continue directly.";
+
+        prompt += "\n" + $$"""
+            Delegate only when it saves time or context or materially improves confidence. Good candidates include bulk file reading,
+            code search, and independent verification. Use one child if one suffices; otherwise choose the fewest needed, up to
+            {{SubAgentTurnBudget.MaxStarts}} new sub-agents per turn. There is no minimum. Do not create overlapping tasks or fill unused slots.
+            When available, use parallel invoke_subagent calls for independent work that you need to wait for, within existing permissions
+            and concurrency limits. Give each child a focused assignment and ask for concise findings. Verify and integrate the results;
+            use existing results or continue directly rather than adding workers without a concrete reason.
+            """;
 
         var alternatives = SubAgentModelRouting.Alternatives(modelRegistry, model, circuitBreaker);
         if (alternatives.Count == 0) return prompt;

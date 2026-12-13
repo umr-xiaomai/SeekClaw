@@ -344,6 +344,7 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
       thinking: item.thinking,
       modelRef: item.modelRef,
       contextCompacted: item.contextCompacted,
+      finishReason: item.finishReason ?? undefined,
       tools: item.toolCalls?.map((call, callIndex) => {
         const callId = call.id?.trim() ? call.id : undefined
         return {

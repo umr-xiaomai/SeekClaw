@@ -22,6 +22,7 @@ const onlyReasoningSlider = process.env.SEEKCLAW_VISUAL_ONLY_REASONING_SLIDER ==
 const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
 const onlyBrowser = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER === '1'
 const onlyWorkspaceSettings = process.env.SEEKCLAW_VISUAL_ONLY_WORKSPACE_SETTINGS === '1'
+const onlyProjectOpen = process.env.SEEKCLAW_VISUAL_ONLY_PROJECT_OPEN === '1'
 const onlySplitPane = process.env.SEEKCLAW_VISUAL_ONLY_SPLIT_PANE === '1'
 const onlySearch = process.env.SEEKCLAW_VISUAL_ONLY_SEARCH === '1'
 const onlyChrome = process.env.SEEKCLAW_VISUAL_ONLY_CHROME === '1'
@@ -153,8 +154,9 @@ if (process.versions.electron) {
 async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttempts, directory }) {
   const workspace = join(directory, projectName)
   await mkdir(workspace)
-  const pickedWorkspace = join(directory, newProjectFolder)
-  await mkdir(pickedWorkspace)
+  const profile = join(directory, 'profile')
+  const pickedWorkspace = join(onlyProjectOpen ? join(profile, 'repo') : directory, newProjectFolder)
+  await mkdir(pickedWorkspace, { recursive: true })
   const requests = []
   const unexpected = []
   const checks = []
@@ -393,7 +395,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
   handle('app:info', () => ({
     version: fixtureVersion, platform: process.platform, supportsMica: false, runtimeMode: 'desktop',
-    defaultWorkspace: workspace, documentsPath: join(directory, 'documents'), userProfilePath: join(directory, 'profile')
+    defaultWorkspace: workspace, documentsPath: join(directory, 'documents'), userProfilePath: profile
   }))
   const updateNativeColors = () => {
     const dark = nativeTheme.shouldUseDarkColors
@@ -403,11 +405,20 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     })
   }
   handle('app:set-theme', theme => { nativeTheme.themeSource = theme; updateNativeColors() })
+  handle('app:set-window-material', () => { })
   handle('app:set-zoom-factor', () => { })
   if (onlyReasoningSlider) handle('app:notify', (title, body) => { notifications.push({ title, body }) })
   handle('daemon:connect', () => ({ connected: true, endpoint: 'offline:visual-fixture' }))
   handle('daemon:request', async (method, params) => {
     requests.push({ method, params })
+    if (onlyProjectOpen && method === 'project.upsert') {
+      assert.equal(params.path, pickedWorkspace)
+      return result({ ...params, createdAt: date, updatedAt: date })
+    }
+    if (onlyProjectOpen && method === 'workspace.open') {
+      const opens = requests.filter(request => request.method === 'workspace.open').length
+      return result({ path: opens === 1 ? profile : dirname(pickedWorkspace), mode: 'ask' })
+    }
     const pending = pendingModelWrite
     if (pending && (method === 'model.switch' && params.model === pending.model ||
       method === 'session.update' && params.modelRef === pending.model)) await pending.ready
@@ -749,6 +760,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       updateInstalls.push(attempt)
       return attempt.promise
     })
+  } else {
+    handle('desktop-update:status', () => null)
   }
 
   const window = new BrowserWindow({
@@ -3714,6 +3727,37 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => findText('.thread-row', onlyAcp ? acpLegacyTitle : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', checkInlineIcons ? 'Inline icon alignment fixture' : reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (onlyProjectOpen) {
+      activeScenario = 'project folder protection and retry'
+      await startNewTask()
+      await click('button[title="添加项目"]')
+      await click(`${selectors.projectDialog} .project-create-folder`)
+      await click(`${selectors.projectDialog} button[type="submit"]`)
+      await until(async () => !(await visible(selectors.projectDialog)), 'project saved')
+
+      const prompt = 'Try opening the project'
+      await click(selectors.composer)
+      await cdp('Input.insertText', { text: prompt })
+      await until(() => evaluate(s => !document.querySelector(s).disabled, selectors.send), 'project message ready')
+      await click(selectors.send)
+      const expected = `发送消息失败。无法打开项目文件夹“${pickedWorkspace}”。运行时将其识别为受保护目录“${profile}”。`
+      await until(() => findText('.model-error-body', expected), 'project error names both folders')
+      assert.equal(requests.some(({ method }) => method === 'session.new' || method === 'chat'), false)
+      await screenshot('project-open-error')
+
+      await click('button[aria-label="重新生成"]')
+      await until(() => findText('.conversation-content p', modelReply), 'project retry completes a turn')
+      assert.deepEqual(requests.filter(({ method }) => method === 'workspace.open').map(({ params }) => params.path),
+        [pickedWorkspace, pickedWorkspace])
+      assert.deepEqual(requests.filter(({ method }) => method === 'project.upsert').map(({ params }) => params.path), [pickedWorkspace])
+      const scopedRequests = requests.filter(({ method }) => method === 'session.new' || method === 'chat')
+      assert.deepEqual(scopedRequests.map(({ method, params }) => [method, params.workspace]),
+        [['session.new', pickedWorkspace], ['chat', pickedWorkspace]])
+      assert.equal(scopedRequests[1].params.message, prompt)
+      assert.deepEqual({ errors, unexpected, networkAttempts }, { errors: [], unexpected: [], networkAttempts: [] })
+      console.log('PASS: a rejected workspace does not change the selected project, and retry sends to the original folder')
+      return
+    }
     if (checkInlineIcons) {
       activeScenario = 'Markdown inline icon cap-height alignment'
       await inlineIconScenario()
