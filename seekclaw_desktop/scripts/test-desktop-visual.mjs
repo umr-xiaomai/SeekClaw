@@ -2233,8 +2233,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await cdp('CSS.enable')
     try {
       const { root: { nodeId: documentId } } = await cdp('DOM.getDocument')
-      for (const part of ['.composer-trigger-cmd', '.composer-trigger-title', '.composer-trigger-desc',
-        '.composer-trigger-header span', '.composer-trigger-header small']) {
+      for (const part of ['.composer-trigger-cmd', '.composer-trigger-title', '.composer-trigger-desc']) {
         const { nodeId } = await cdp('DOM.querySelector', { nodeId: documentId, selector: `${menu} ${part}` })
         const { fonts } = await cdp('CSS.getPlatformFontsForNode', { nodeId })
         assert.ok(fonts.length > 0 && fonts.every(font => font.isCustomFont && /HarmonyOS.?Sans.?SC/i.test(font.postScriptName)),
@@ -2244,6 +2243,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       await cdp('CSS.disable')
       await cdp('DOM.disable')
     }
+    assert.ok(await evaluate(selector => {
+      const options = [...document.querySelectorAll(selector)]
+      return options.length > 0 && options.every(option => option.querySelector('svg.composer-trigger-icon'))
+    }, option), 'Every slash command option shows its leading icon')
+    assert.equal(await evaluate(selector => Boolean(document.querySelector(selector)),
+      '.composer-trigger-popover .composer-trigger-header'), false, 'The slash command menu has no title bar')
 
     await click('.conversation-content h3', reply)
     await expectDismissed('/', 'Clicking outside the slash menu closes it')

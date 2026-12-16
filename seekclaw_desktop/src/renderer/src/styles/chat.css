@@ -327,7 +327,7 @@
 }
 
 .composer-trigger-popover {
-  max-height: min(270px, 50dvh);
+  max-height: min(380px, 50dvh);
 }
 
 .composer-trigger-item :is(.composer-trigger-title, .composer-trigger-desc) {

@@ -147,11 +147,13 @@ const summary = computed(() => {
       <ChevronRight :size="14" class="group-chevron" aria-hidden="true" />
     </summary>
     <div v-if="expanded" class="tool-group-items">
-      <ToolCallRow v-for="tool in rows" :key="tool.id" :tool="tool" :expanded="activityDisclosures.has(`tool:${tool.id}`)"
-        :awaiting-approval="awaitsApproval(tool)" @update:expanded="emit('setActivityDisclosure', `tool:${tool.id}`, $event)"
-        @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
-        @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
-        @open-sub-agent="emit('openSubAgent', $event)" />
+      <TransitionGroup name="tool-row">
+        <ToolCallRow v-for="tool in rows" :key="tool.id" :tool="tool" :expanded="activityDisclosures.has(`tool:${tool.id}`)"
+          :awaiting-approval="awaitsApproval(tool)" @update:expanded="emit('setActivityDisclosure', `tool:${tool.id}`, $event)"
+          @open-diff="(path, diff) => emit('openDiff', path, diff)" @open-browser-result="emit('openBrowserResult', $event)"
+          @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
+          @open-sub-agent="emit('openSubAgent', $event)" />
+      </TransitionGroup>
       <details v-if="hasReasoning && tools.length" class="group-reasoning" :open="reasoningExpanded"
         @toggle="reasoningExpanded = ($event.currentTarget as HTMLDetailsElement).open">
         <summary class="group-summary">
@@ -185,7 +187,9 @@ details[open] > .group-summary .group-chevron { transform: rotate(90deg); }
 .tool-group-items { display: grid; gap: 2px; min-width: 0; padding-left: 12px; margin: 2px 0 2px 7px; border-left: 1px solid var(--border); }
 .group-reasoning-text { padding: 3px 0 7px; color: var(--text-secondary); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .group-reasoning > .group-reasoning-text { margin-left: 21px; }
+.tool-row-enter-active { transition: opacity 160ms ease, transform 160ms ease; }
+.tool-row-enter-from { opacity: 0; transform: translateY(4px); }
 @media (prefers-reduced-motion: reduce) {
-  .group-chevron { transition: none; }
+  .group-chevron, .tool-row-enter-active { transition: none; }
 }
 </style>

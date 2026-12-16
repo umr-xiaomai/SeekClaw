@@ -319,7 +319,7 @@
   background: var(--workspace-field);
 }
 
-.workspace-destination.embedded-page :is(.settings-row .segmented-control button, .theme-mode-pill, .zoom-chip) {
+.workspace-destination.embedded-page :is(.settings-row .segmented-control button, .segmented-control-bar button, .theme-mode-pill, .zoom-chip) {
   border-radius: 999px;
 }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ArrowUp, FileText, Image as ImageIcon, LoaderCircle, Paperclip, Plus, Slash, Sparkles, Square, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ArrowUp, Eraser, FileDiff, FileText, GitFork, Hand, History, Image as ImageIcon, LoaderCircle, Minimize2, Paperclip, Plus, Settings, ShieldAlert, ShieldCheck, Sparkles, Square, X } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import type { FileAttachment, ImageAttachment, ReasoningLevel } from '../types'
 import type { WorkspaceFileItem } from '../../../shared/ipc'
 import { confirmAction } from '../confirmation'
@@ -610,6 +610,20 @@ const filteredCommands = computed<SlashCommandItem[]>(() => {
     hasActiveSession: Boolean(props.hasActiveSession)
   }).filter((command) => !props.acp || (command.id !== 'compact' && command.id !== 'optimize' && !command.id.startsWith('mode:')))
 })
+
+const commandIcons: Record<ComposerCommandId, Component> = {
+  new: Plus,
+  diff: FileDiff,
+  history: History,
+  compact: Minimize2,
+  fork: GitFork,
+  optimize: Sparkles,
+  clear: Eraser,
+  'mode:manual': Hand,
+  'mode:guardrail': ShieldCheck,
+  'mode:full': ShieldAlert,
+  settings: Settings
+}
 
 const triggerItemsCount = computed(() => {
   if (!triggerMatch.value || triggerDismissed.value) return 0
@@ -1229,11 +1243,6 @@ watch(() => props.supportsImages, async (supported) => {
         @focusout="handleSlashMenuFocusOut"
       >
         <template v-if="triggerMatch?.kind === 'command'">
-          <header class="composer-trigger-header">
-            <Slash :size="13" aria-hidden="true" />
-            <span>快捷命令</span>
-            <small>↑↓ 选择 · Enter 执行</small>
-          </header>
           <div v-if="filteredCommands.length === 0" class="composer-trigger-empty">
             没有匹配的命令
           </div>
@@ -1249,8 +1258,11 @@ watch(() => props.supportsImages, async (supported) => {
             @mouseenter="triggerHighlighted = idx"
             @mousedown.prevent="selectSlashCommand(cmd)"
           >
-            <code class="composer-trigger-cmd">{{ cmd.command }}</code>
-            <span class="composer-trigger-title">{{ cmd.title }}</span>
+            <component :is="commandIcons[cmd.id]" :size="16" class="composer-trigger-icon" aria-hidden="true" />
+            <span class="composer-trigger-label">
+              <span class="composer-trigger-title">{{ cmd.title }}</span>
+              <code class="composer-trigger-cmd">{{ cmd.command }}</code>
+            </span>
             <span class="composer-trigger-desc">{{ cmd.description }}</span>
           </button>
         </template>
@@ -1304,7 +1316,7 @@ watch(() => props.supportsImages, async (supported) => {
 }
 
 .composer-trigger-popover.chat-docked {
-  max-height: min(270px, 50dvh, var(--chat-popover-available-height));
+  max-height: min(380px, 50dvh, var(--chat-popover-available-height));
 }
 
 .chat-docked .composer-trigger-header,
@@ -1318,7 +1330,7 @@ watch(() => props.supportsImages, async (supported) => {
   min-width: 0;
 }
 
-.chat-docked .composer-trigger-item :is(.composer-trigger-title, .composer-trigger-desc) {
+.chat-docked .composer-trigger-item :is(.composer-trigger-title, .composer-trigger-cmd, .composer-trigger-desc) {
   overflow: visible;
   white-space: normal;
 }
