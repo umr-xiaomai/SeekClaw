@@ -18,13 +18,18 @@ public sealed class PromptRenderContext
     public string? WorkspaceRoot { get; init; }
     public IReadOnlyList<string> ProjectKinds { get; init; } = [];
     public Configuration.WorkspaceConfig? WorkspaceConfig { get; init; }
+    internal Workspaces.WorkspaceInfo? Workspace { get; init; }
+    internal int? CatalogTokenBudget { get; init; }
 }
 
 /// <summary>One source of prompt text (system file, skill, MCP server, memory…).</summary>
 public sealed record PromptContribution(
     string Id,
     PromptSlot Slot,
-    Func<PromptRenderContext, CancellationToken, ValueTask<string?>> Resolver);
+    Func<PromptRenderContext, CancellationToken, ValueTask<string?>> Resolver)
+{
+    internal bool IsLiteral { get; init; }
+}
 
 /// <summary>
 /// Unified registry for System / Developer / Tool / Workflow / Skill / MCP prompts.
@@ -83,7 +88,7 @@ public sealed class PromptComposer(IPromptProvider prompts, IPromptRegistry regi
             }
 
             if (!string.IsNullOrWhiteSpace(text))
-                parts.Add(prompts.Render(text.Trim(), context.Variables));
+                parts.Add(contribution.IsLiteral ? text.Trim() : prompts.Render(text.Trim(), context.Variables));
         }
         return string.Join("\n\n", parts);
     }

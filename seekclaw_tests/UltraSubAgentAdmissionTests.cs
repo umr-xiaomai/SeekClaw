@@ -18,7 +18,7 @@ public sealed class UltraSubAgentAdmissionTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("seekclaw-ultra-admission-").FullName;
 
     [Fact]
-    public async Task UltraSpawnsAndSavedContinuationReachSixConcurrentRequestsOnSameProvider()
+    public async Task UltraSpawnsAndSavedContinuationShareOnlyTheConfiguredSessionLimit()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
@@ -44,6 +44,7 @@ public sealed class UltraSubAgentAdmissionTests : IDisposable
         var runner = runtime.SubAgentRunner;
         var parent = runtime.Sessions.Create(runtime.Workspace).Header.Id;
         var otherParent = runtime.Sessions.Create(runtime.Workspace).Header.Id;
+        manager.SetConcurrency(parent, 6);
         ToolContext Context(string session, ReasoningLevel reasoning) => new()
         {
             Workspace = runtime.Workspace, SessionWorkspace = runtime.Workspace, Events = runtime.Events,
@@ -77,9 +78,10 @@ public sealed class UltraSubAgentAdmissionTests : IDisposable
 
             var parentBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() => runner.StartAsync(request, ultra, ct));
             Assert.Contains("parent session is busy (6", parentBusy.Message);
-            var providerBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-                runner.StartAsync(request, Context(otherParent, ReasoningLevel.Ultra), ct));
-            Assert.Contains("provider 'primary' is busy (6", providerBusy.Message);
+            var independent = await runner.StartAsync(request, Context(otherParent, ReasoningLevel.Ultra), ct);
+            Assert.Equal("primary/model", (string?)independent["model"]);
+            Assert.Equal(1, manager.GetConcurrency(otherParent).Running);
+            Assert.Equal(3, manager.GetConcurrency(otherParent).Limit);
 
             var cancelled = await manager.CancelAsync(parent, (string)active[0]["id"]!, ct);
             Assert.Equal("cancelled", (string?)cancelled["status"]);
@@ -93,7 +95,7 @@ public sealed class UltraSubAgentAdmissionTests : IDisposable
     }
 
     [Fact]
-    public async Task MixedRunsShareAllCountsAndReleaseFailedOrCancelledAdmission()
+    public async Task SessionSlotsIncludeUnroutedRunsAndReleaseFailedOrCancelledAdmission()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
@@ -105,32 +107,28 @@ public sealed class UltraSubAgentAdmissionTests : IDisposable
             await release.Task.WaitAsync(token);
             return new AgentTurnResult("done", false, null);
         });
-        Task<JsonObject> Start(string parent, string provider, string id, bool ultra) =>
-            manager.StartAsync(parent, provider, ultra, _ => Task.FromResult(Plan(id)), ct);
+        Task<JsonObject> Start(string parent, string id) =>
+            manager.StartAsync(parent, _ => Task.FromResult(Plan(id)), ct);
 
         try
         {
             for (var i = 0; i < 3; i++)
-                await Start("shared-parent", "shared", $"ordinary-{i}", ultra: false);
+                await Start("shared-parent", $"ordinary-{i}");
             var ordinaryParentBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-                Start("shared-parent", "shared", "fourth-ordinary", ultra: false));
+                Start("shared-parent", "fourth-ordinary"));
             Assert.Contains("parent session is busy (3", ordinaryParentBusy.Message);
 
-            for (var i = 0; i < 2; i++)
-                await Start("shared-parent", "SHARED", $"ultra-{i}", ultra: true);
-            var ordinaryProviderBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-                Start("spare-parent", "shared", "ordinary-shared", ultra: false));
-            Assert.Contains("provider 'shared' is busy (4", ordinaryProviderBusy.Message);
+            manager.SetConcurrency("shared-parent", 4);
 
             // Reserve the last shared slot, then fail while validating the persisted record.
             records.Put("subagent", "foreign", "foreign-parent", new JsonObject { ["id"] = "foreign", ["parent"] = "foreign-parent" });
             var rejected = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                Start("shared-parent", "shared", "foreign", ultra: true));
+                Start("shared-parent", "foreign"));
             Assert.Contains("another conversation", rejected.Message);
 
             using var cancelStartup = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var enteredPreparation = Signal();
-            var cancelledStartup = manager.StartAsync("shared-parent", "SHARED", ultra: true, async token =>
+            var cancelledStartup = manager.StartAsync("shared-parent", async token =>
             {
                 enteredPreparation.SetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -141,23 +139,13 @@ public sealed class UltraSubAgentAdmissionTests : IDisposable
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledStartup);
             Assert.Null(records.Get("subagent", "cancelled-startup"));
 
-            await Start("shared-parent", "shared", "sixth", ultra: true);
-            var ultraParentBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-                Start("shared-parent", "different", "seventh", ultra: true));
-            Assert.Contains("parent session is busy (6", ultraParentBusy.Message);
-            var ultraProviderBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-                Start("spare-parent", "shared", "seventh", ultra: true));
-            Assert.Contains("provider 'shared' is busy (6", ultraProviderBusy.Message);
-
-            await Start("spare-parent", "different", "seventh", ultra: false);
-            var eighth = Plan("eighth");
-            await manager.StartAsync("unrouted", eighth.Record, eighth.Run, ct);
-            var daemonBusy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-                Start("spare-parent", "different", "ninth", ultra: true));
-            Assert.Contains("daemon is busy (8", daemonBusy.Message);
-
-            await manager.CancelAsync("unrouted", "eighth", ct);
-            await Start("spare-parent", "different", "ninth", ultra: true);
+            var fourth = Plan("fourth");
+            await manager.StartAsync("shared-parent", fourth.Record, fourth.Run, ct);
+            var busy = await Assert.ThrowsAsync<SubAgentBusyException>(() => Start("shared-parent", "fifth"));
+            Assert.Contains("parent session is busy (4", busy.Message);
+            await Start("spare-parent", "independent");
+            await manager.CancelAsync("shared-parent", "fourth", ct);
+            await Start("shared-parent", "fifth");
         }
         finally
         {

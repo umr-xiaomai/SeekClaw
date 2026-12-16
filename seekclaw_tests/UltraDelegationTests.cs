@@ -13,24 +13,25 @@ using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Tests;
 
-public sealed class UltraDelegationTests : IDisposable
+public sealed partial class UltraDelegationTests : IDisposable
 {
     private const string BatchPrefix = "internal:ultra:";
     private const string FindingsPrefix = ">>> [System Directive: Ultra delegation findings]";
     private readonly string _root = Path.Combine(Path.GetTempPath(), "seekclaw-ultra-delegation", Guid.NewGuid().ToString("N"));
 
     [Theory]
-    [InlineData(1, 1)]
-    [InlineData(3, 3)]
-    [InlineData(4, 4)]
-    [InlineData(10, 10)]
-    [InlineData(11, 10)]
-    public async Task ExplicitBatch_RunsOnlySelectedChildrenWithinConcurrencyAndTurnLimits(int requested, int accepted)
+    [InlineData(1, 1, null)]
+    [InlineData(3, 3, null)]
+    [InlineData(4, 4, null)]
+    [InlineData(10, 10, null)]
+    [InlineData(11, 10, null)]
+    [InlineData(12, 12, 12)]
+    public async Task ExplicitBatch_RunsOnlySelectedChildrenWithinConcurrencyAndTurnLimits(int requested, int accepted, int? limit)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var firstWaveEntered = Signal();
         var releaseFirstWave = Signal();
-        var firstWaveSize = Math.Min(accepted, 6);
+        var firstWaveSize = Math.Min(accepted, limit ?? 3);
         var childCount = 0;
         var parentCount = 0;
         var calls = Enumerable.Range(1, requested).Select(index => Invoke($"delegate-{index}", $"Inspect parser case {index}")).ToArray();
@@ -49,6 +50,7 @@ public sealed class UltraDelegationTests : IDisposable
         });
         await using var runtime = CreateRuntime(factory);
         var parent = runtime.Sessions.Create(runtime.Workspace);
+        if (limit is not null) runtime.SubAgentTasks.SetConcurrency(parent.Header.Id, limit);
         var running = runtime.Agent.RunTurnAsync(parent, runtime.Workspace, "Review the parser", timeout.Token,
             reasoningLevel: ReasoningLevel.Ultra);
         try
@@ -70,6 +72,9 @@ public sealed class UltraDelegationTests : IDisposable
         Assert.All(children, child =>
         {
             Assert.Equal(ReasoningLevel.Auto, child.ReasoningLevel);
+            Assert.Null(child.UltraClock);
+            Assert.DoesNotContain(child.Tools, tool => tool.Name == "ultra_wait");
+            Assert.DoesNotContain("# Persistent execution", child.System);
             Assert.Contains(child.Messages, message => message.Text.Contains("Review the parser", StringComparison.Ordinal));
             Assert.DoesNotContain(child.Tools, tool => tool.Name is "invoke_subagent" or "subagent" or "write_file" or "edit_file" or "exec_command");
         });
@@ -90,6 +95,7 @@ public sealed class UltraDelegationTests : IDisposable
 
         var parentRequests = factory.Requests.Where(request => request.ReasoningLevel == ReasoningLevel.Ultra).ToArray();
         Assert.Equal(2, parentRequests.Length);
+        Assert.Contains($"{Math.Max(10, limit ?? 3)} new sub-agents per turn and {limit ?? 3} at a time", parentRequests[0].System);
         AssertPairedBatch(parentRequests[1].Messages);
         Assert.Equal(200, saved.LatestTurnUsage?.TotalInputTokens);
 
@@ -168,6 +174,8 @@ public sealed class UltraDelegationTests : IDisposable
         Assert.Equal("Hi!", result.Text);
         var request = Assert.Single(factory.Requests);
         Assert.Equal(level, request.ReasoningLevel);
+        Assert.Equal(level == ReasoningLevel.Ultra, request.Tools.Any(tool => tool.Name == "ultra_wait"));
+        Assert.Equal(level == ReasoningLevel.Ultra, request.UltraClock.HasValue);
         Assert.Equal(!disableDelegation, request.Tools.Any(tool => tool.Name == "invoke_subagent"));
         Assert.Empty(runtime.SubAgentTasks.List(parent.Header.Id));
         Assert.DoesNotContain(parent.Messages, message => message.ToolCalls is { Count: > 0 } || message.Role == ChatRole.Tool);
@@ -234,7 +242,7 @@ public sealed class UltraDelegationTests : IDisposable
         var factory = new ScriptedFactory(async (request, ct) =>
         {
             if (request.ReasoningLevel == ReasoningLevel.Ultra) return Calls(calls);
-            if (Interlocked.Increment(ref childCount) == 6) entered.TrySetResult();
+            if (Interlocked.Increment(ref childCount) == 3) entered.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             return Reply("Unexpected");
         });
@@ -247,9 +255,9 @@ public sealed class UltraDelegationTests : IDisposable
         var result = await running.WaitAsync(timeout.Token);
         Assert.True(result.Cancelled);
         Assert.Null(result.Error);
-        Assert.Equal(7, factory.Requests.Count);
+        Assert.Equal(4, factory.Requests.Count);
         var tasks = runtime.SubAgentTasks.List(parent.Header.Id);
-        Assert.Equal(6, tasks.Count);
+        Assert.Equal(3, tasks.Count);
         Assert.All(tasks, task => Assert.Equal("cancelled", task!["status"]!.GetValue<string>()));
         var saved = runtime.Sessions.Load(runtime.Workspace, parent.Header.Id)!;
         Assert.Equal(100, saved.LatestTurnUsage?.TotalInputTokens);
@@ -544,16 +552,19 @@ public sealed class UltraDelegationTests : IDisposable
         return findings.ToArray();
     }
 
-    private SeekClawRuntime CreateRuntime(ILlmClientFactory factory, IToolApprovalGate? gate = null, bool disableDelegation = false)
+    private SeekClawRuntime CreateRuntime(ILlmClientFactory factory, IToolApprovalGate? gate = null, bool disableDelegation = false,
+        TimeProvider? clock = null, SeekClaw.Runtime.Verification.IVerifier? verifier = null, bool hosted = false)
     {
         Directory.CreateDirectory(_root);
         var config = new ConfigStore(Path.Combine(_root, "config.json"), Path.Combine(_root, "state.json"));
-        config.Config.Providers = [new ProviderConfig { Id = "test", Kind = "openai", BaseUrl = "https://test.invalid/v1",
-            Models = [new ModelConfig { Id = "model", ContextWindow = 128_000, MaxOutput = 1_024 }] }];
+        var model = hosted ? "gpt-6.3-astra" : "model";
+        config.Config.Providers = [new ProviderConfig { Id = "test", Kind = hosted ? "openai-responses" : "openai",
+            BaseUrl = hosted ? "https://api.openai.com/v1" : "https://test.invalid/v1",
+            Models = [new ModelConfig { Id = model, ContextWindow = 128_000, MaxOutput = 1_024 }] }];
         config.Config.Provider = "test";
-        config.Config.Model = "test/model";
+        config.Config.Model = "test/" + model;
         config.Config.Agent.Mode = gate is null ? "auto" : "manual";
-        config.Config.Agent.AutoVerify = false;
+        config.Config.Agent.AutoVerify = verifier is not null;
         config.Config.Agent.EnableCrossSessionMemory = false;
         return SeekClawRuntime.CreateIsolated(new WorkspaceInfo
         {
@@ -565,6 +576,8 @@ public sealed class UltraDelegationTests : IDisposable
             services.AddSingleton(new SeekClawDatabase(Path.Combine(_root, "data.db")));
             services.AddSingleton(factory);
             if (gate is not null) services.AddSingleton(gate);
+            if (clock is not null) services.AddSingleton(clock);
+            if (verifier is not null) services.AddSingleton(verifier);
         });
     }
 

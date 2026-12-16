@@ -37,6 +37,41 @@ describe('desktop workspace search', () => {
     expect(searchTasks(tasks, [], 'example')).toHaveLength(20)
   })
 
+  it('ranks exact, prefix and substring matches before pinning and recency', () => {
+    const matches = searchTasks([
+      task('substring-pinned', { title: 'Find release notes', pinned: true, updatedAt: 20 }),
+      task('prefix-older', { title: 'Release checklist', updatedAt: 2 }),
+      task('exact', { title: 'Release' }),
+      task('prefix-newer', { title: 'Release summary', updatedAt: 3 }),
+      task('prefix-pinned', { title: 'Release screenshots', pinned: true })
+    ], [], ' RELEASE ')
+    expect(matches.map(result => result.id)).toEqual([
+      'exact', 'prefix-pinned', 'prefix-newer', 'prefix-older', 'substring-pinned'
+    ])
+  })
+
+  it('filters the archived set and exposes restore only for saved, idle tasks', () => {
+    const tasks = [
+      task('active', { title: 'Example notes' }),
+      task('archived', { title: 'Example', archived: true }),
+      task('running', { archived: true, running: true }),
+      task('missing-project', { archived: true, projectId: 'removed' }),
+      task('draft', { archived: true, sessionId: undefined })
+    ]
+    expect(searchTasks(tasks, [], 'example', 'archived')).toEqual([
+      { id: 'archived', title: 'Example', detail: undefined, archived: true, canRestore: true },
+      { id: 'running', title: 'Example running', detail: undefined, archived: true, canRestore: false }
+    ])
+    expect(searchTasks(tasks, [], 'example', 'all').map(result => result.id)).toEqual(['archived', 'active', 'running'])
+    expect(searchTasks(tasks, [], 'example', 'active').map(result => result.id)).toEqual(['active'])
+  })
+
+  it('uses persisted pins when the sidebar has not hydrated them', () => {
+    const tasks = [task('recent', { updatedAt: 3 }), task('unpinned', { pinned: false, updatedAt: 2 }), task('persisted')]
+    expect(searchTasks(tasks, [], '', 'active', new Set(['unpinned', 'persisted'])).map(result => result.id))
+      .toEqual(['persisted', 'recent', 'unpinned'])
+  })
+
   it('finds only rendered message targets, including a process message and an error, in conversation order', async () => {
     const turns = projectConversationTurns(projectConversationItems([
       message('u1', 'user', 'Find NEEDLE here'),

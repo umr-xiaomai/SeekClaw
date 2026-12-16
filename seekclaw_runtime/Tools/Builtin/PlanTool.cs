@@ -63,6 +63,7 @@ public sealed class PlanTool(IPromptProvider prompts) : BuiltinTool(prompts)
 
         context.Events.Publish(new PlanUpdatedEvent(stepsJson, explanation));
         var completed = stepsNode.Count(s => (s?["status"]?.GetValue<string>()) is "completed" or "done");
+        context.Ultra?.UpdatePlan(stepsNode.Count - completed);
         var summary = $"Plan updated: {completed}/{stepsNode.Count} steps completed";
 
         return Task.FromResult(ToolResult.Ok(

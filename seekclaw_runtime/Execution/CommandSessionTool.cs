@@ -52,6 +52,8 @@ public sealed class CommandSessionTool(IPromptProvider prompts, CommandSessionMa
         {
             return ToolResult.Fail(ex.Message);
         }
+        if (result is JsonObject record && record["status"]?.GetValue<string>() != "running")
+            context.Ultra?.CollectCommand(id);
         return FormatResult(result, mutated: action is "start" or "write",
             stopping: action is "terminate" or "close");
     }

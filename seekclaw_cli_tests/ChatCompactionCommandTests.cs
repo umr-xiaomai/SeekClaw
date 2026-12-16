@@ -64,6 +64,14 @@ public sealed class ChatCompactionCommandTests
             Assert.Equal(targetRoot, runtime.Workspace.Root);
             Assert.Same(originalWorkspace, sessionState.StorageWorkspace);
 
+            var originalDefault = config.Config.Agent.Mode;
+            Assert.False(await loop.HandleSlashCommandAsync("/mode readonly", sessionState, renderer, false, CancellationToken.None));
+            Assert.False(await loop.HandleSlashCommandAsync("/mode full", sessionState, renderer, true, CancellationToken.None));
+            Assert.False(await loop.HandleSlashCommandAsync("/mode invalid", sessionState, renderer, false, CancellationToken.None));
+            Assert.Equal("readonly", sessionState.Session.Header.ApprovalMode);
+            Assert.Equal("readonly", runtime.Sessions.GetHeader(originalWorkspace, session.Header.Id)!.ApprovalMode);
+            Assert.Equal(originalDefault, config.Config.Agent.Mode);
+
             // Persist history through a different session object, as a scheduled turn can do while the REPL is idle.
             var writer = Assert.IsType<AgentSession>(runtime.Sessions.Load(originalWorkspace, session.Header.Id));
             runtime.Sessions.Append(writer, ChatMessage.User("Fresh saved user message"));

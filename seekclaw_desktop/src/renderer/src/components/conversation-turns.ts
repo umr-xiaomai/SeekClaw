@@ -1,4 +1,4 @@
-import type { ChatMessage } from '../types'
+import type { ChatMessage, ThreadItem } from '../types'
 import { isInternalUserMessage } from '../internal-messages'
 
 export interface ConversationTurn {
@@ -22,9 +22,9 @@ export function cleanMarkdownPreview(text?: string | null): string {
     .trim()
 }
 
-export function extractConversationTurns(messages: ChatMessage[] = []): ConversationTurn[] {
-  const turns: ConversationTurn[] = []
-  let currentTurnIndex = -1
+export function extractConversationTurns(messages: ChatMessage[] = [], earlier: ThreadItem['earlierTurns'] = []): ConversationTurn[] {
+  const turns: ConversationTurn[] = earlier.map((turn, index) => ({ ...turn, index: index + 1, assistantPreview: '' }))
+  let currentTurnIndex = turns.length - 1
 
   for (const message of messages) {
     if (isInternalUserMessage(message)) continue

@@ -195,7 +195,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         }
     }
 
-    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, LlmRequest? request = null, int? status = null, TimeSpan? retryAfter = null)
+    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, LlmRequest? request = null, int? status = null, LlmRetryTiming retryAfter = default)
     {
         // Some gateways answer with a JSON array or scalar (e.g. a raw error body); the
         // indexer below would otherwise throw "The node must be of type 'JsonObject'.".

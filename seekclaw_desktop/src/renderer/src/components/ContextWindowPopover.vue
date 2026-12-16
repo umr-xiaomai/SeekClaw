@@ -18,6 +18,7 @@ const open = ref(false)
 const position = ref<CSSProperties>({})
 const workspace = ref<HTMLElement>()
 let anchorObserver: ResizeObserver | undefined
+let statusObserver: MutationObserver | undefined
 const unavailable = '暂不可用'
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 })
 const exact = new Intl.NumberFormat('zh-CN')
@@ -142,6 +143,8 @@ function toggle(): void {
 function detach(): void {
   anchorObserver?.disconnect()
   anchorObserver = undefined
+  statusObserver?.disconnect()
+  statusObserver = undefined
   document.removeEventListener('pointerdown', handleOutside, true)
   document.removeEventListener('keydown', handleEscape, true)
   window.removeEventListener('resize', place)
@@ -162,6 +165,12 @@ watch(open, (visible) => {
   if (workspace.value) anchorObserver.observe(workspace.value)
   const composerRegion = trigger.value?.closest('.composer-region')
   if (composerRegion) anchorObserver.observe(composerRegion)
+  const statusRow = trigger.value?.closest('.composer-status-row')
+  if (statusRow) {
+    // Neighboring metrics can move the trigger without resizing it or the footer.
+    statusObserver = new MutationObserver(place)
+    statusObserver.observe(statusRow, { childList: true, characterData: true, subtree: true })
+  }
 })
 watch(() => [props.contextKey, props.context.modelRef, props.disabled, props.acp], () => close())
 onBeforeUnmount(detach)
@@ -250,14 +259,13 @@ onBeforeUnmount(detach)
   justify-content: center;
   flex: none;
   gap: 5px;
-  min-height: 26px;
+  min-height: 24px;
   padding: 2px 7px;
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: var(--text-secondary);
+  color: inherit;
   font: inherit;
-  font-size: var(--text-xs, 12px);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background 140ms ease, color 140ms ease;
@@ -276,6 +284,7 @@ onBeforeUnmount(detach)
 .context-window-trigger:disabled { cursor: default; opacity: .55; }
 
 .context-window-ring {
+  flex: none;
   width: 14px;
   height: 14px;
   border-radius: 50%;
@@ -336,6 +345,7 @@ onBeforeUnmount(detach)
 .context-window-history .context-window-group { margin-top: 6px; }
 
 .context-window-popover-enter-active, .context-window-popover-leave-active { transition: opacity 125ms ease, transform 125ms ease; }
+.context-window-popover-leave-active { pointer-events: none; }
 .context-window-popover-enter-from, .context-window-popover-leave-to { opacity: 0; transform: translateY(5px) scale(.99); }
 
 @container context-usage (max-width: 340px) {

@@ -55,7 +55,7 @@ function setup(projectThreads: ThreadItem[]) {
     reconnectDaemon: vi.fn().mockResolvedValue(undefined)
   })
 
-  return { actions, projects, threads, request, refreshProjectSessions }
+  return { actions, projects, threads, activeThreadId, request, refreshProjectSessions }
 }
 
 beforeEach(() => {
@@ -64,6 +64,87 @@ beforeEach(() => {
 })
 
 describe('permanent deletion', () => {
+  const deletionOptions = { timeoutMs: 300_000 }
+
+  it('keeps failed archives and their drafts, continues across scopes and retries only remaining archives', async () => {
+    const first = thread({ archived: true })
+    const global = thread({ id: 'global', sessionId: 'session-g', projectId: undefined, archived: true })
+    const active = thread({ id: 'active', sessionId: 'session-c' })
+    const { actions, threads, request, activeThreadId } = setup([first, global, active])
+    confirmAction.mockResolvedValue(true)
+    saveTaskDraft(first.id, 'preserve', [], [])
+    saveTaskDraft(global.id, 'remove', [], [])
+    request.mockRejectedValueOnce(new Error("Error invoking remote method 'daemon:request': Error: 项目暂不可用"))
+
+    await actions.deleteArchivedTasks()
+
+    expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringMatching(/全部 2 个已归档任务.*工作树.*未提交.*快照.*无法撤销/),
+      confirmLabel: '全部强制删除',
+      danger: true
+    }))
+    expect(request.mock.calls).toEqual([
+      ['session.delete', { id: first.sessionId, requireArchived: true, workspace: project.path }, deletionOptions],
+      ['session.delete', { id: global.sessionId, requireArchived: true, global: true }, deletionOptions]
+    ])
+    expect(threads.value).toEqual([first, active])
+    expect(activeThreadId.value).toBe(first.id)
+    expect(taskDrafts.has(first.id)).toBe(true)
+    expect(taskDrafts.has(global.id)).toBe(false)
+    expect(actions.archiveDeletion.failures.get(first.id)).toBe('项目暂不可用')
+    expect(actions.archiveDeletion.phase).toBe('idle')
+
+    await actions.deleteArchivedTasks()
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(request).toHaveBeenLastCalledWith('session.delete', { id: first.sessionId, requireArchived: true, workspace: project.path }, deletionOptions)
+    expect(threads.value).toEqual([active])
+    expect(actions.archiveDeletion.failures.size).toBe(0)
+  })
+
+  it('prevents overlapping confirmations and duplicate requests while deleting', async () => {
+    const target = thread({ archived: true })
+    const { actions, request } = setup([target])
+    let finish!: () => void
+    request.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    confirmAction.mockResolvedValue(true)
+    const pending = actions.deleteArchivedTasks()
+    expect(actions.archiveDeletion.phase).toBe('confirming')
+    await actions.deleteArchivedTasks()
+    expect(actions.archiveDeletion.phase).toBe('deleting')
+    await actions.deleteTask(target)
+    expect(confirmAction).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledTimes(1)
+    finish()
+    await pending
+    expect(actions.archiveDeletion.phase).toBe('idle')
+  })
+
+  it('keeps running and missing-project tasks without blocking deletions or falling back to global', async () => {
+    const running = thread({ archived: true, running: true })
+    const orphan = thread({ id: 'orphan', sessionId: 'orphan', projectId: 'missing', archived: true })
+    const ready = thread({ id: 'ready', sessionId: 'ready', archived: true })
+    const { actions, request, threads } = setup([running, orphan, ready])
+    confirmAction.mockResolvedValue(true)
+    await actions.deleteArchivedTasks()
+    expect(request.mock.calls).toEqual([['session.delete', { id: ready.sessionId, requireArchived: true, workspace: project.path }, deletionOptions]])
+    expect(threads.value).toEqual([running, orphan])
+    expect(actions.archiveDeletion.failures.get(running.id)).toContain('停止')
+    expect(actions.archiveDeletion.failures.get(orphan.id)).toContain('项目')
+  })
+
+  it('shows single deletion failures until the task is restored or deleted', async () => {
+    const target = thread({ archived: true })
+    const { actions, request, threads } = setup([target])
+    confirmAction.mockResolvedValue(true)
+    request.mockRejectedValueOnce(new Error("Archive this task's worktree before deleting the conversation so its files remain recoverable."))
+    await actions.deleteTask(target)
+    expect(actions.archiveDeletion.failures.get(target.id)).toContain('工作树')
+    expect(threads.value).toEqual([target])
+    await actions.restoreTask(target)
+    expect(actions.archiveDeletion.failures.size).toBe(0)
+    expect(threads.value[0]?.archived).toBe(false)
+  })
+
   it('rejects an archived snapshot when the current task is unarchived', async () => {
     const target = thread({ archived: true })
     const { actions, threads, request } = setup([{ ...target, archived: false }])
@@ -83,8 +164,12 @@ describe('permanent deletion', () => {
 
     await actions.deleteTask(target)
 
-    expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({ danger: true }))
-    expect(request).toHaveBeenCalledWith('session.delete', { id: target.sessionId, workspace: project.path })
+    expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringMatching(/Thread A.*工作树.*未提交.*快照.*无法撤销/),
+      confirmLabel: '强制删除',
+      danger: true
+    }))
+    expect(request).toHaveBeenCalledWith('session.delete', { id: target.sessionId, requireArchived: true, workspace: project.path }, deletionOptions)
     expect(threads.value).toEqual([])
     expect(taskDrafts.has(target.id)).toBe(false)
   })
@@ -144,7 +229,7 @@ describe('permanent deletion', () => {
     await actions.deleteArchivedTasks()
 
     expect(request).toHaveBeenCalledTimes(1)
-    expect(request).toHaveBeenCalledWith('session.delete', { id: first.sessionId, workspace: project.path })
+    expect(request).toHaveBeenCalledWith('session.delete', { id: first.sessionId, requireArchived: true, workspace: project.path }, deletionOptions)
     expect(threads.value).toEqual([{ ...second, archived: false }, third])
   })
 })

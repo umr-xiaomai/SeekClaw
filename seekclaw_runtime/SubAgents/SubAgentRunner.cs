@@ -67,6 +67,9 @@ public sealed class SubAgentRunner(
 
     public static string Parent(ToolContext context) => string.IsNullOrWhiteSpace(context.SessionId) ? context.Owner : context.SessionId;
 
+    internal int ConcurrencyLimit(string parent) => taskServices?.SubAgents.GetParentLimit(parent)
+        ?? SubAgentTaskManager.DefaultConcurrentRunsPerParent;
+
     public Task<System.Text.Json.Nodes.JsonObject> StartAsync(SubAgentTaskRequest request, ToolContext context, CancellationToken ct) =>
         StartCoreAsync(request, context, synchronous: false, ct);
 
@@ -85,13 +88,14 @@ public sealed class SubAgentRunner(
         var storageWorkspace = context.SessionWorkspace ?? context.Workspace;
         var parent = Parent(context);
         var networkEnabled = context.NetworkEnabled && context.Agent.NetworkEnabled;
+        var runMode = EffectiveRunMode(context.Mode, definition.AllowMutating);
         AgentSession? createdSession = null;
-        context.SubAgentBudget?.Reserve();
         try
         {
-            return await taskServices.SubAgents.StartAsync(parent, route.Model.Provider.Id, ultra, async startupToken =>
+            return await taskServices.SubAgents.StartAsync(parent, async startupToken =>
             {
-                var session = createdSession = sessions.Create(storageWorkspace, networkEnabled: networkEnabled, parentSessionId: parent);
+                var session = createdSession = sessions.Create(storageWorkspace, networkEnabled: networkEnabled,
+                    parentSessionId: parent, approvalMode: runMode.ToModeString());
                 var parentSession = request.InheritContext && !string.IsNullOrWhiteSpace(context.SessionId)
                     ? sessions.Load(storageWorkspace, context.SessionId) : null;
                 var inheritedContext = SubAgentContextBuilder.Build(parentSession?.Messages ?? [], request.Task, request.Context);
@@ -106,7 +110,7 @@ public sealed class SubAgentRunner(
                     ["executionWorkspace"] = context.Workspace.Root,
                     ["role"] = request.Role, ["name"] = request.Name, ["model"] = route.Model.Ref,
                     ["ultra"] = ultra, ["pinnedModel"] = route.PinModel,
-                    ["mode"] = context.Workspace.Config?.Mode ?? context.Agent.Mode,
+                    ["mode"] = context.Mode.ToModeString(), ["runMode"] = runMode.ToModeString(),
                     ["networkEnabled"] = networkEnabled,
                 };
                 var correlation = RunCorrelation.Create(context);
@@ -120,11 +124,10 @@ public sealed class SubAgentRunner(
                         InvokedModelRef = result.ModelRef,
                     };
                 });
-            }, ct).ConfigureAwait(false);
+            }, ct, context.SubAgentBudget).ConfigureAwait(false);
         }
         catch
         {
-            context.SubAgentBudget?.ReleaseReservation();
             if (createdSession is not null)
                 try { sessions.Delete(storageWorkspace, createdSession.Header.Id); } catch { }
             throw;
@@ -159,18 +162,13 @@ public sealed class SubAgentRunner(
             var currentModel = record["model"]?.GetValue<string>();
             route = ResolveRoute(context, modelOverride ?? currentModel, ultra);
             if (record["status"]?.GetValue<string>() != "running") break;
-            var runningMode = AgentModeExtensions.Parse(record["mode"]?.GetValue<string>());
-            if (context.Mode.RequiresProcessIsolation()
-                && (!runningMode.RequiresProcessIsolation() || context.Mode == AgentMode.Manual && runningMode == AgentMode.Guardrail))
-                throw new InvalidOperationException("This running sub-agent has broader permissions. Stop it before resuming it in the current approval mode.");
-
             // Guidance cannot change a live route. Finish its current work before starting a
             // re-routed continuation, including when Ultra requires pinning a previously unpinned child.
             var sameModel = string.Equals(currentModel, route.Model.Ref, StringComparison.OrdinalIgnoreCase);
             var legacySteering = currentModel is null && modelOverride is null && !ultra;
             if (legacySteering || (sameModel && (!route.PinModel || record["pinnedModel"]?.GetValue<bool>() == true)))
             {
-                var queued = await taskServices.SubAgents.TrySteerAsync(parent, id, instruction, ct).ConfigureAwait(false);
+                var queued = await taskServices.SubAgents.TrySteerAsync(parent, id, instruction, context.Mode, ct).ConfigureAwait(false);
                 if (queued is not null) return queued;
             }
             else
@@ -178,9 +176,8 @@ public sealed class SubAgentRunner(
                 await taskServices.SubAgents.WaitForCurrentRunAsync(parent, id, ct).ConfigureAwait(false);
             }
         }
-        // A route change may have waited for the previous run. Reserve only after it
-        // has finished, using the provider of the newly validated route.
-        return await taskServices.SubAgents.StartAsync(parent, route.Model.Provider.Id, ultra, _ =>
+        // A rerouted continuation only needs a slot once the previous run has finished.
+        return await taskServices.SubAgents.StartAsync(parent, _ =>
         {
             var session = new SessionStore(taskServices.Database).Load(storageWorkspace, record["sessionId"]!.GetValue<string>())
                 ?? throw new InvalidOperationException("Sub-agent session is missing.");
@@ -191,12 +188,9 @@ public sealed class SubAgentRunner(
                 Name: record["name"]?.GetValue<string>());
             // Preserve the original ceiling if the parent has gained broader permissions since spawning.
             var mode = AgentModeExtensions.Parse(record["mode"]?.GetValue<string>());
-            var current = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
-            var limitedMode = mode.IsReadOnly() ? mode : current.IsReadOnly() ? current
-                : mode == AgentMode.Manual || current == AgentMode.Manual ? AgentMode.Manual
-                : mode == AgentMode.Guardrail || current == AgentMode.Guardrail ? AgentMode.Guardrail
-                : mode == AgentMode.Edit || current == AgentMode.Edit ? AgentMode.Edit
-                : mode == AgentMode.Auto || current == AgentMode.Auto ? AgentMode.Auto : current;
+            var current = context.Mode;
+            var limitedMode = SubAgentTaskManager.Restrict(mode, current);
+            var definition = registry.Resolve(request.Role) ?? throw new ArgumentException("Unknown sub-agent role.");
             var config = CloneConfig(context.Workspace.Config);
             config.Mode = limitedMode.ToModeString();
             var workspace = new WorkspaceInfo { Root = record["executionWorkspace"]?.GetValue<string>() ?? storedRoot,
@@ -212,6 +206,7 @@ public sealed class SubAgentRunner(
                 InvokedModel = context.InvokedModel, ReasoningSelection = context.ReasoningSelection };
             session.Header.NetworkEnabled &= record["networkEnabled"]?.GetValue<bool>() ?? false;
             record["model"] = route.Model.Ref;
+            record["runMode"] = EffectiveRunMode(limitedMode, definition.AllowMutating).ToModeString();
             record["ultra"] = ultra;
             record["pinnedModel"] = route.PinModel;
             var correlation = RunCorrelation.Create(context);
@@ -227,6 +222,9 @@ public sealed class SubAgentRunner(
             return Task.FromResult(plan);
         }, ct).ConfigureAwait(false);
     }
+
+    private static AgentMode EffectiveRunMode(AgentMode parentMode, bool allowMutating) => allowMutating
+        ? parentMode : parentMode.RequiresProcessIsolation() ? AgentMode.Manual : AgentMode.ReadOnly;
 
     private SubAgentModelRouting.Route ResolveRoute(ToolContext context, string? requested, bool ultra)
     {
@@ -364,10 +362,7 @@ public sealed class SubAgentRunner(
             // 2. Configure system prompt, mode, and max steps
             isolatedRuntime.ConfigStore.Config.Agent.SystemPrompt = def.PromptKey;
             isolatedRuntime.ConfigStore.Config.Agent.MaxSteps = def.MaxSteps;
-            var parentMode = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
-            isolatedRuntime.ConfigStore.Config.Agent.Mode = def.AllowMutating
-                ? parentMode.ToModeString()
-                : parentMode.RequiresProcessIsolation() ? "manual" : "readonly";
+            isolatedRuntime.ConfigStore.Config.Agent.Mode = EffectiveRunMode(context.Mode, def.AllowMutating).ToModeString();
             isolatedRuntime.ConfigStore.Config.Agent.AutoVerify = false;
             // Workspace overrides must not replace the specialist prompt or raise its permission ceiling.
             var childConfig = CloneConfig(context.Workspace.Config);

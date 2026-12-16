@@ -191,7 +191,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
         }
     }
 
-    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, int? status = null, ProviderConfig? provider = null, TimeSpan? retryAfter = null)
+    internal static LlmCompletion ParseCompletion(JsonNode? root, string providerId, int? status = null, ProviderConfig? provider = null, LlmRetryTiming retryAfter = default)
     {
         // Non-object payloads must not reach the indexer below ("The node must be of
         // type 'JsonObject'."); report them as a clean provider error instead.

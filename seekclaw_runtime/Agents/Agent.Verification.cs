@@ -15,11 +15,13 @@ public sealed partial class Agent
     private bool ShouldVerify(WorkspaceInfo workspace, AgentConfig agentConfig) =>
         !workspace.IsGlobal && (workspace.Config?.AutoVerify ?? agentConfig.AutoVerify);
 
-    private async Task<VerificationAttempt> RunVerificationAsync(WorkspaceInfo workspace, int attempt, CancellationToken ct)
+    private async Task<VerificationAttempt> RunVerificationAsync(WorkspaceInfo workspace, int attempt, CancellationToken ct,
+        AgentMode? approvalMode = null)
     {
         var command = verifier.ResolveCommand(workspace);
         if (command is null) return default;
-        if (AgentModeExtensions.Parse(workspace.Config?.Mode ?? configStore.Config.Agent.Mode).RequiresProcessIsolation())
+        var mode = approvalMode ?? AgentModeExtensions.Parse(workspace.Config?.Mode ?? configStore.Config.Agent.Mode);
+        if (mode.IsReadOnly() || mode.RequiresProcessIsolation())
         {
             const string reason = "Automatic verification was not run: this approval mode requires command isolation, which this runtime does not provide.";
             events.Publish(new WarningEvent(reason));

@@ -3,25 +3,45 @@ import { hasVisibleProcessMessage, type ConversationTurnProjection } from './con
 import type { ProjectItem, ThreadItem } from './types'
 
 export type SearchScope = 'global' | 'conversation'
+export type TaskSearchFilter = 'active' | 'archived' | 'all'
 
 export interface SearchResult {
   id: string
   title: string
   detail?: string
+  archived?: boolean
+  canRestore?: boolean
 }
 
-export function searchTasks(threads: readonly ThreadItem[], projects: readonly ProjectItem[], query: string): SearchResult[] {
+export function searchTasks(
+  threads: readonly ThreadItem[],
+  projects: readonly ProjectItem[],
+  query: string,
+  filter: TaskSearchFilter = 'active',
+  pinnedIds?: ReadonlySet<string>
+): SearchResult[] {
   const normalized = query.trim().toLocaleLowerCase()
   const names = new Map(projects.map(project => [project.id, project.name]))
-  const results = threads.filter(thread => !thread.archived
-    && (thread.sessionId || thread.messages.length || thread.running)
-    && (!thread.projectId || names.has(thread.projectId))
-    && thread.title.toLocaleLowerCase().includes(normalized))
-    .sort((left, right) => Number(Boolean(right.pinned)) - Number(Boolean(left.pinned)) || right.updatedAt - left.updatedAt)
-  return (normalized ? results : results.slice(0, 12)).map(thread => ({
+  const results: Array<{ thread: ThreadItem; rank: number; pinned: boolean }> = []
+  for (const thread of threads) {
+    if (filter !== 'all' && Boolean(thread.archived) !== (filter === 'archived')) continue
+    if (!thread.sessionId && !thread.messages.length && !thread.running) continue
+    if (thread.projectId && !names.has(thread.projectId)) continue
+
+    const title = thread.title.toLocaleLowerCase()
+    if (!title.includes(normalized)) continue
+    const rank = !normalized || title === normalized ? 0 : title.startsWith(normalized) ? 1 : 2
+    const pinned = thread.pinned ?? pinnedIds?.has(thread.id) ?? false
+    results.push({ thread, rank, pinned })
+  }
+  results.sort((left, right) => left.rank - right.rank
+    || Number(right.pinned) - Number(left.pinned)
+    || right.thread.updatedAt - left.thread.updatedAt)
+  return (normalized ? results : results.slice(0, 12)).map(({ thread }) => ({
     id: thread.id,
     title: thread.title,
-    detail: thread.projectId ? names.get(thread.projectId) : undefined
+    detail: thread.projectId ? names.get(thread.projectId) : undefined,
+    ...(thread.archived ? { archived: true, canRestore: Boolean(thread.sessionId && !thread.running) } : {})
   }))
 }
 

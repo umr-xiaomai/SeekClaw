@@ -22,6 +22,13 @@ const onlyReasoningSlider = process.env.SEEKCLAW_VISUAL_ONLY_REASONING_SLIDER ==
 const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
 const onlyBrowser = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER === '1'
 const onlyWorkspaceSettings = process.env.SEEKCLAW_VISUAL_ONLY_WORKSPACE_SETTINGS === '1'
+const onlyProviderEditor = process.env.SEEKCLAW_VISUAL_ONLY_PROVIDER_EDITOR === '1'
+const onlyArchiveDelete = process.env.SEEKCLAW_VISUAL_ONLY_ARCHIVE_DELETE === '1'
+const onlyComposerStatus = process.env.SEEKCLAW_VISUAL_ONLY_COMPOSER_STATUS === '1'
+const onlyRecovery = process.env.SEEKCLAW_VISUAL_ONLY_RECOVERY === '1'
+const onlyHistory = process.env.SEEKCLAW_VISUAL_ONLY_HISTORY === '1'
+const onlyChildHistory = process.env.SEEKCLAW_VISUAL_ONLY_CHILD_HISTORY === '1'
+const onlyPermissions = process.env.SEEKCLAW_VISUAL_ONLY_PERMISSIONS === '1'
 const onlyProjectOpen = process.env.SEEKCLAW_VISUAL_ONLY_PROJECT_OPEN === '1'
 const onlySplitPane = process.env.SEEKCLAW_VISUAL_ONLY_SPLIT_PANE === '1'
 const onlySearch = process.env.SEEKCLAW_VISUAL_ONLY_SEARCH === '1'
@@ -154,6 +161,8 @@ if (process.versions.electron) {
 async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttempts, directory }) {
   const workspace = join(directory, projectName)
   await mkdir(workspace)
+  const secondWorkspace = join(directory, 'second-project')
+  if (onlyComposerStatus) await mkdir(secondWorkspace)
   const profile = join(directory, 'profile')
   const pickedWorkspace = join(onlyProjectOpen ? join(profile, 'repo') : directory, newProjectFolder)
   await mkdir(pickedWorkspace, { recursive: true })
@@ -169,6 +178,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     id: 'visual-session', title: onlyAcp ? acpLegacyTitle : sessionTitle,
     titleSource: onlyAcp ? 'input' : 'manual', workspace,
     ...(onlyAcp ? { llmRounds: 1 } : {}),
+    ...(onlyComposerStatus ? {
+      llmRounds: 25, executionSteps: 247, inputTokens: 2_444_274, totalInputTokens: 81_475_800,
+      cachedInputTokens: 79_031_526, outputTokens: 24_200, outputElapsedMs: 100_000,
+    } : {}),
     createdAt: date, updatedAt: date, modelRef: standardModel, reasoningLevel: 'high', hasStarted: true
   }
   const contextUsage = {
@@ -309,6 +322,40 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     [saved.id, { header: saved, messages: transcript, global: false }],
     [other.id, { header: other, messages: transcript, global: true }],
   ])
+  const historyImage = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHKsAAAAASUVORK5CYII='
+  const earlierPrompt = '较早的记录应保留在本轮之前'
+  let earlierPage = Promise.withResolvers()
+  const earlierReads = id => requests.filter(({ method, params }) =>
+    method === 'session.get' && params.id === id && params.history?.before).length
+  const retryPrompt = '分页后重试本条消息'
+  let retryAttempt = 0
+  let retryTail = []
+  const historyRows = (rows, start) => rows.map((row, index) => ({
+    ...row, transcriptIndex: index + start, historyMessageId: 'row-' + (index + start)
+  }))
+  const historyEarlier = historyRows([
+    { role: 'user', text: earlierPrompt },
+    { role: 'assistant', text: '已收到早先的记录。' }
+  ], 0)
+  const historyRecent = historyRows(transcript, historyEarlier.length)
+  historyRecent[0].images = [{ id: 'image1', name: '历史截图.png', mediaType: 'image/png',
+    data: '', sizeBytes: Buffer.from(historyImage, 'base64').length, historyImageIndex: 0 }]
+  Object.assign(historyRecent[3], { toolDiff: undefined, historyToolDiff: true, historyToolResult: true })
+  const childTask = { id: 'subtask', sessionId: 'child-history', parent: saved.id, sourceToolId: 'spawn',
+    role: 'coder', name: '代码检查', status: 'completed', sessionWorkspace: workspace, startedAt: date, output: '检查完成' }
+  if (onlyChildHistory) {
+    sessions.get(saved.id).messages = historyRows([transcript[0],
+      { role: 'assistant', text: '', toolCalls: [{ id: 'spawn', name: 'subagent',
+        detail: '{"action":"spawn","role":"coder","name":"代码检查"}', historyInputIndex: 0 }] },
+      { role: 'tool', text: JSON.stringify(childTask), toolCallId: 'spawn', toolName: 'subagent' },
+      { role: 'assistant', text: '### ' + reply }
+    ], 64)
+  }
+  const secondProjectSession = {
+    ...saved, id: 'second-project-session', title: '第二个项目的会话', workspace: secondWorkspace,
+    updatedAt: '2026-01-02T10:05:00.000Z'
+  }
+  if (onlyComposerStatus) sessions.set(secondProjectSession.id, { header: secondProjectSession, messages: transcript, global: false })
   const splitSession = {
     ...saved, id: 'split-pane-fixture', title: '文件预览与长会话验收',
     modelRef: splitPaneModel, reasoningLevel: 'ultra', updatedAt: '2026-01-04T20:00:00.000Z',
@@ -350,11 +397,32 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
   const archivedFixture = { ...other, id: 'archived-fixture', title: '示例归档任务', archived: true }
   const projectArchivedFixture = { ...saved, id: 'project-archived-fixture', title: '项目内归档记录', archived: true }
-  if (onlyWorkspaceSettings) {
+  const archiveGate = Promise.withResolvers()
+  const deletions = []
+  if (onlyArchiveDelete) {
+    for (let i = 1; i <= 14; i++) {
+      const global = i <= 11
+      const id = 'archive-' + i
+      const header = { ...(global ? archivedFixture : projectArchivedFixture), id, title: '归档记录 ' + i }
+      if (!global) header.worktree = { status: 'active', path: join(directory, 'managed', id) }
+      sessions.set(id, { header, messages: [], global })
+    }
+  }
+  if (onlyWorkspaceSettings || onlySearch) {
     sessions.set(archivedFixture.id, {
       header: archivedFixture, messages: [{ role: 'assistant', text: '### 已归档的对话内容' }], global: true,
     })
     sessions.set(projectArchivedFixture.id, { header: projectArchivedFixture, messages: [], global: false })
+  }
+  const rankedSearchTitles = ['预备检查', '预备检查 部署', '发布前预备检查']
+  if (onlySearch) {
+    for (const [index, title] of rankedSearchTitles.entries()) {
+      const id = `search-ranking-${index}`
+      sessions.set(id, {
+        header: { ...other, id, title, updatedAt: `2026-01-0${index + 1}T10:05:00.000Z` },
+        messages: [], global: true
+      })
+    }
   }
   const compactSession = {
     ...saved, id: 'compaction-fixture-session', title: '上下文压缩验收任务',
@@ -374,11 +442,33 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   let releaseSliderSave
   const sliderSaveError = 'Offline fixture rejected the reasoning level'
   const notifications = []
+  let modeSave
+  if (onlyPermissions) {
+    saved.approvalMode = 'manual'
+    other.approvalMode = 'guardrail'
+  }
   const reasoningAtTurnStart = []
   const recoveryRequestId = 701
+  let disconnectedTurn
+  let resumeConnection
+  let recoveredStatus = 'running'
+  let pendingQuestion
+  const resumedPrompt = '重连后确认再发这一条'
+  const steerPrompt = '先核对测试结果'
+  let steerReceipt
+  const recoveredText = '重连后取回的实时输出'
+  const concurrencyLimits = new Map()
+  if (onlyComposerStatus) concurrencyLimits.set(saved.id, 100)
   const result = data => ({ data: JSON.stringify(data) })
   const daemon = {
-    'project.list': [{ id: 'visual-project', name: projectName, path: workspace, createdAt: date, updatedAt: date }],
+    'protocol.info': {
+      capabilities: (onlyRecovery || onlyComposerStatus) ? ['turn-recovery', 'agent.steer-receipts'] : [],
+      methods: (onlyRecovery || onlyComposerStatus) ? ['subagent.concurrency.get', 'subagent.concurrency.set'] : []
+    },
+    'project.list': [
+      { id: 'visual-project', name: projectName, path: workspace, createdAt: date, updatedAt: date },
+      ...(onlyComposerStatus ? [{ id: 'second-project', name: '第二个项目', path: secondWorkspace, createdAt: date, updatedAt: date }] : [])
+    ],
     'workspace.get': { path: workspace, name: projectName, mode: 'ask' },
     'model.list': models,
     'config.status': { hasAnomaly: false },
@@ -391,7 +481,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     'provider.list': [],
     'mcp.list': [],
     'skill.list': [],
-    'schedule.list': [],
+    'schedule.list': onlyWorkspaceSettings ? [
+      { id: 'daily', name: '每日检查', enabled: true, cron: '0 9 * * *', prompt: '检查项目', createdAt: date, updatedAt: date },
+      { id: 'weekly', name: '每周汇总', enabled: false, cron: '0 9 * * 1', prompt: '生成周报', createdAt: date, updatedAt: date }
+    ] : [],
   }
   handle('app:info', () => ({
     version: fixtureVersion, platform: process.platform, supportsMica: false, runtimeMode: 'desktop',
@@ -406,11 +499,26 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
   handle('app:set-theme', theme => { nativeTheme.themeSource = theme; updateNativeColors() })
   handle('app:set-window-material', () => { })
-  handle('app:set-zoom-factor', () => { })
-  if (onlyReasoningSlider) handle('app:notify', (title, body) => { notifications.push({ title, body }) })
-  handle('daemon:connect', () => ({ connected: true, endpoint: 'offline:visual-fixture' }))
-  handle('daemon:request', async (method, params) => {
+  handle('app:set-zoom-factor', factor => {
+    if (onlyComposerStatus) window.webContents.setZoomFactor(factor)
+  })
+  if (onlyReasoningSlider || onlyPermissions) handle('app:notify', (title, body) => { notifications.push({ title, body }) })
+  handle('daemon:connect', async () => {
+    if (resumeConnection) await resumeConnection.promise
+    if (pendingQuestion) window.webContents.send('daemon:event', pendingQuestion)
+    return { connected: true, endpoint: 'offline:visual-fixture' }
+  })
+  handle('daemon:request', async (method, params, options) => {
     requests.push({ method, params })
+    if (method === 'subagent.concurrency.get' || method === 'subagent.concurrency.set') {
+      assert.ok(sessions.has(params.id))
+      if (method === 'subagent.concurrency.set') concurrencyLimits.set(params.id, params.limit)
+      const limit = concurrencyLimits.get(params.id) ?? null
+      return result({
+        sessionLimit: limit, defaultLimit: 3, maxLimit: 100, running: onlyComposerStatus && limit === 100 ? 100 : 0, starting: 0,
+        turnStarted: null, turnStartLimit: Math.max(10, limit ?? 3)
+      })
+    }
     if (onlyProjectOpen && method === 'project.upsert') {
       assert.equal(params.path, pickedWorkspace)
       return result({ ...params, createdAt: date, updatedAt: date })
@@ -419,6 +527,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const opens = requests.filter(request => request.method === 'workspace.open').length
       return result({ path: opens === 1 ? profile : dirname(pickedWorkspace), mode: 'ask' })
     }
+    if (onlyComposerStatus && method === 'workspace.open') return result({ path: params.path, mode: 'ask' })
     const pending = pendingModelWrite
     if (pending && (method === 'model.switch' && params.model === pending.model ||
       method === 'session.update' && params.modelRef === pending.model)) await pending.ready
@@ -454,7 +563,15 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       }
       return result(history)
     }
-    if (method === 'agent.mode.get') return { data: onlySplitPane ? 'full' : 'ask' }
+    if (onlyPermissions && method === 'agent.mode.switch') {
+      assert.equal(params.sessionId, saved.id)
+      assert.equal(params.workspace, workspace)
+      modeSave = Promise.withResolvers()
+      await modeSave.promise
+      saved.approvalMode = params.mode
+      return { data: params.mode }
+    }
+    if (method === 'agent.mode.get') return { data: onlySplitPane ? 'full' : sessions.get(params.sessionId)?.header.approvalMode ?? 'ask' }
     if (method === 'model.catalog') {
       return result(models.map(ref => ({
         ref, provider: 'fixture', id: modelId(ref), displayName: modelName(ref),
@@ -483,7 +600,37 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       })
     }
     if (method === 'session.list') {
-      return result([...sessions.values()].filter(session => session.global === Boolean(params?.global)).map(session => session.header))
+      return result([...sessions.values()].filter(session => session.global === Boolean(params?.global)
+        && (!onlyComposerStatus || session.global || session.header.workspace === params.workspace)).map(session => session.header))
+    }
+    if (onlyProviderEditor && method === 'provider.models.preview') {
+      if (requests.filter(request => request.method === method).length === 1)
+        throw new Error('Model list request failed for fixture (HTTP 401): invalid_api_key')
+      return result([{ id: 'fetched-model' }])
+    }
+    if (onlyProviderEditor && method === 'provider.upsert') {
+      daemon['provider.list'] = [{ ...params, name: params.id, active: true }]
+      return result(true)
+    }
+    if (onlyArchiveDelete && method === 'session.delete') {
+      const session = sessions.get(params.id)
+      assert.ok(session?.header.archived)
+      assert.equal(options?.timeoutMs, 300_000)
+      assert.deepEqual(params, { id: params.id, requireArchived: true, ...(session.global ? { global: true } : { workspace }) })
+      deletions.push(params.id)
+      if (deletions.length === 1) {
+        await archiveGate.promise
+        throw new Error('请先停止正在运行的子代理。')
+      }
+      sessions.delete(params.id)
+      return { data: params.id }
+    }
+    if (onlySearch && method === 'session.archive') {
+      const session = sessions.get(params.id)
+      assert.ok(session)
+      assert.equal(session.global ? params.global : params.workspace, session.global ? true : session.header.workspace)
+      session.header.archived = params.archived
+      return result(true)
     }
     if (method === 'worktree.create') {
       assert.equal(params.sessionId, saved.id)
@@ -493,6 +640,85 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.ok(session && !session.header.worktree)
       session.header.worktree = { status: 'active', path: join(directory, 'fixture-worktree') }
       return result(session.header.worktree)
+    }
+    if (onlyChildHistory && method === 'subagent.list') return result([childTask])
+    if (onlyChildHistory && method === 'subagent.status' && params.taskId) {
+      assert.equal(params.sessionId, saved.id)
+      assert.equal(params.taskId, childTask.id)
+      return result(childTask)
+    }
+    if (onlyChildHistory && method === 'session.get' && params.id === childTask.sessionId) {
+      assert.equal(params.history.limit, 64)
+      const { before, after } = params.history
+      if (before) {
+        assert.equal(before, 'child-before')
+        await earlierPage.promise
+      }
+      const rows = Array.from({ length: 10 }, (_, i) => [
+        { role: 'user', text: '检查文件 ' + (i + (before ? 1 : 11)) },
+        { role: 'assistant', text: '核对结果 ' + (i + (before ? 1 : 11)) }
+      ]).flat()
+      return result({ id: childTask.sessionId, parentSessionId: saved.id, workspace, createdAt: date, updatedAt: date,
+        messages: after ? [] : historyRows(rows, before ? 0 : 20),
+        history: { version: 'v1', before: before ? null : 'child-before', after: 'child-end', moreAfter: false, reset: false } })
+    }
+    if (onlyHistory && method === 'session.get' && params.id === other.id) {
+      const { before, after, limit, includeTimeline } = params.history
+      const end = before ? Number(before) : 194
+      const start = after ? end : before ? end - limit : 192
+      const prompt = i => ({ text: '历史问题 ' + (i + 1), timestamp: Date.parse(date) + i * 60000 })
+      const earlierTurns = includeTimeline && !before && !after
+        ? Array.from({ length: start / 2 }, (_, i) => ({ historyMessageId: 'row-' + (2 * i), ...prompt(i) }))
+        : undefined
+      const rows = Array.from({ length: (end - start) / 2 }, (_, i) => [
+        { role: 'user', ...prompt(start / 2 + i) },
+        { role: 'assistant', text: '历史回答 ' + (start / 2 + i + 1) + '\n\n详细信息'.repeat(i % 3) }
+      ]).flat()
+      if (before) await earlierPage.promise
+      return result({ ...other, messages: historyRows(rows, start),
+        history: { version: 'v1', before: start ? String(start) : null, after: String(end), reset: false, moreAfter: false, earlierTurns } })
+    }
+    if (onlyHistory && method === 'session.get' && params.id === saved.id) {
+      assert.equal(params.workspace, workspace)
+      assert.equal(params.history?.limit, 64)
+      const { before, after, version } = params.history
+      if (before || after) assert.equal(version, 'v1')
+      if (before) {
+        assert.equal(before, 'start')
+        await earlierPage.promise
+      }
+      const messages = before ? historyEarlier : after === 'end' ? retryTail : after ? [] : [...historyRecent, ...retryTail]
+      return result({ ...saved, messages, contextUsage,
+        history: { version: 'v1', before: before ? null : 'start',
+          after: before ? 'start' : retryTail.length ? 'end-retry' : 'end', reset: false, moreAfter: false } })
+    }
+    if (onlyHistory && method === 'chat') {
+      assert.equal(params.message, retryPrompt)
+      retryAttempt++
+      const text = retryAttempt === 1 ? '' : '重试已完成'
+      retryTail = historyRows([{ role: 'user', text: retryPrompt },
+        { role: 'assistant', text, ...(text ? {} : { errorMessage: '模拟模型限流', finishReason: 'error' }) }], 7)
+      if (!text) throw new Error('模拟模型限流')
+      return { id: 107, event: 'done', data: text }
+    }
+    if (onlyHistory && method === 'session.truncate') {
+      assert.equal(params.id, saved.id)
+      assert.equal(params.messageId, 'row-7')
+      assert.equal(params.keepCount, 7)
+      retryTail = []
+      return { data: '7' }
+    }
+    if (onlyHistory && method === 'session.history.detail') {
+      assert.equal(params.id, saved.id)
+      assert.equal(params.workspace, workspace)
+      if (params.kind === 'image') {
+        assert.equal(params.messageId, 'row-2')
+        assert.equal(params.index, 0)
+        return result({ data: historyImage })
+      }
+      assert.equal(params.messageId, 'row-5')
+      assert.equal(params.kind, 'diff')
+      return result({ diff })
     }
     if (method === 'session.get' || method === 'session.update') {
       const session = sessions.get(params.id)
@@ -548,11 +774,61 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       decision.resolve(params)
       return result({ accepted: true })
     }
+    if (onlyRecovery && method === 'agent.steer') {
+      assert.equal(params.clientTurnId, disconnectedTurn.id)
+      assert.equal(params.sessionId, saved.id)
+      if (params.statusOnly) {
+        assert.equal(params.steerId, steerReceipt.id)
+        assert.equal(params.message, undefined)
+        return { data: 'accepted' }
+      }
+      assert.equal(params.message, steerPrompt)
+      assert.ok(!steerReceipt)
+      steerReceipt = { id: params.steerId, ...Promise.withResolvers() }
+      sessions.get(saved.id).messages.push({ role: 'user', text: steerPrompt })
+      return steerReceipt.promise
+    }
+    if (onlyRecovery && method === 'agent.answer') {
+      assert.deepEqual(params, { questionId: 'question-1', answer: '继续检查' })
+      assert.ok(pendingQuestion)
+      window.webContents.send('daemon:event', {
+        ...pendingQuestion, event: 'question_resolved', data: JSON.stringify({ questionId: 'question-1' })
+      })
+      pendingQuestion = undefined
+      return { data: 'accepted' }
+    }
+    if (onlyRecovery && (method === 'agent.turnStatus' || method === 'agent.cancel')) {
+      assert.equal(params.sessionId, saved.id)
+      assert.equal(params.workspace, workspace)
+      assert.equal(params.clientTurnId, disconnectedTurn.id)
+      if (method === 'agent.cancel') {
+        recoveredStatus = 'cancelled'
+        sessions.get(saved.id).messages.push({ role: 'assistant', text: '已停止原任务' })
+        return result({ cancelled: true })
+      }
+      return result({ status: recoveredStatus, revision: 1, step: 1,
+        ...(params.revision === 1 ? {} : { text: recoveredText, phase: '正在执行' }) })
+    }
     if (method === 'agent.cancel') {
       assert.deepEqual(params, { requestId: recoveryRequestId })
       return result({ cancelled: true })
     }
     if (method === 'chat') {
+      if (onlyRecovery) {
+        assert.equal(params.sessionId, saved.id)
+        assert.equal(params.keepRunning, true)
+        assert.match(params.clientTurnId, /^[a-f0-9-]{36}$/)
+        const session = sessions.get(saved.id)
+        session.messages.push({ role: 'user', text: params.message })
+        if (!disconnectedTurn) {
+          disconnectedTurn = { id: params.clientTurnId, ...Promise.withResolvers() }
+          return disconnectedTurn.promise
+        }
+        assert.notEqual(params.clientTurnId, disconnectedTurn.id)
+        assert.equal(params.message, resumedPrompt)
+        session.messages.push({ role: 'assistant', text: '已接收待发消息' })
+        return { id: 702, event: 'done', data: '已接收待发消息' }
+      }
       if (params.expectedBackend === 'acp') {
         assert.equal(acpStatus.enabled, true)
         const crash = params.message === 'ACP crash draft'
@@ -663,8 +939,27 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     unexpected.push(method)
     throw new Error(`Unstubbed visual fixture method ${method}`)
   })
-  handle('project:git-overview', () => ({ isRepository: true, root: workspace, branch: 'main', status: [' M src/desktop.ts'], diff }))
-  handle('project:git-branches', () => [{ name: 'main', isCurrent: true, isRemote: false }])
+  const longFixtureBranch = 'feature/long-branch-name-for-composer-in-split-view'
+  const fixtureBranch = onlySplitPane ? longFixtureBranch : 'main'
+  const gitBranchRequests = []
+  const gitOverviewRequests = []
+  let activeFixtureBranch = fixtureBranch
+  let holdSecondBranch
+  handle('project:git-branch', path => {
+    gitBranchRequests.push(path)
+    return path === secondWorkspace ? holdSecondBranch?.promise ?? 'second-project-branch' : activeFixtureBranch
+  })
+  handle('project:git-overview', path => {
+    gitOverviewRequests.push(path)
+    return { isRepository: true, root: path, branch: activeFixtureBranch, status: [' M src/desktop.ts'], diff }
+  })
+  handle('project:git-branches', () => [...new Set([activeFixtureBranch, longFixtureBranch])]
+    .map(name => ({ name, current: name === activeFixtureBranch, isRemote: false })))
+  handle('project:checkout-branch', (path, branch) => {
+    assert.equal(path, workspace)
+    activeFixtureBranch = branch
+    return { success: true, branch }
+  })
   const windowCloseRequests = []
   for (const channel of ['app:close', 'app:exit']) {
     handle(channel, () => { windowCloseRequests.push(channel) })
@@ -1082,9 +1377,26 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await click('.customization-tabs [role="tab"]', '技能')
     await until(() => visible('.customization-workbench input[aria-label="搜索技能"]'), 'embedded skills tab keeps its search')
     await click(page, '计划任务')
-    const newSchedule = '.scheduled-embedded-controls button:not(:disabled)'
+    const newSchedule = '.scheduled-embedded-controls .secondary-button:not(:disabled)'
     const draft = '.scheduled-tasks-workbench input[placeholder="例如：每日代码检查"]'
     await until(() => visible(newSchedule), 'schedule list is ready')
+    if (onlyWorkspaceSettings) {
+      const filter = '.scheduled-embedded-controls .custom-select-trigger[aria-label="按状态筛选计划任务"]'
+      const menu = '.custom-select-menu[role="listbox"][aria-label="按状态筛选计划任务"]'
+      const titles = () => evaluate(() => [...document.querySelectorAll('.scheduled-task-title strong')].map(el => el.title))
+      await until(() => findText(filter, '全部任务（2）'), 'schedule filter shows the total')
+      await click(filter)
+      await until(() => visible(menu), 'shared schedule status menu')
+      await screenshot('scheduled-status-filter')
+      await click(`${menu} [role="option"]`, '已暂停（1）')
+      await until(() => findText(filter, '已暂停（1）'), 'paused filter selected')
+      assert.deepEqual(await titles(), ['每周汇总'])
+      await pressKey('ArrowUp', 'ArrowUp', 38)
+      await pressKey('ArrowUp', 'ArrowUp', 38)
+      await pressKey('Enter', 'Enter', 13)
+      await until(() => findText(filter, '运行中（1）'), 'keyboard selects the active filter')
+      assert.deepEqual(await titles(), ['每日检查'])
+    }
     await click(newSchedule, '新建任务')
     await click(draft)
     await cdp('Input.insertText', { text: '离线计划草稿' })
@@ -1106,6 +1418,109 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await click(selectors.closeSettings)
     await until(() => visible('.conversation-content h3'), 'settings returns to the conversation')
     console.log('PASS: Settings footer, workspace submenu, shared navigation, and preserved drafts and filters')
+  }
+
+  async function providerEditorScenario() {
+    await until(() => findText('.conversation-content h3', reply), 'startup conversation ready')
+    await click(selectors.settings)
+    await click('.settings-nav-item', '模型与提供商')
+    await until(() => visible('.provider-switch-list'), 'provider settings')
+    await click('.settings-section-heading button', '模型提供商')
+    const editor = '.provider-editor-dialog'
+    const input = '.model-add-input'
+    const save = '.provider-editor-footer [type="submit"]'
+    const hint = '#provider-models-tip[role="status"]'
+    const saves = () => requests.filter(request => request.method === 'provider.upsert')
+    const checkHint = async () => {
+      await until(() => findText(hint, '请至少添加一个模型后再保存。'), 'inline model hint')
+      assert.ok(await focusIs(input))
+      assert.equal(await visible('.global-toast.error, .provider-editor-error'), false)
+    }
+    await until(() => focusIs('.provider-connection input[placeholder="openai"]'), 'provider ID focused')
+    await cdp('Input.insertText', { text: 'fixture' })
+    await click('.provider-connection input[placeholder="https://api.openai.com/v1"]')
+    await cdp('Input.insertText', { text: 'https://fixture.invalid/v1' })
+    await click(save)
+    await checkHint()
+    assert.equal(saves().length, 0)
+    await screenshot('provider-empty-hint')
+    await cdp('Input.insertText', { text: 'manual-model' })
+    await click('.add-model-btn')
+    assert.equal(await visible(hint), false)
+    await click(save)
+    await until(async () => !await visible(editor), 'manual model saved')
+    assert.deepEqual(saves().map(request => request.params.models), [['manual-model']])
+
+    const edit = '.provider-card-actions [title="编辑提供商与模型"]'
+    await until(() => visible(edit), 'provider ready to edit')
+    await click(edit)
+    await until(() => visible('.model-table-row'), 'existing model loaded')
+    await click('.model-table-row [title="删除模型"]')
+    await click('.fetch-models-btn')
+    await until(() => visible('.provider-fetch-error'), 'preview failure visible')
+    await pressKey('Enter', 'Enter', 13, 2)
+    await checkHint()
+    assert.equal(saves().length, 1)
+    assert.match(await evaluate(() => document.querySelector('.provider-fetch-error').textContent), /401/)
+    await screenshot('provider-hint-with-fetch-error')
+    await click('.fetch-models-btn')
+    await until(() => findText('.model-row-id', 'fetched-model'), 'preview supplied a model')
+    assert.equal(await visible(hint + ', .provider-fetch-error'), false)
+    await pressKey('Enter', 'Enter', 13, 2)
+    await until(async () => !await visible(editor), 'fetched model saved')
+    assert.deepEqual(saves().map(request => request.params.models), [['manual-model'], ['fetched-model']])
+    console.log('PASS: empty model list hint, preview errors, manual and fetched provider saves')
+  }
+
+  async function archiveDeleteScenario() {
+    await until(() => findText('.conversation-content h3', reply), 'startup conversation ready')
+    await click(selectors.settings)
+    await click('#settings-workspace-pages .settings-nav-item', '归档任务')
+    const clear = '.archived-embedded-controls .archived-delete-all-btn'
+    const confirm = '.confirmation-dialog .confirm-danger'
+    const rows = () => evaluate(() => document.querySelectorAll('.archive-task-row').length)
+    const closed = () => until(async () => !await visible('.confirmation-dialog'), 'confirmation dismissed')
+    const checkWarning = async label => {
+      await until(() => findText(confirm, label), 'force deletion confirmation')
+      assert.match(await evaluate(() => document.querySelector('.confirmation-dialog').textContent), /工作树.*未提交.*快照.*无法撤销/)
+      assert.equal(await evaluate(() => document.querySelectorAll('.confirmation-dialog input, .confirmation-dialog [role="checkbox"]').length), 0)
+    }
+    await until(async () => await rows() === 14, 'global and project archives loaded')
+    await click(clear)
+    await checkWarning('全部强制删除')
+    await screenshot('archive-confirm')
+    await click('.confirmation-dialog button', '取消')
+    await closed()
+    assert.equal(deletions.length, 0)
+    assert.equal(await rows(), 14)
+    await click(clear)
+    await until(() => visible(confirm), 'second delete confirmation')
+    await click(confirm, '全部强制删除')
+    await closed()
+    await until(() => deletions.length === 1, 'confirmed deletion reached the daemon')
+    await screenshot('archive-pending')
+    const disabled = await evaluate(s => document.querySelector(s).disabled, clear)
+    archiveGate.resolve()
+    await until(async () => await rows() === 1, 'remaining archives deleted after one error')
+    assert.ok(disabled, 'pending batch cannot be started again')
+    assert.equal(deletions.length, 14)
+    assert.equal(new Set(deletions).size, 14)
+    assert.ok(await findText('.archive-task-main strong', sessions.get(deletions[0]).header.title))
+    await until(() => evaluate(() => document.querySelector('.archived-main [role="alert"]')?.textContent
+      .includes('请先停止正在运行的子代理。')), 'failed archive remains with the reason')
+    await screenshot('archive-partial')
+    await click('.archive-row-delete')
+    await checkWarning('强制删除')
+    await screenshot('archive-single-confirm')
+    await click(confirm, '强制删除')
+    await closed()
+    await until(() => findText('.archived-empty strong', '还没有已归档任务'), 'all archived tasks deleted')
+    assert.deepEqual(deletions.slice(14), [deletions[0]])
+    assert.deepEqual([...sessions.keys()], [saved.id, other.id])
+    assert.ok(await evaluate(s => document.querySelector(s).disabled, clear))
+    assert.equal(await visible('.archived-main [role="alert"]'), false)
+    await screenshot('archive-empty')
+    console.log('PASS: archive cancellation, mixed scopes, partial failure and retry')
   }
 
   async function narrowArchivedSettingsScenario() {
@@ -1619,6 +2034,42 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       'Search should be a centered modal with viewport clearance: ' + JSON.stringify(surface))
     assert.ok(alpha >= 0.05 && alpha <= 0.5, `Search should use a dimming backdrop (alpha ${alpha})`)
     await until(async () => (await results()).includes(sessionTitle) && (await results()).includes(other.title), 'recent tasks include project and global sessions')
+    if (onlySearch) {
+      const filter = id => `[data-search-filter="${id}"]`
+      const setQuery = async text => {
+        await evaluate(s => document.querySelector(s).focus(), searchInput)
+        await pressKey('a', 'KeyA', 65, process.platform === 'darwin' ? 4 : 2)
+        await cdp('Input.insertText', { text })
+      }
+      await setQuery(rankedSearchTitles[0])
+      await until(async () => JSON.stringify(await results()) === JSON.stringify(rankedSearchTitles), 'exact matches precede prefixes and substrings')
+      await setQuery('归档')
+      await until(async () => (await results()).length === 0, 'default results exclude archived tasks')
+      await click(filter('archived'))
+      await until(async () => (await results()).length === 2, 'archive filter includes global and project tasks')
+      await screenshot('19-archived-search-results')
+      await layout('archived search', [filter('archived'), '[data-search-restore]'])
+      await click(filter('all'))
+      await until(() => visible(`${filter('all')}[aria-pressed="true"]`), 'the all filter is selected')
+      assert.equal((await results()).length, 2)
+      await click(filter('archived'))
+      await click(`${result}[title="${archivedFixture.title}"]`)
+      await until(async () => await closed() && await findText('.conversation-content h3', '已归档的对话内容'), 'archived task opens its preserved conversation')
+      assert.ok(await findText('.composer-caption', '此任务已归档，恢复后可继续。'))
+      await openSearch()
+      await setQuery('归档')
+      await click(filter('archived'))
+      const restore = `[data-search-restore][aria-label="恢复任务 ${archivedFixture.title}"]`
+      await until(() => visible(restore), 'archived result offers a restore action')
+      await click(restore)
+      await until(async () => (await results()).length === 1, 'restored task leaves the archive results')
+      assert.deepEqual(requests.filter(({ method }) => method === 'session.archive').map(({ params }) => params),
+        [{ id: archivedFixture.id, global: true, archived: false }])
+      await click(filter('active'))
+      await until(async () => (await results()).includes(archivedFixture.title), 'restored task appears in active results')
+      await click(clear)
+      await until(() => focusIs(searchInput), 'search input regains focus for the next query')
+    }
     await cdp('Input.insertText', { text: '整理发布说明' })
     await until(async () => JSON.stringify(await results()) === JSON.stringify([other.title]), 'global search filters session titles')
     await pressEnter()
@@ -2063,6 +2514,511 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('PASS: project and global sidebar task spinners, collapsed project summaries, and ordinary generation')
   }
 
+  async function scrollToOlderPage(selector, id) {
+    await until(() => evaluate(s => document.querySelector(s).scrollTop > 30, selector), 'initial scroll to latest messages')
+    assert.equal(earlierReads(id), 0, 'opening a conversation only reads the recent page')
+    assert.equal(await visible('.history-earlier, .child-load-older'), false)
+    const point = await evaluate(s => {
+      const area = document.querySelector(s)
+      const { left, top, width, height } = area.getBoundingClientRect()
+      area.scrollTop = Math.min(90, area.scrollTop / 2)
+      return { x: left + width / 2, y: top + height / 2 }
+    }, selector)
+    await until(() => earlierReads(id) === 1, 'scrolling near the top starts a history request')
+    assert.ok(await evaluate(s => document.querySelector(s).scrollTop > 0, selector), 'starts loading before reaching the edge')
+    for (let i = 0; i < 2; i++) {
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: -500 })
+      await until(() => evaluate(s => document.querySelector(s).scrollTop === 0, selector), 'continue scrolling during the request')
+    }
+    assert.equal(earlierReads(id), 1, 'repeated upward input shares the in-flight request')
+  }
+
+  async function childHistoryScenario() {
+    const scroller = '.subagent-detail-scroll'
+    const message = scroller + ' p'
+    await click('.conversation-process summary')
+    await until(() => visible('.execution-group-header'), 'the long delegation remains grouped')
+    if (!await visible('.execution-open-session')) await click('.execution-group-header')
+    await until(() => visible('.execution-open-session'), 'the task was linked to its subagent')
+    await click('.execution-open-session')
+    await until(() => findText(message, '核对结果 20'), 'latest child page')
+    assert.equal(await findText(message, '核对结果 1'), false)
+    await scrollToOlderPage(scroller, childTask.sessionId)
+    const offset = () => evaluate(s => Array.from(document.querySelectorAll(s))
+      .find(el => el.textContent.trim() === '核对结果 11')?.getBoundingClientRect().top, message)
+    await screenshot('child-history-recent')
+    const initial = await offset()
+    earlierPage.resolve()
+    await until(() => findText(message, '核对结果 1'), 'loaded older child page')
+    await until(async () => Math.abs(await offset() - initial) < 6, 'child history keeps original scroll anchor')
+    assert.equal(earlierReads(childTask.sessionId), 1)
+    await screenshot('child-history-earlier')
+    console.log('PASS: long delegation, opening a child conversation, loading earlier history and preserving the scroll anchor')
+  }
+
+  async function permissionsScenario() {
+    const trigger = '.composer-approval-pill'
+    const draft = '权限切换失败后保留的草稿'
+    await until(() => visible(trigger + '.mode-manual'), 'the saved mode is active')
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: draft })
+    await click(trigger)
+    await until(() => visible('.item-readonly'), 'the read-only choice is available')
+    await screenshot('permissions-menu')
+    await click('.item-readonly')
+    await until(() => modeSave, 'the session mode save is pending')
+    assert.ok(await evaluate(s => document.querySelector(s)?.disabled, selectors.send))
+    await click(selectors.composer)
+    await pressKey('Enter', 'Enter', 13)
+    modeSave.reject(new Error('Failed to save the session mode'))
+    await until(() => notifications.some(notification => notification.title === '保存会话权限失败'), 'failure is visible')
+    assert.equal(await evaluate(s => document.querySelector(s)?.value, selectors.composer), draft)
+    assert.equal(requests.filter(request => request.method === 'chat').length, 0)
+    assert.ok(await visible(trigger + '.mode-manual'))
+    modeSave = undefined
+    await click(trigger)
+    await until(() => visible('.item-readonly'), 'retry the permission change')
+    await click('.item-readonly')
+    await until(() => modeSave, 'the new request is pending')
+    modeSave.resolve()
+    await until(() => visible(trigger + '.mode-readonly'), 'current session changes to read-only')
+    await click('.thread-row', other.title)
+    await until(() => visible(trigger + '.mode-guardrail'), 'the other session retains its own permissions')
+    await click('.thread-row', saved.title)
+    await until(() => visible(trigger + '.mode-readonly'), 'return to the original session')
+    assert.equal(await evaluate(s => document.querySelector(s)?.value, selectors.composer), draft)
+    await screenshot('permissions-switched')
+    console.log('PASS: session permission changes, failed save blocks sending, draft retained, switch restores mode')
+  }
+
+  async function pagedHistoryScenario() {
+    const image = '.image-attachment[aria-label="预览 历史截图.png"]'
+    const details = () => requests.filter(request => request.method === 'session.history.detail').map(item => item.params.kind)
+    const offset = () => evaluate(s => document.querySelector(s).getBoundingClientRect().top, image)
+    window.setContentSize(1360, 680)
+    await scrollToOlderPage('.conversation-scroll', saved.id)
+    await until(() => evaluate(s => document.querySelector(s + ' img')?.naturalWidth === 1, image), 'visible history image loads')
+    assert.deepEqual(details(), ['image'])
+    assert.equal(await findText('.conversation-content p', '已收到早先的记录。'), false)
+    await screenshot('history-recent')
+    const originalOffset = await offset()
+    earlierPage.resolve()
+    await until(() => findText('.conversation-content p', '已收到早先的记录。'), 'prepended the older turn')
+    await until(async () => Math.abs(await offset() - originalOffset) < 6, 'kept the reading position after prepending')
+    assert.equal(earlierReads(saved.id), 1)
+    assert.equal(await evaluate(() => document.querySelectorAll('.conversation-content h3').length), 1)
+    await click(image)
+    await until(() => visible('.image-preview-panel'), 'history image opens in the preview')
+    assert.deepEqual(details(), ['image'])
+    await click('.image-preview-panel .workspace-side-panel-dismiss')
+    await until(async () => !await visible('.image-preview-panel'), 'history image preview closes')
+    await evaluate(() => document.querySelector('.turn-diff-card').scrollIntoView({ block: 'center' }))
+    await click('.turn-diff-card')
+    await until(() => evaluate(() => {
+      const preview = document.querySelector('[aria-label="文件变更"]')?.textContent
+      return preview?.includes('src/desktop.ts') && preview.includes('allowCollapse = true')
+    }), 'deferred diff opens on demand')
+    assert.deepEqual(details(), ['image', 'diff'])
+    await screenshot('history-diff')
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText('.conversation-content h3', reply), 'recent page reloaded')
+    assert.equal(await findText('.conversation-content p', '已收到早先的记录。'), false)
+    assert.equal(earlierReads(saved.id), 1, 'reload starts on the latest page')
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: retryPrompt })
+    await click(selectors.send)
+    await until(() => findText('.model-error-body', '模拟模型限流'), 'the failed turn has been synchronized')
+    const retry = '.assistant-footer button[aria-label="重新生成"]'
+    await evaluate(s => document.querySelectorAll(s)[1]?.scrollIntoView({ block: 'center' }), retry)
+    await evaluate(s => document.querySelectorAll(s)[1]?.click(), retry)
+    await until(() => findText('.conversation-content p', '重试已完成'), 'regenerated from the persisted failure')
+    assert.equal(requests.filter(item => item.method === 'session.truncate').length, 1)
+    assert.equal(retryAttempt, 2)
+    assert.ok(await findText('.conversation-content h3', reply))
+    await screenshot('history-retry')
+    console.log('PASS: paged history, scroll anchor, visible image load, preview cache, deferred diff and retry')
+
+    await click('.thread-row', other.title)
+    const viewport = '.conversation-scroll'
+    await until(() => findText(viewport + ' p', '历史回答 97'), 'short last page')
+    assert.ok(await evaluate(s => {
+      const area = document.querySelector(s)
+      return area.scrollHeight === area.clientHeight
+    }, viewport), 'the last page fits without a scrollbar')
+    assert.equal(earlierReads(other.id), 0)
+    const markers = () => evaluate(() => [...document.querySelectorAll('.timeline-node-btn')]
+      .map(el => [el.dataset.kind, el.dataset.turnId, el.getAttribute('aria-label')]))
+    const originalMarkers = await markers()
+    assert.deepEqual(originalMarkers.map(([kind]) => kind), [...Array(9).fill('group'), ...Array(7).fill('turn')])
+    const capsule = '.timeline-node-btn[data-kind="group"]'
+    const row = '.timeline-popover-row'
+    const showFirstGroup = async () => {
+      await movePointer(capsule)
+      await until(() => visible(row), 'first timeline group opens without loading earlier messages')
+      assert.deepEqual(await evaluate(s => [...document.querySelectorAll(s)].map(el => el.title), row),
+        Array.from({ length: 10 }, (_, i) => '历史问题 ' + (i + 1)))
+    }
+    await showFirstGroup()
+    await screenshot('history-timeline-preview')
+    assert.equal(earlierReads(other.id), 0, 'hovering a timeline group does not load the transcript')
+    await movePointer(viewport)
+    await until(async () => !await visible(row), 'preview closes when leaving the marker')
+    const point = await controlPoint(viewport, null, false)
+    const wheelUp = () => cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: -10000 })
+    await wheelUp()
+    await until(() => earlierReads(other.id) === 1 && findText(viewport + ' p', '历史回答 65'), 'upward wheel on a short page')
+    for (const [turn, count] of [[65, 2], [33, 3]]) {
+      earlierPage = Promise.withResolvers()
+      await wheelUp()
+      await until(() => earlierReads(other.id) === count, 'load the preceding page once')
+      const offset = () => evaluate((s, text) => [...document.querySelectorAll(s + ' p')]
+        .find(p => p.textContent === text)?.getBoundingClientRect().top, viewport, '历史回答 ' + turn)
+      await until(async () => Number.isFinite(await offset()), 'top turn is mounted')
+      const before = await offset()
+      earlierPage.resolve()
+      await until(() => evaluate(s => {
+        const area = document.querySelector(s)
+        return area.classList.contains('virtualized') && area.scrollTop > 1000 && !area.querySelector('[aria-busy="true"]')
+      }, viewport), 'virtual window settles on the previous top turn')
+      await screenshot('history-virtual-' + turn)
+      const after = await offset()
+      assert.ok(Math.abs(after - before) < 6, 'turn ' + turn + ' moved from ' + before + ' to ' + after)
+    }
+    await wheelUp()
+    await until(() => findText(viewport + ' p', '历史回答 1'), 'oldest turn is reachable')
+    await wheelUp()
+    await screenshot('history-start')
+    assert.equal(earlierReads(other.id), 3, 'no further requests at the beginning of the transcript')
+    assert.deepEqual(await markers(), originalMarkers, 'prepending pages preserves all marker IDs and numbering')
+    const following = () => evaluate(s => {
+      const area = document.querySelector(s)
+      return area.classList.contains('following') && area.scrollHeight - area.scrollTop - area.clientHeight < 2
+    }, viewport)
+    await click('.conversation-jump-latest')
+    await until(async () => await following() && await findText(viewport + ' p', '历史回答 97'), 'jump back to the latest turn')
+    console.log('PASS: upward wheel on short, paginated and virtualized conversations')
+
+    await click('.thread-row', saved.title)
+    await until(async () => await following() && await findText(viewport + ' p', '重试已完成'), 'return to a paginated conversation')
+    earlierPage = Promise.withResolvers()
+    const reads = earlierReads(saved.id)
+    await wheelUp()
+    await until(() => earlierReads(saved.id) > reads, 'request history before switching conversations')
+    await click('.thread-row', other.title)
+    await until(async () => await following() && await findText(viewport + ' p', '历史回答 97'), 'second conversation is at its end')
+    earlierPage.resolve()
+    await screenshot('history-switched')
+    assert.ok(await following(), 'a late response does not change the new conversation scroll position')
+    assert.equal(await findText(viewport + ' p', '已收到早先的记录。'), false)
+    console.log('PASS: switching conversations during a history request preserves the new viewport')
+
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText('.thread-row', other.title), 'timeline conversation available after reload')
+    if (!await findText(viewport + ' p', '历史回答 97')) await click('.thread-row', other.title)
+    await until(() => findText(viewport + ' p', '历史回答 97'), 'timeline conversation reopened')
+    const previousReads = earlierReads(other.id)
+    assert.deepEqual(await markers(), originalMarkers)
+    await showFirstGroup()
+    const target = row + '[title="历史问题 4"]'
+    const targetId = await evaluate(s => document.querySelector(s).dataset.turnId, target)
+    await movePointer(target)
+    await click(target)
+    await until(() => evaluate((s, id) => {
+      const area = document.querySelector(s)
+      const message = document.getElementById('message-' + id)
+      return message?.textContent.includes('历史问题 4') &&
+        Math.abs(message.getBoundingClientRect().top - area.getBoundingClientRect().top) < 6
+    }, viewport, targetId), 'selecting an unloaded preview reaches the exact user message')
+    await screenshot('history-timeline-jump')
+    assert.equal(earlierReads(other.id) - previousReads, 3)
+    assert.deepEqual(await markers(), originalMarkers)
+    assert.ok(await visible(capsule + ':first-child[aria-current="location"]'))
+    console.log('PASS: timeline previews are available on open, stay stable and navigate across history pages')
+  }
+
+  async function recoveryScenario() {
+    const trigger = '.subagent-concurrency-trigger'
+    const panel = '.subagent-concurrency-panel'
+    const toggle = 'input[aria-label="断线后继续执行"]'
+    const text = '离线草稿不会被自动发送'
+    await until(() => findText(trigger + ' span', '0/3'), 'active session concurrency')
+    await click(trigger)
+    const limit = `${panel} input[type="number"]`
+    const value = () => evaluate(s => document.querySelector(s)?.valueAsNumber, limit)
+    const edit = async text => {
+      await click(limit)
+      await pressKey('a', 'KeyA', 65, process.platform === 'darwin' ? 4 : 2)
+      await cdp('Input.insertText', { text })
+    }
+    await until(() => focusIs(limit), 'concurrency popover focuses the number field')
+    assert.equal(await value(), 3)
+    await screenshot('recovery-concurrency-default')
+    await cdp('Input.insertText', { text: '17' })
+    assert.equal(await value(), 17, 'typing replaces the selected default')
+    await pressEscape()
+    assert.equal(await value(), 3, 'Escape cancels an unsaved edit')
+    for (const invalid of ['0', '101', '1.5']) {
+      await edit(invalid)
+      await pressKey('Enter', 'Enter', 13)
+      await until(() => visible(`${panel} [role="alert"]`), 'invalid limit rejected')
+      assert.equal(concurrencyLimits.has(saved.id), false)
+      await pressEscape()
+      await until(async () => await visible(panel) && await value() === 3, 'Escape discards an invalid edit')
+    }
+    await edit('1')
+    await cdp('Input.insertText', { text: '00' })
+    assert.equal(concurrencyLimits.has(saved.id), false, 'editing a multi-digit limit sends no intermediate values')
+    await pressKey('Enter', 'Enter', 13)
+    await until(() => findText(trigger + ' span', '0/100'), '100 applies to the active session')
+    assert.equal(concurrencyLimits.get(saved.id), 100)
+    assert.ok(await visible(`${panel} [aria-label="增加并发上限"]:disabled`))
+    await screenshot('recovery-concurrency')
+    await click(`${panel} [aria-label="减少并发上限"]`)
+    await until(() => findText(trigger + ' span', '0/99'), 'decrement takes effect immediately')
+    await edit('1')
+    await pressKey('Tab', 'Tab', 9)
+    await until(() => findText(trigger + ' span', '0/1'), 'blur commits the minimum')
+    assert.ok(await visible(`${panel} [aria-label="减少并发上限"]:disabled`))
+    await click(`${panel} [aria-label="增加并发上限"]`)
+    await until(() => findText(trigger + ' span', '0/2'), 'increment takes effect immediately')
+    await pressEscape()
+    await until(async () => !await visible(panel), 'Escape closes the concurrency panel')
+    await click(selectors.settings)
+    await click('.settings-nav-item', '常规')
+    await until(() => evaluate(s => Boolean(document.querySelector(s)), toggle), 'turn recovery setting')
+    assert.equal(await evaluate(s => document.querySelector(s).checked, toggle), false)
+    await evaluate(s => document.querySelector(s).click(), toggle)
+    await screenshot('recovery-settings')
+    await click(selectors.closeSettings)
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text })
+    await until(() => evaluate((s, value) => document.querySelector(s)?.value === value,
+      selectors.composer, text), 'draft in composer')
+    await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText(trigger + ' span', '0/2'), 'reloaded session concurrency')
+    await until(() => evaluate((s, value) => document.querySelector(s)?.value === value,
+      selectors.composer, text), 'draft restored after renderer restart')
+    assert.equal(await evaluate(() => localStorage.getItem('seekclaw-keep-running')), 'true')
+    assert.equal(requests.filter(item => item.method === 'chat').length, 0)
+    await screenshot('recovery-draft')
+    await click(trigger)
+    await until(async () => await focusIs(limit) && await value() === 2, 'reloaded limit remains selected')
+    await click(`${panel} [aria-label="恢复默认"]`)
+    await until(() => findText(trigger + ' span', '0/3'), 'restoring the default updates the status row')
+    assert.equal(concurrencyLimits.get(saved.id), null)
+    assert.equal(await value(), 3)
+    await pressEscape()
+    const chats = () => requests.filter(request => request.method === 'chat').map(request => request.params.message)
+    await click(selectors.send)
+    await until(() => disconnectedTurn, 'native chat accepted')
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: steerPrompt })
+    await click('button[aria-label="排队发送消息"]')
+    await click('.pending-message-action', '引导')
+    await until(() => steerReceipt, 'the runtime accepted the guidance before losing the acknowledgement')
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: resumedPrompt })
+    await click('button[aria-label="排队发送消息"]')
+    await until(() => findText('.pending-message-text', resumedPrompt), 'one queued chat before disconnection')
+    resumeConnection = Promise.withResolvers()
+    contents.send('daemon:state', { connected: false, endpoint: 'offline:visual-fixture' })
+    steerReceipt.reject(new Error('Daemon connection closed'))
+    disconnectedTurn.reject(new Error('Daemon connection closed'))
+    await until(() => findText('.turn-recovery', '运行时已断开'), 'offline state stays in chat')
+    const offlineDraft = '等待重连期间的修改'
+    await click(selectors.composer)
+    await cdp('Input.insertText', { text: offlineDraft })
+    await screenshot('recovery-offline')
+    resumeConnection.resolve()
+    await until(() => findText('.conversation-content p', recoveredText), 'reconnected to the same running turn')
+    await until(async () => !await findText('.pending-message-text', steerPrompt), 'acknowledged guidance is not sent again')
+    assert.deepEqual(requests.filter(item => item.method === 'agent.steer').map(item => Boolean(item.params.statusOnly)), [false, true])
+    assert.deepEqual(chats(), [text])
+    await screenshot('recovery-reconnected')
+    window.setMinimumSize(390, 620)
+    window.setContentSize(390, 700)
+    await until(() => evaluate(() => window.innerWidth === 390), 'narrow reconnect view')
+    if (await visible(selectors.sidebar)) {
+      await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
+      await until(async () => !await visible(selectors.sidebar), 'close the overlay sidebar')
+    }
+    await layout('narrow recovery', [selectors.composer, 'button[aria-label="停止生成"]', 'button[aria-label="排队发送消息"]'])
+    await screenshot('recovery-narrow')
+    window.setContentSize(1360, 880)
+    await until(() => evaluate(() => window.innerWidth === 1360), 'wide reconnect view')
+    await click('button[aria-label="停止生成"]')
+    const resume = 'button[aria-label="继续发送队列"]'
+    await until(() => visible(resume), 'cancelled turn leaves the queue on hold')
+    assert.ok(await findText('.conversation-content p', '已停止原任务'))
+    assert.equal(await findText('.conversation-content p', recoveredText), false)
+    assert.deepEqual(chats(), [text])
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => visible(resume), 'queue survives restart and stays paused')
+    assert.deepEqual(chats(), [text])
+    await click(resume)
+    await until(() => findText('.conversation-content p', '已接收待发消息'), 'explicitly resumed the held queue')
+    assert.deepEqual(chats(), [text, resumedPrompt])
+    assert.equal(await evaluate(s => document.querySelector(s)?.value, selectors.composer), offlineDraft)
+    await screenshot('recovery-resumed')
+    pendingQuestion = {
+      id: 703, sessionId: saved.id, requestMethod: 'chat', event: 'question_request',
+      data: JSON.stringify({ questionId: 'question-1', question: '下一步要怎么处理？', options: ['继续检查', '暂停'] }),
+      details: { desktopPendingQuestion: true }
+    }
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => visible('.question-card'), 'question arrives before the session list')
+    contents.send('daemon:event', pendingQuestion)
+    await until(() => findText('.question-option .question-text', '继续检查'), 'question options available')
+    assert.equal(await evaluate(() => document.querySelectorAll('.question-card').length), 1)
+    await screenshot('recovery-question')
+    await click('.question-option')
+    await until(async () => !await visible('.question-card'), 'answer removes the question card')
+    assert.equal(requests.filter(item => item.method === 'agent.answer').length, 1)
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => findText(trigger + ' span', '0/3'), 'default limit persists after answering and reloading')
+    assert.equal(await visible('.question-card'), false)
+    console.log('PASS: concurrency, draft persistence, offline input, turn reconnect, scoped stop and explicit queue resume')
+  }
+
+  async function composerStatusScenario() {
+    const footer = '.composer-region > .composer-status-row'
+    const trigger = `${footer} .context-window-trigger`
+    const statsToggle = 'input[aria-label="显示会话统计"]'
+    const toggleStats = async () => {
+      await click(selectors.settings)
+      await click('.settings-nav-item', '外观')
+      await evaluate(s => document.querySelector(s).click(), statsToggle)
+      await click(selectors.closeSettings)
+      await until(() => visible(trigger), 'context stays accessible after changing stats visibility')
+    }
+    const branchName = '.composer-status-branch-name'
+    const checkLayout = async (name, longBranch = false) => {
+      await screenshot(name)
+      await layout(name, [selectors.composer, selectors.model, selectors.send, trigger])
+      const status = await evaluate((s, branchSelector) => {
+        const caption = document.querySelector(s)
+        const frame = document.querySelector('.composer-region .composer-frame').getBoundingClientRect()
+        const ring = caption.querySelector('.context-window-trigger').getBoundingClientRect()
+        const branch = caption.querySelector(branchSelector)
+        const children = [...caption.children].map(element => element.getBoundingClientRect())
+        return {
+          count: document.querySelectorAll('.composer-region .context-window-trigger').length,
+          below: ring.top >= frame.bottom - 1 && ring.left >= frame.left - 1 && ring.right <= frame.right + 1,
+          fits: caption.scrollWidth <= caption.clientWidth + 1 && caption.getBoundingClientRect().bottom <= innerHeight + 1,
+          overlap: children.some((box, index) => children.slice(index + 1).some(other =>
+            Math.min(box.right, other.right) - Math.max(box.left, other.left) > 1 &&
+            Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top) > 1)),
+          clipped: branch.scrollWidth > branch.clientWidth,
+          title: branch.parentElement.title,
+          bounds: [caption, branch, caption.querySelector('.context-window-trigger')]
+            .map(element => element.getBoundingClientRect().toJSON())
+        }
+      }, footer, branchName)
+      const { bounds, ...checks } = status
+      assert.deepEqual(checks, {
+        count: 1, below: true, fits: true, overlap: false, clipped: longBranch,
+        title: `分支 ${longBranch ? longFixtureBranch : fixtureBranch}`
+      }, name)
+      return bounds
+    }
+    await until(async () => await visible(trigger) && await findText(branchName, fixtureBranch), 'context and branch appear in the status row')
+    assert.deepEqual(gitOverviewRequests, [], 'displaying the current branch does not read full Git status or diffs')
+    await checkLayout('composer-status-light')
+    const text = await evaluate(s => document.querySelector(s).innerText, footer)
+    for (const pattern of [/main/, /25 轮 247 步 · 242 tok\/s/, /81\.5M tok · 缓存命中 97%/, /75%/]) {
+      assert.match(text, pattern)
+    }
+    assert.doesNotMatch(text, /\|/)
+    assert.ok(await evaluate(s => document.querySelectorAll(`${s} svg`).length >= 3, footer))
+    const detail = await evaluate(s => document.querySelector(`${s} .composer-status-tokens`).title, footer)
+    for (const value of ['81,500,000', '81,475,800', '24,200', '2,444,274', '79,031,526']) assert.ok(detail.includes(value), detail)
+
+    holdSecondBranch = Promise.withResolvers()
+    await click('.thread-row', secondProjectSession.title)
+    await until(async () => gitBranchRequests.includes(secondWorkspace) && !await visible(branchName), 'switching projects clears the previous branch while loading')
+    await click('.thread-row', sessionTitle)
+    await until(() => findText(branchName, fixtureBranch), 'returning to the first project reloads its branch')
+    holdSecondBranch.resolve('discarded-second-branch')
+    holdSecondBranch = undefined
+    await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.ok(await findText(branchName, fixtureBranch), 'a late result cannot replace the active branch')
+    await click('.thread-row', secondProjectSession.title)
+    await until(() => findText(branchName, 'second-project-branch'), 'a second project shows its own branch')
+    await click('.thread-row', sessionTitle)
+    await until(() => findText(branchName, fixtureBranch), 'original project branch is restored')
+    assert.deepEqual(gitOverviewRequests, [], 'switching projects uses the lightweight branch channel')
+
+    await contextUsageScenario()
+    await toggleStats()
+    assert.doesNotMatch(await evaluate(s => document.querySelector(s).innerText, footer), /轮|步|缓存命中|tok/)
+    await click(trigger)
+    await until(() => focusIs('.context-window-popover'), 'context details with stats hidden')
+    await pressEscape()
+    await until(() => focusIs(trigger), 'context restores focus with stats hidden')
+    await toggleStats()
+    await click(selectors.settings)
+    await click('.settings-nav-item', '外观')
+    await click('button[title="深色模式"]')
+    await colorMode('dark', 'dark')
+    await click(selectors.closeSettings)
+    await checkLayout('composer-status-dark')
+    await click('button[aria-label="查看代码更改"]')
+    await until(() => findText('.diff-card-filename', 'desktop.ts'), 'opening the Git panel reads its diff')
+    const beforeCheckout = gitBranchRequests.length
+    await click('.git-upstream-tracking-pill')
+    await until(() => findText('.branch-menu-item', longFixtureBranch), 'long fixture branch is available to check out')
+    await click('.branch-menu-item', longFixtureBranch)
+    await until(() => findText(branchName, longFixtureBranch), 'checkout invalidates the branch shown below the composer')
+    assert.deepEqual(gitBranchRequests.slice(beforeCheckout), [workspace])
+    await click('button[aria-label="关闭 Git 面板"]')
+    await until(async () => !await visible('.git-panel'), 'Git panel closes after checkout')
+    const overviewCount = gitOverviewRequests.length
+    const branchCount = gitBranchRequests.length
+    window.setMinimumSize(390, 620)
+    window.setContentSize(390, 700)
+    await until(() => evaluate(() => innerWidth === 390), 'narrow conversation viewport')
+    if (await visible(selectors.sidebar)) {
+      await click(await visible('button.sidebar-scrim') ? 'button.sidebar-scrim' : selectors.collapse)
+      await until(async () => !(await visible(selectors.sidebar)), 'collapse narrow sidebar')
+    }
+    const baseline = await checkLayout('composer-status-narrow', true)
+    const concurrency = '.subagent-concurrency-trigger'
+    assert.ok(await findText(concurrency, '100/100'))
+    await click(concurrency)
+    await until(() => visible('.subagent-concurrency-panel'), 'narrow concurrency settings')
+    await screenshot('composer-concurrency-narrow')
+    await layout('narrow concurrency settings', ['.subagent-concurrency-panel', '.subagent-limit-stepper input', concurrency])
+    await pressEscape()
+    await until(async () => !await visible('.subagent-concurrency-panel'), 'close the narrow concurrency settings')
+    const modifier = process.platform === 'darwin' ? 4 : 2
+    for (let i = 1; i <= 10; i++) {
+      await pressKey('=', 'Equal', 187, modifier)
+      const expected = 1 + i / 20
+      await until(() => Math.abs(contents.getZoomFactor() - expected) < 0.001, `zoom reaches ${expected}`)
+      if (i === 5 || i === 10) await checkLayout(`composer-status-zoom-${Math.round(expected * 100)}`, true)
+    }
+    for (let i = 1; i <= 5; i++) {
+      await pressKey('-', 'Minus', 189, modifier)
+      const expected = 1.5 - i / 20
+      await until(() => Math.abs(contents.getZoomFactor() - expected) < 0.001, `zoom returns to ${expected}`)
+    }
+    await checkLayout('composer-status-zoom-125-after-shrink', true)
+    await pressKey('0', 'Digit0', 48, modifier)
+    await until(() => Math.abs(contents.getZoomFactor() - 1) < 0.001, 'reset returns to the original zoom')
+    const reset = await checkLayout('composer-status-zoom-reset', true)
+    for (const [index, bounds] of reset.entries()) {
+      for (const key of ['x', 'y', 'width', 'height']) assert.ok(Math.abs(bounds[key] - baseline[index][key]) <= 1, `reset restores ${key}`)
+    }
+    assert.equal(gitOverviewRequests.length, overviewCount, 'resizing and zooming never read Git diffs')
+    assert.equal(gitBranchRequests.length, branchCount, 'resizing and zooming do not refetch unchanged branches')
+    await click(trigger)
+    await until(() => focusIs('.context-window-popover'), 'narrow context details')
+    await screenshot('composer-status-narrow-details')
+    await layout('narrow context details', ['.context-window-popover', trigger])
+    console.log('PASS: lightweight branch lookup, checkout refresh, status metrics, long branch and repeated zoom')
+  }
+
   async function contextUsageScenario() {
     const trigger = '.composer-region .context-window-trigger'
     const popover = '[role="dialog"][aria-label="上下文用量"]'
@@ -2299,11 +3255,19 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       // Group bounds account for every visible control, including prompt optimization.
       assert.ok(availableGap >= 0 && availableGap + 1 >= clipped,
         `Composer fixture must have room for the full model name: ${availableGap.toFixed(1)} px free, ${clipped.toFixed(1)} px clipped`)
-      const controls = [access, optimize, context, model, send].filter(Boolean)
+      const controls = [access, optimize, model, send].filter(Boolean)
       assert.ok(controls.every((box, i) => box.width > 0 && box.height > 0 &&
         box.left >= toolbar.left - 1 && box.right <= toolbar.right + 1 &&
         (i === 0 || controls[i - 1].right <= box.left + 1)),
-      `Access, optimize, context, model and send must fit without overlapping: ${JSON.stringify(composer)}`)
+      `Access, optimize, model and send must fit without overlapping: ${JSON.stringify(composer)}`)
+      assert.ok(context.width > 0 && context.top >= toolbar.bottom && context.bottom <= 880,
+        'The context ring must stay visible below the toolbar in a split pane')
+      assert.ok(await evaluate(branch => {
+        const name = document.querySelector('.composer-status-branch-name')
+        const row = name.closest('.composer-status-row')
+        return name.scrollWidth > name.clientWidth && name.parentElement.title.includes(branch) && row.scrollWidth <= row.clientWidth + 1
+      }, fixtureBranch), 'The split pane truncates a long branch name and preserves the full name on hover')
+      await screenshot('composer-status-split')
       assert.ok(effortText.width <= effortBox.width + 1 && effortText.right <= model.right + 1,
         `The full effort label must remain visible: ${JSON.stringify(composer)}`)
       assert.ok(clipped <= 1 && nameText.right <= effortBox.left + 1,
@@ -3704,7 +4668,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       source: `
       localStorage.setItem('seekclaw-theme', 'light');
       localStorage.setItem('seekclaw-sidebar-visible-v1', 'true');
-      localStorage.setItem('seekclaw-sidebar-expansion-v2', ${JSON.stringify(JSON.stringify({ projects: { 'visual-project': true }, tasks: true }))});
+      localStorage.setItem('seekclaw-sidebar-expansion-v2', ${JSON.stringify(JSON.stringify({ projects: { 'visual-project': true, ...(onlyComposerStatus ? { 'second-project': true } : {}) }, tasks: true }))});
     ` })
     if (onlyChrome) {
       await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
@@ -3727,6 +4691,36 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => findText('.thread-row', onlyAcp ? acpLegacyTitle : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', checkInlineIcons ? 'Inline icon alignment fixture' : reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (onlyChildHistory) {
+      activeScenario = 'child history'
+      await childHistoryScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyPermissions) {
+      activeScenario = 'session permissions'
+      await permissionsScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyHistory) {
+      activeScenario = 'paged history'
+      await pagedHistoryScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyRecovery) {
+      activeScenario = 'local input and turn recovery'
+      await recoveryScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyComposerStatus) {
+      activeScenario = 'composer status and context usage'
+      await composerStatusScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
     if (onlyProjectOpen) {
       activeScenario = 'project folder protection and retry'
       await startNewTask()
@@ -3802,6 +4796,18 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (onlySearch) {
       activeScenario = 'unified workspace and conversation search'
       await searchScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyProviderEditor) {
+      activeScenario = 'provider model validation'
+      await providerEditorScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyArchiveDelete) {
+      activeScenario = 'permanent archive deletion'
+      await archiveDeleteScenario()
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
       return
     }
@@ -3889,7 +4895,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const footer = '.composer-region > .composer-caption'
       const statsToggle = 'input[aria-label="显示会话统计"]'
       const titleSkeleton = '[aria-label="正在生成任务标题"]'
-      const hasRoundStats = () => evaluate(s => document.querySelector(s)?.textContent.includes('1 轮') === true, footer)
+      const hasRoundStats = () => evaluate(() => document.querySelector('.composer-status-activity')?.textContent.includes('1 轮') === true)
       const readStatsPreference = () => evaluate(() => localStorage.getItem('seekclaw-show-session-stats'))
       const titleVisible = async title => await findText('.conversation-title strong', title) && await findText('.thread-row-title', title)
       const setDraft = text => evaluate(({ selector, text }) => {
@@ -3904,7 +4910,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
           return {
             below: caption.previousElementSibling === frame && caption.getBoundingClientRect().top >= frame.getBoundingClientRect().bottom,
             centered: getComputedStyle(caption).textAlign === 'center',
-            onlyNotice: document.querySelectorAll(s).length === 1 && !caption.textContent.includes('1 轮'),
+            onlyNotice: document.querySelectorAll(s).length === 1 && !document.querySelector('.composer-status-activity, .composer-status-tokens'),
           }
         }, footer), { below: true, centered: true, onlyNotice: true })
       }
@@ -4141,19 +5147,21 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       assert.ok(await titleVisible(acpAcceptedTitle))
       await checkFooter()
       const acpPlacement = () => evaluate(({ modeButton, modelButton, reasoningButton, quotaTrigger, ring, send }) => {
-        const controls = [modelButton, reasoningButton, quotaTrigger, ring, send].map(selector => document.querySelector(selector))
+        const controls = [modelButton, reasoningButton, quotaTrigger, send].map(selector => document.querySelector(selector))
         const buttons = controls.map(control => control.getBoundingClientRect())
-        const [, reasoning, quota, context] = buttons
+        const [, reasoning, quota, submit] = buttons
+        const context = document.querySelector(ring).getBoundingClientRect()
         return {
           left: Boolean(document.querySelector(modeButton).closest('.composer-toolbar-left')),
           right: controls.every(control => control.closest('.composer-toolbar-right')),
           oneRow: Math.max(...buttons.map(button => button.top)) - Math.min(...buttons.map(button => button.top)) < 5,
-          quotaBetweenReasoningAndContext: reasoning.right <= quota.left && quota.right <= context.left,
+          quotaBeforeSend: reasoning.right <= quota.left && quota.right <= submit.left,
+          contextBelow: context.top >= submit.bottom && context.bottom <= innerHeight,
           noSelects: document.querySelectorAll('.composer-toolbar select').length === 0,
         }
       }, { modeButton, modelButton, reasoningButton, quotaTrigger, ring, send: selectors.send })
       assert.deepEqual(await acpPlacement(), {
-        left: true, right: true, oneRow: true, quotaBetweenReasoningAndContext: true, noSelects: true
+        left: true, right: true, oneRow: true, quotaBeforeSend: true, contextBelow: true, noSelects: true
       })
       await screenshot('40-acp-wide-light-composer')
       await checkChoices(modelButton, '模型', acpModels)
@@ -4185,7 +5193,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         await until(async () => !(await visible(selectors.sidebar)), 'ACP narrow sidebar collapsed')
       }
       assert.deepEqual(await acpPlacement(), {
-        left: true, right: true, oneRow: true, quotaBetweenReasoningAndContext: true, noSelects: true
+        left: true, right: true, oneRow: true, quotaBeforeSend: true, contextBelow: true, noSelects: true
       })
       await checkFooter()
       await screenshot('41-acp-narrow-dark-composer')

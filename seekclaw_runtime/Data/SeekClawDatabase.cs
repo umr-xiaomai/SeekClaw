@@ -91,6 +91,8 @@ public sealed class SeekClawDatabase
             PRAGMA busy_timeout=10000;
 
             DROP TABLE IF EXISTS session_context_checkpoints;
+            DROP TABLE IF EXISTS steer_receipts;
+            DROP TABLE IF EXISTS turn_receipts;
             DROP TABLE IF EXISTS session_turn_usage;
             DROP TABLE IF EXISTS session_model_context;
             DROP TABLE IF EXISTS messages;
@@ -144,6 +146,7 @@ public sealed class SeekClawDatabase
                 reasoning_level INTEGER NOT NULL,
                 model_ref TEXT NULL,
                 network_enabled INTEGER NOT NULL DEFAULT 1,
+                approval_mode TEXT NULL,
                 llm_rounds INTEGER NOT NULL DEFAULT 0,
                 execution_steps INTEGER NOT NULL DEFAULT 0,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -160,6 +163,27 @@ public sealed class SeekClawDatabase
                 ON sessions(scope, archived, updated_at DESC);
 
             CREATE INDEX IF NOT EXISTS ix_sessions_id ON sessions(id);
+
+            CREATE TABLE IF NOT EXISTS turn_receipts (
+                scope TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                client_turn_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_stored INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, session_id, client_turn_id),
+                FOREIGN KEY (scope, session_id) REFERENCES sessions(scope, id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS steer_receipts (
+                scope TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                client_turn_id TEXT NOT NULL,
+                steer_id TEXT NOT NULL,
+                accepted INTEGER NOT NULL,
+                PRIMARY KEY (scope, session_id, client_turn_id, steer_id),
+                FOREIGN KEY (scope, session_id)
+                    REFERENCES sessions(scope, id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -263,6 +287,8 @@ public sealed class SeekClawDatabase
         command.ExecuteNonQuery();
 
         EnsureColumn(connection, "sessions", "network_enabled", "INTEGER NOT NULL DEFAULT 1");
+        EnsureColumn(connection, "turn_receipts", "input_stored", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(connection, "sessions", "approval_mode", "TEXT NULL");
         EnsureColumn(connection, "sessions", "model_ref", "TEXT NULL");
         EnsureColumn(connection, "sessions", "parent_session_id", "TEXT NULL");
         EnsureColumn(connection, "sessions", "title_source", "TEXT NOT NULL DEFAULT 'manual'");

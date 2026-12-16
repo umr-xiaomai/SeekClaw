@@ -6,7 +6,7 @@ using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Runtime.Agents;
 
-internal enum ContextCompactionTrigger { Automatic, Manual, Overflow }
+internal enum ContextCompactionTrigger { Automatic, Manual, Overflow, Revalidate }
 
 /// <summary>RecentStartIndex can point to a persisted turn boundary when role alone cannot distinguish steering.</summary>
 internal sealed record ContextCompactionTurn(int? LiveStartIndex = null, int? Step = null, int? RecentStartIndex = null);
@@ -94,7 +94,8 @@ public sealed partial class Agent
 
         var activated = trigger switch
         {
-            ContextCompactionTrigger.Automatic => configStore.Config.Agent.EnableContextCompaction && baseline.ShouldAutoCompact,
+            ContextCompactionTrigger.Automatic or ContextCompactionTrigger.Revalidate =>
+                configStore.Config.Agent.EnableContextCompaction && baseline.ShouldAutoCompact,
             ContextCompactionTrigger.Manual => true,
             ContextCompactionTrigger.Overflow => true,
             _ => throw new ArgumentOutOfRangeException(nameof(trigger)),
@@ -366,6 +367,11 @@ public sealed partial class Agent
                 RecordSummaryFailure(failureKey, eligiblePrefixKey);
                 events.Publish(new WarningEvent("Context compaction summary exceeded the provider's input window."));
                 break;
+            }
+            catch (LlmException ex) when (LlmApiErrors.IsRateLimitFailure(ex))
+            {
+                // Sending the pending main request to this route would repeat the exhausted retries.
+                throw;
             }
             catch (Exception ex)
             {

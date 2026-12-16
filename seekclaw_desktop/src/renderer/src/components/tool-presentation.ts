@@ -40,7 +40,7 @@ function firstText(value: Record<string, unknown> | undefined, keys: readonly st
 export function toolKind(tool: ToolActivity): ToolKind {
   const name = tool.name.toLowerCase()
   if (shellNames.has(name)) return 'shell'
-  if (tool.diff || fileToolNames.has(name)) return 'edit'
+  if (tool.diff || tool.historyDiff || fileToolNames.has(name)) return 'edit'
   if (readToolNames.has(name)) return 'read'
   if (searchToolNames.has(name)) return 'search'
   if (name === 'view_image') return 'image'
@@ -246,6 +246,7 @@ export function explorationAttemptRange(tool: ToolActivity): string {
 
 function completedEditPath(tool: ToolActivity): string {
   if (tool.state !== 'done' || toolKind(tool) !== 'edit') return ''
+  if (tool.historyDiff) return ''
   // A multi-file patch cannot stand in for the history of any one file.
   if (tool.diff && /^diff --git [^\n]*\n[\s\S]*?^diff --git /m.test(tool.diff)) return ''
   if (tool.filePath) return tool.filePath

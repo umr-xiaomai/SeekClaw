@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json.Nodes;
+using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Providers;
 
@@ -72,6 +73,147 @@ public sealed class OpenAiResponsesClientTests
         foreach (var key in new[] { "reasoning", "include", "temperature", "top_p", "max_output_tokens", "previous_response_id" })
             Assert.False(body.ContainsKey(key), key);
         Assert.Equal(0.25, OpenAiResponsesClient.BuildBody(request with { Temperature = 0.25 })["temperature"]!.GetValue<double>());
+    }
+
+    private static LlmRequest UltraRequest()
+    {
+        var request = Request() with
+        {
+            ReasoningLevel = ReasoningLevel.Ultra,
+            UltraClock = new("turn-1", DateTimeOffset.Parse("2026-12-07T14:00:00Z"), DateTimeOffset.Parse("2026-12-08T14:00:00Z")),
+            Tools = [new ToolDefinition("invoke_subagent", "Delegate", new JsonObject { ["type"] = "object" })],
+        };
+        request.Provider.BaseUrl = "https://api.openai.com/v1";
+        request.Model.Id = "gpt-6.3-astra";
+        return request;
+    }
+
+    [Fact]
+    public void PersistentReasoningIsOnlyForDirectSupportedUltraTurns()
+    {
+        var request = UltraRequest();
+        var body = OpenAiResponsesClient.BuildBody(request);
+        Assert.Equal("24h", body["reasoning"]!["experimental"]!["persistent"]!["deadline"]!.GetValue<string>());
+        Assert.Null(body["reasoning"]!["effort"]);
+        Assert.Equal("clock", body["tools"]![0]!["type"]!.GetValue<string>());
+        Assert.Equal("invoke_subagent", body["tools"]![1]!["name"]!.GetValue<string>());
+        Assert.Equal("reasoning.encrypted_content", body["include"]![0]!.GetValue<string>());
+        Assert.False(body["store"]!.GetValue<bool>());
+        Assert.False(body.ContainsKey("temperature"));
+
+        void CheckOrdinary(LlmRequest ordinary, string effort)
+        {
+            var ordinaryBody = OpenAiResponsesClient.BuildBody(ordinary);
+            Assert.Equal(effort, ordinaryBody["reasoning"]!["effort"]!.GetValue<string>());
+            Assert.Null(ordinaryBody["reasoning"]!["experimental"]);
+            Assert.DoesNotContain(ordinaryBody["tools"]!.AsArray(), tool => tool!["type"]!.GetValue<string>() == "clock");
+        }
+        CheckOrdinary(request with { UltraClock = null }, "max");
+        CheckOrdinary(request with { Purpose = "compaction" }, "max");
+        CheckOrdinary(request with { ReasoningLevel = ReasoningLevel.High }, "high");
+        CheckOrdinary(request with { Model = new ModelConfig { Id = "gpt-6.2-astra" } }, "max");
+        request.Provider.BaseUrl = "https://gateway.invalid/v1";
+        CheckOrdinary(request, "max");
+    }
+
+    [Fact]
+    public async Task PersistentReplayKeepsTimingCallsAndPhasesWithinOneTurnAndRenewsAfterToolOutput()
+    {
+        var request = UltraRequest();
+        const string output = """
+            [{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-08T14:00:00Z","reason":"activated"},
+             {"type":"current_time_reminder","id":"ctr_1","current_time":"2026-12-07T14:00:00Z"},
+             {"type":"clock_call","id":"cc_1","call_id":"clock_1"},
+             {"type":"clock_call_output","id":"cco_1","call_id":"clock_1","output":"2026-12-07T14:00:00Z"},
+             {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},
+             {"type":"message","phase":"commentary","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Inspect"}]},
+             {"type":"function_call","id":"fc_1","call_id":"call_1","name":"invoke_subagent","arguments":"{}"}]
+            """;
+        using var first = new MockHttp(Sse($$$"""{"type":"response.completed","response":{"status":"completed","output":{{{output}}}}}"""));
+        var completion = Completion(await Collect(new OpenAiResponsesClient(first), request));
+        Assert.Equal("call_1", Assert.Single(completion.ToolCalls).Id);
+        var assistant = ChatMessage.Assistant(completion.Text);
+        assistant.ThinkingSignature = completion.ThinkingSignature;
+        assistant.ToolCalls = completion.ToolCalls;
+        var followUp = request with
+        {
+            Messages = [..request.Messages, assistant, ChatMessage.ToolResult("call_1", "invoke_subagent", "Report", true)],
+        };
+        var input = OpenAiResponsesClient.BuildBody(followUp)["input"]!.AsArray();
+        var expected = JsonNode.Parse(output)!.AsArray();
+        Assert.Equal(expected.Count + 2, input.Count);
+        for (var index = 0; index < expected.Count; index++)
+            Assert.True(JsonNode.DeepEquals(expected[index], input[index + 1]));
+        Assert.Equal("function_call_output", input[^1]!["type"]!.GetValue<string>());
+        var clock = request.UltraClock!.Value;
+        var renewed = followUp with { UltraClock = clock with { Now = clock.Now.AddHours(12) } };
+        var nextInput = OpenAiResponsesClient.BuildBody(renewed)["input"]!.AsArray();
+        Assert.Equal("configuration_update", nextInput[^1]!["type"]!.GetValue<string>());
+        Assert.Equal("24h", nextInput[^1]!["reasoning"]!["experimental"]!["persistent"]!["deadline"]!.GetValue<string>());
+        Assert.Equal("function_call_output", nextInput[^2]!["type"]!.GetValue<string>());
+        var anotherTurn = followUp with { UltraClock = clock with { TurnId = "turn-2" } };
+        Assert.Null(assistant.StoredThinkingSignature);
+        Assert.True(ContextRequestBudget.Estimate(followUp).EstimatedInputTokens > ContextRequestBudget.Estimate(anotherTurn).EstimatedInputTokens);
+        var anchor = ContextRequestBudget.CaptureAnchor(followUp, new TokenUsage(500, 30) { Reported = new(500, 30) });
+        Assert.True(ContextRequestBudget.Estimate(followUp, anchor).UsedAnchor);
+        Assert.False(ContextRequestBudget.Estimate(anotherTurn, anchor).UsedAnchor);
+        foreach (var other in new[] { anotherTurn, followUp with { ReasoningLevel = ReasoningLevel.High } })
+        {
+            var ordinary = OpenAiResponsesClient.BuildBody(other)["input"]!.AsArray();
+            Assert.Equal(new[] { "message", "message", "function_call", "function_call_output" },
+                ordinary.Select(item => item!["type"]!.GetValue<string>()));
+        }
+    }
+
+    [Fact]
+    public async Task PersistentStreamCanReplayCallsAndMessagesWithoutAFinalSnapshot()
+    {
+        var request = UltraRequest();
+        using var http = new MockHttp(Sse(
+            """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-08T14:00:00Z"}}""",
+            """{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","phase":"commentary"}}""",
+            """{"type":"response.output_text.delta","output_index":1,"delta":"Inspect"}""",
+            """{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"invoke_subagent","arguments":""}}""",
+            """{"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}""",
+            """{"type":"response.completed","response":{"status":"completed"}}"""));
+        var completion = Completion(await Collect(new OpenAiResponsesClient(http), request));
+        Assert.Equal("call_1", Assert.Single(completion.ToolCalls).Id);
+        var assistant = ChatMessage.Assistant(completion.Text);
+        assistant.ThinkingSignature = completion.ThinkingSignature;
+        assistant.ToolCalls = completion.ToolCalls;
+        var followUp = request with
+        {
+            Messages = [..request.Messages, assistant, ChatMessage.ToolResult("call_1", "invoke_subagent", "Report", true)],
+        };
+        var input = OpenAiResponsesClient.BuildBody(followUp)["input"]!.AsArray();
+        Assert.Equal(new[] { "message", "reasoning_deadline", "message", "function_call", "function_call_output" },
+            input.Select(item => item!["type"]!.GetValue<string>()));
+        Assert.Equal("commentary", input[2]!["phase"]!.GetValue<string>());
+        Assert.Equal("Inspect", input[2]!["content"]!.GetValue<string>());
+        Assert.Equal("{}", input[3]!["arguments"]!.GetValue<string>());
+        Assert.Equal("call_1", input[3]!["call_id"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task PersistentExpiryDiscardsPartialCallsAndPreservesTheRenewalInOrder()
+    {
+        var request = UltraRequest();
+        using var http = new MockHttp(Sse(
+            """{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"},"output":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},{"type":"function_call","status":"incomplete","call_id":"partial","name":"write_file","arguments":"{"}]}}"""));
+        var expired = Completion(await Collect(new OpenAiResponsesClient(http), request));
+        Assert.Equal("reasoning_deadline_exceeded", expired.FinishReason);
+        Assert.Empty(expired.ToolCalls);
+        var message = new ChatMessage { Role = ChatRole.Assistant, ThinkingSignature = expired.ThinkingSignature, FinishReason = expired.FinishReason };
+        var followUp = request with { Messages = [..request.Messages, message], UltraClock = request.UltraClock!.Value with { Renew = true } };
+        var input = OpenAiResponsesClient.BuildBody(followUp)["input"]!.AsArray();
+        Assert.Equal(new[] { "message", "reasoning", "configuration_update" }, input.Select(item => item!["type"]!.GetValue<string>()));
+        using var resumed = new MockHttp(Sse(
+            """{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning_deadline","id":"rd_2","reason":"updated","deadline":"2026-12-08T14:00:00Z"}]}}"""));
+        var success = Completion(await Collect(new OpenAiResponsesClient(resumed), followUp));
+        var after = new ChatMessage { Role = ChatRole.Assistant, ThinkingSignature = success.ThinkingSignature, FinishReason = success.FinishReason };
+        var replay = OpenAiResponsesClient.BuildBody(request with { Messages = [..followUp.Messages, after] })["input"]!.AsArray();
+        Assert.Equal(new[] { "message", "reasoning", "configuration_update", "reasoning_deadline" },
+            replay.Select(item => item!["type"]!.GetValue<string>()));
     }
 
     [Fact]
@@ -267,6 +409,21 @@ public sealed class OpenAiResponsesClientTests
     }
 
     [Fact]
+    public async Task HttpDateRetryAfterRetainsTheDeadlineAfterReadingTheErrorBody()
+    {
+        var deadline = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60);
+        using var http = new MockHttp("Per-minute quota exceeded.", "text/plain", HttpStatusCode.TooManyRequests)
+        {
+            RetryAt = deadline,
+            DelayBody = true,
+        };
+        var error = await Assert.ThrowsAsync<LlmException>(() => Collect(new OpenAiResponsesClient(http), Request()));
+        Assert.Equal(429, error.StatusCode);
+        Assert.Equal(deadline, error.RetryAt);
+        Assert.True(error.Retryable);
+    }
+
+    [Fact]
     public async Task PreservesHttpAndStreamingErrors()
     {
         var request = Request();
@@ -364,6 +521,8 @@ public sealed class OpenAiResponsesClientTests
         public bool UsedSingleSend { get; private set; }
         public bool? ConnectionClose { get; private set; }
         public TimeSpan? RetryAfter { get; init; }
+        public DateTimeOffset? RetryAt { get; init; }
+        public bool DelayBody { get; init; }
 
         public MockHttp(string payload, string mediaType = "text/event-stream", HttpStatusCode status = HttpStatusCode.OK)
         {
@@ -392,8 +551,9 @@ public sealed class OpenAiResponsesClientTests
             Body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject();
             return new HttpResponseMessage(_status)
             {
-                Content = new StringContent(_payload, Encoding.UTF8, _mediaType),
-                Headers = { RetryAfter = RetryAfter is { } retry ? new RetryConditionHeaderValue(retry) : null },
+                Content = DelayBody ? new DelayedContent(_payload, _mediaType) : new StringContent(_payload, Encoding.UTF8, _mediaType),
+                Headers = { RetryAfter = RetryAt is { } date ? new RetryConditionHeaderValue(date)
+                    : RetryAfter is { } retry ? new RetryConditionHeaderValue(retry) : null },
             };
         }
 
@@ -405,5 +565,14 @@ public sealed class OpenAiResponsesClientTests
 
         private static string? Header(HttpRequestMessage request, string name) =>
             request.Headers.TryGetValues(name, out var values) ? Assert.Single(values) : null;
+    }
+
+    private sealed class DelayedContent(string content, string mediaType) : StringContent(content, Encoding.UTF8, mediaType)
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken ct)
+        {
+            await Task.Delay(50, ct);
+            await base.SerializeToStreamAsync(stream, context, ct);
+        }
     }
 }

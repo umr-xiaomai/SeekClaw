@@ -10,7 +10,7 @@ using SeekClaw.Runtime.Tools;
 namespace SeekClaw.Runtime.Workspaces;
 
 /// <summary>Managed, detached worktrees keyed by source workspace and conversation ID.</summary>
-public sealed class WorktreeManager(ExecutionRecordStore records, IWorkspaceManager workspaces, string? storageRoot = null)
+public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorkspaceManager workspaces, string? storageRoot = null)
 {
     private readonly string _root = Path.GetFullPath(storageRoot ?? Path.Combine(SeekClawPaths.Home, "worktrees"));
     private readonly SessionTurnCoordinator _operations = new(
@@ -91,11 +91,8 @@ public sealed class WorktreeManager(ExecutionRecordStore records, IWorkspaceMana
         if (record["status"]?.GetValue<string>() == "archived") return record;
         var path = record["path"]!.GetValue<string>();
         ValidatePath(path);
-        await ValidateRegistrationAsync(record, ct).ConfigureAwait(false);
-        var activeCommand = records.List("command").Any(command => command["status"]?.GetValue<string>() == "running"
-            && command["workspace"]?.GetValue<string>() is { } directory && IsWithin(path, directory) && ProcessIdentity.IsAlive(command));
-        var activeChild = records.List("subagent", taskId).Any(child => child["status"]?.GetValue<string>() == "running" && ProcessIdentity.IsAlive(child));
-        if (activeCommand || activeChild)
+        await ValidateRegistrationAsync(path, record["repository"]!.GetValue<string>(), ct).ConfigureAwait(false);
+        if (InUse(path, taskId))
             throw new InvalidOperationException("Stop active command sessions and sub-agents before archiving this worktree.");
         var ignored = await GitAsync(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], ct).ConfigureAwait(false);
         if (ignored.Length > 0)
@@ -148,13 +145,18 @@ public sealed class WorktreeManager(ExecutionRecordStore records, IWorkspaceMana
         WorkspacePathGuard.Resolve(_root, relative);
     }
 
-    private async Task ValidateRegistrationAsync(JsonObject record, CancellationToken ct)
+    private bool InUse(string path, string taskId) =>
+        records.List("command").Any(command => command["status"]?.GetValue<string>() == "running"
+            && command["workspace"]?.GetValue<string>() is { } directory && IsWithin(path, directory) && ProcessIdentity.IsAlive(command))
+        || records.List("subagent", taskId).Any(child => child["status"]?.GetValue<string>() == "running" && ProcessIdentity.IsAlive(child));
+
+    private static async Task ValidateRegistrationAsync(string path, string repository, CancellationToken ct)
     {
-        var actual = (await GitAsync(record["path"]!.GetValue<string>(), ["rev-parse", "--show-toplevel"], ct).ConfigureAwait(false)).Trim();
-        if (SeekClawDatabase.PathKey(actual) != SeekClawDatabase.PathKey(record["path"]!.GetValue<string>()))
+        var actual = (await GitAsync(path, ["rev-parse", "--show-toplevel"], ct).ConfigureAwait(false)).Trim();
+        if (SeekClawDatabase.PathKey(actual) != SeekClawDatabase.PathKey(path))
             throw new InvalidOperationException("Worktree registration does not match the managed directory.");
         var common = (await GitAsync(actual, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct).ConfigureAwait(false)).Trim();
-        var expected = (await GitAsync(record["repository"]!.GetValue<string>(), ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct).ConfigureAwait(false)).Trim();
+        var expected = (await GitAsync(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct).ConfigureAwait(false)).Trim();
         if (SeekClawDatabase.PathKey(common) != SeekClawDatabase.PathKey(expected))
             throw new InvalidOperationException("Worktree belongs to a different repository.");
     }

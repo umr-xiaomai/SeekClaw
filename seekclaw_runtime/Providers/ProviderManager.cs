@@ -8,6 +8,9 @@ using SeekClaw.Runtime.Events;
 
 namespace SeekClaw.Runtime.Providers;
 
+internal sealed class LlmImageInputRequiredException()
+    : LlmException("当前路由无法发送追加的图片。请切换到支持图片输入的模型后重试。", retryable: false);
+
 public interface IProviderManager
 {
     /// <summary>Resolves the model to use right now: workspace override → profile → routing strategy.</summary>
@@ -174,11 +177,13 @@ public sealed class ProviderManager(
         string? openCodePlan = null;
         HashSet<string>? quotaFallbackRefs = null;
         ModelInfo? previous = null;
+        var requiresImageInput = false;
         foreach (var model in candidates)
         {
             var plan = OpenCodeRouting.Plan(model.Provider);
             if (openCodePlan is not null && plan is not null && plan != openCodePlan) continue;
             if (quotaFallbackRefs is not null && (plan != "go" || !quotaFallbackRefs.Contains(model.Ref))) continue;
+            if (requiresImageInput && !ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model)) continue;
             openCodePlan ??= plan;
             var isFirst = previous is null;
             if (previous is not null)
@@ -196,7 +201,30 @@ public sealed class ProviderManager(
                     var hasOutput = false;
                     LlmCompletion? completion = null;
                     LlmException? failure = null;
-                    var request = await prepareRequest(model, ct).ConfigureAwait(false);
+                    LlmRequest request;
+                    try
+                    {
+                        request = await prepareRequest(model, ct).ConfigureAwait(false);
+                    }
+                    catch (LlmImageInputRequiredException ex)
+                    {
+                        if (pinnedModel is not null || !configStore.Config.Routing.FailoverEnabled) throw;
+                        lastError = ex;
+                        requiresImageInput = true;
+                        break;
+                    }
+                    catch (LlmException ex) when (LlmApiErrors.IsRateLimitFailure(ex))
+                    {
+                        // The compaction request already consumed its provider retry budget.
+                        // Fail over without trying the main request again on this candidate.
+                        lastError = ex;
+                        if (singleSend || !configStore.Config.Routing.FailoverEnabled) throw;
+                        if (plan == "go" && ex.ErrorCode == OpenCodeRouting.QuotaCode)
+                            quotaFallbackRefs ??= ConfiguredFallbackRefs();
+                        else if (isFirst && (!ex.Retryable || LlmApiErrors.IsQuotaExhaustion(ex)))
+                            throw;
+                        break;
+                    }
                     var stopwatch = Stopwatch.StartNew();
                     var sentReasoning = !singleSend && ReasoningLevelAdapter.HasWireReasoning(request);
                     IAsyncEnumerator<LlmStreamEvent>? stream = null;
@@ -274,18 +302,18 @@ public sealed class ProviderManager(
                     failure ??= new LlmException($"{model.Provider.Id} stream ended without a completed response.");
                     failure = OpenCodeRouting.ClassifyError(model.Provider, failure);
                     lastError = failure;
+                    var canRetry = failure.Retryable && !LlmApiErrors.IsQuotaExhaustion(failure);
                     RecordUsage(model, null, stopwatch, success: false);
                     if (failure is LlmContextOverflowException) throw failure;
                     if (LlmApiErrors.IsContextOverflow(failure))
                         throw LlmApiErrors.ContextOverflow(model, failure);
-                    if (failure.Retryable)
+                    if (canRetry)
                         Breaker.RecordFailure(model.Ref);
                     if (singleSend) throw failure;
                     if (plan == "go" && failure.ErrorCode == OpenCodeRouting.QuotaCode)
                     {
                         if (hasOutput || !configStore.Config.Routing.FailoverEnabled) throw failure;
-                        quotaFallbackRefs ??= configStore.Config.Routing.Fallback.Select(registry.Resolve)
-                            .OfType<ModelInfo>().Select(candidate => candidate.Ref).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        quotaFallbackRefs ??= ConfiguredFallbackRefs();
                         break;
                     }
 
@@ -305,19 +333,20 @@ public sealed class ProviderManager(
                         continue;
                     }
 
-                    if (failure.Retryable && attempt < Retry.MaxAttempts && (!hasOutput || !request.HasImages))
+                    if (canRetry && attempt < Retry.MaxAttempts && (!hasOutput || !request.HasImages))
                     {
                         TimeSpan delay;
-                        if (failure.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
+                        if (failure.RetryAt is { } retryAt)
                         {
+                            var remaining = retryAt - DateTimeOffset.UtcNow;
                             var maxDelay = TimeSpan.FromSeconds(Math.Max(1, Retry.MaxDelaySeconds));
-                            if (retryAfter > maxDelay)
+                            if (remaining > maxDelay)
                             {
                                 if (hasOutput || isFirst && !configStore.Config.Routing.FailoverEnabled)
                                     throw failure;
                                 break;
                             }
-                            delay = retryAfter;
+                            delay = remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
                         }
                         else
                         {
@@ -331,7 +360,7 @@ public sealed class ProviderManager(
 
                     // Do not splice another provider into a partially displayed answer.
                     // Non-retryable errors of the selected provider also remain explicit.
-                    if (hasOutput || (isFirst && !failure.Retryable)) throw failure;
+                    if (hasOutput || (isFirst && !canRetry)) throw failure;
                     break;
                 }
             }
@@ -348,6 +377,9 @@ public sealed class ProviderManager(
 
         throw BuildFailoverException(failures, lastError);
     }
+
+    private HashSet<string> ConfiguredFallbackRefs() => configStore.Config.Routing.Fallback.Select(registry.Resolve)
+        .OfType<ModelInfo>().Select(candidate => candidate.Ref).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Builds the terminal error when every candidate model failed. A single failure keeps its
@@ -371,12 +403,15 @@ public sealed class ProviderManager(
             builder.Append("- ");
             builder.Append(refName);
             builder.Append(": ");
-            builder.Append(error.Message);
+            builder.Append(LlmApiErrors.UserMessage(error));
         }
-        var transient = failures.Where(failure => failure.Error.Retryable).Select(failure => failure.Error).ToList();
+        var transient = failures.Select(failure => failure.Error)
+            .Where(error => error.Retryable && !LlmApiErrors.IsQuotaExhaustion(error)).ToList();
         return new LlmException(builder.ToString(), lastError?.StatusCode, retryable: transient.Count > 0, inner: lastError)
         {
             RetryAfter = transient.Select(error => error.RetryAfter).Max(),
+            RetryAt = transient.Select(error => error.RetryAt).Max(),
+            ContainsRateLimitFailure = failures.Any(failure => LlmApiErrors.IsRateLimitFailure(failure.Error)),
             ErrorCode = lastError?.ErrorCode,
             ErrorType = lastError?.ErrorType,
             ErrorParameter = lastError?.ErrorParameter,

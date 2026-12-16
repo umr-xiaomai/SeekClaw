@@ -259,6 +259,54 @@
   display: none;
 }
 
+.composer-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px clamp(8px, 2.5cqi, 20px);
+  width: min(100%, var(--conversation-composer-width));
+  min-height: 24px;
+  margin: 3px auto 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-status-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.composer-status-group > svg { flex: none; }
+
+.composer-status-branch { max-width: min(100%, 14em); }
+
+.composer-status-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-status-group > span:not(.sr-only) { min-width: 0; }
+
+.turn-recovery {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .composer-region :is(.pending-message-card, .inline-approval-card) {
   border-radius: 14px;
   background: var(--chat-card-bg);

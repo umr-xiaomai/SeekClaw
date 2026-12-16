@@ -78,11 +78,9 @@ function visibleNonSubAgentTools(message: ChatMessage) {
   return (message.tools ?? []).filter(tool => !isDelegation(tool) && !isSubAgentPoll(tool))
 }
 
-const turnDiff = computed(() => {
-  if (props.turn.running) return null
-  const items = props.turn.response ? [...props.turn.process, props.turn.response] : props.turn.process
-  return collectTurnDiff(items.flatMap(({ message }) => message.tools ?? []))
-})
+const turnDiffTools = computed(() => props.turn.running ? [] : turnMessages.value.flatMap(message => message.tools ?? [])
+  .filter(tool => tool.state !== 'running' && (tool.diff || tool.historyDiff)))
+const turnDiff = computed(() => collectTurnDiff(turnDiffTools.value))
 
 const responseTools = computed(() => props.turn.response ? visibleNonSubAgentTools(props.turn.response.message) : [])
 const hasProcessError = computed(() => props.turn.process.some(({ message }) =>
@@ -461,7 +459,7 @@ function onToggle(event: Event): void {
         :data-search-current-hit="searchHitId === turn.response.message.id ? '' : undefined"
         :tabindex="searchHitId === turn.response.message.id ? -1 : undefined"
         :image-sources="imageSources"
-        :widgets="turn.resultWidgets" :turn-diff="turnDiff" :session-id="sessionId" :workspace="workspace"
+        :widgets="turn.resultWidgets" :turn-diff="turnDiff" :turn-diff-tools="turnDiffTools" :session-id="sessionId" :workspace="workspace"
         :streaming="isStreaming(turn.response.message)" :show-footer="showsFooter(turn.response)"
         :smooth-output="!query.trim()" :read-only="readOnly"
         hide-tools
@@ -470,8 +468,8 @@ function onToggle(event: Event): void {
         @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)"
         @open-sub-agent="emit('openSubAgent', $event)" />
     </div>
-    <ConversationWidgets v-else-if="turn.resultWidgets.length || turnDiff"
-      :widgets="turn.resultWidgets" :diff="turnDiff" :session-id="sessionId" :workspace="workspace"
+    <ConversationWidgets v-else-if="turn.resultWidgets.length || turnDiffTools.length"
+      :widgets="turn.resultWidgets" :diff="turnDiff" :diff-tools="turnDiffTools" :session-id="sessionId" :workspace="workspace"
       @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
     <div v-if="liveStatus" class="process-tail-status" :class="{ 'process-thinking-row': liveStatus.shimmer }"
       role="status" aria-live="polite">

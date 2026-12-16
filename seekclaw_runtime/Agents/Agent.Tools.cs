@@ -20,6 +20,10 @@ public sealed partial class Agent
 {
     private readonly record struct ToolExecution(ChatMessage Message, bool ToolMutated);
 
+    private AgentMode ResolveSessionMode(AgentSession session, WorkspaceInfo workspace) =>
+        AgentModeExtensions.ResolveApprovalMode(subAgentScope is { Depth: > 0 } ? null : session.Header.ApprovalMode,
+            workspace.Config?.Mode, configStore.Config.Agent.Mode);
+
     private async Task<ToolExecution> ExecuteToolAsync(
         ToolCallRequest call,
         WorkspaceInfo workspace,
@@ -35,7 +39,8 @@ public sealed partial class Agent
         IReadOnlyList<ITool> advertisedTools,
         string? toolBatchId,
         SubAgentTurnBudget? subAgentBudget = null,
-        SemaphoreSlim? serializedApprovals = null)
+        SemaphoreSlim? serializedApprovals = null,
+        UltraTurn? ultra = null)
     {
         var sessionId = session.Header.Id;
         var parsedArguments = ToolArguments.Parse(call.ArgumentsJson);
@@ -81,16 +86,16 @@ public sealed partial class Agent
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
 
-        if (tool.Name is InvokeSubAgentTool.ToolName or "subagent"
+        if (tool.Name is InvokeSubAgentTool.ToolName or "subagent" or UltraWaitTool.ToolName
             && !advertisedTools.Any(advertised => advertised.Name.Equals(tool.Name, StringComparison.OrdinalIgnoreCase)))
         {
-            const string message = "Sub-agent tools are unavailable for this request. Continue directly.";
+            var message = tool is UltraWaitTool ? "Waiting requires an active Ultra parent turn."
+                : "Sub-agent tools are unavailable for this request. Continue directly.";
             events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, message, TimeSpan.Zero));
             return new ToolExecution(ChatMessage.ToolResult(call.Id, call.Name, message, false), false);
         }
 
-        var rawMode = workspace.Config?.Mode ?? configStore.Config.Agent.Mode;
-        var mode = AgentModeExtensions.Parse(rawMode);
+        var mode = ResolveSessionMode(session, workspace);
         if (mode.IsReadOnly() && tool.Mutating)
         {
             var message = $"Tool execution denied: '{tool.Name}' is not allowed in {mode.ToDisplayString()}. Switch mode via '/mode edit' or '/mode auto' to allow file mutations.";
@@ -210,6 +215,7 @@ public sealed partial class Agent
             Workspace = workspace,
             Events = events,
             Agent = configStore.Config.Agent,
+            ApprovalMode = mode,
             MaxOutputChars = ContextPlanner.ToolOutputBudget(model.Model, configStore.Config.Agent),
             CallId = call.Id,
             ToolBatchId = toolBatchId,
@@ -218,6 +224,7 @@ public sealed partial class Agent
                 ? subAgentScope is { Depth: > 0 } ? subAgentScope.CanReadSession : SessionHistory.CreateAccess(session)
                 : null,
             GoalExecution = goal,
+            Ultra = ultra,
             TurnRequestId = turnRequestId,
             AskUser = askUser,
             SessionWorkspace = sessionWorkspace,
@@ -241,6 +248,8 @@ public sealed partial class Agent
         }
         catch (OperationCanceledException)
         {
+            if (tool is UltraWaitTool)
+                events.Publish(new ToolCallCompletedEvent(call.Id, call.Name, false, "Wait cancelled.", stopwatch.Elapsed));
             throw;
         }
         catch (Exception ex)

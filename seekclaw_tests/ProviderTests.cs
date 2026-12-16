@@ -1510,6 +1510,28 @@ public sealed class ProviderTests : IDisposable
         Assert.Equal(1, beta.Calls);
     }
 
+    [Fact]
+    public async Task StreamAsync_RetriesWhenRetryAfterDeadlineHasAlreadyElapsed()
+    {
+        _store.Config.Provider = "alpha";
+        _store.Config.Model = "big";
+        _store.Config.Routing.FailoverEnabled = false;
+        _store.Config.Routing.Retry.MaxAttempts = 2;
+        _store.Config.Routing.Retry.MaxDelaySeconds = 1;
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(-1);
+        var error = new LlmException("Rate limited", 429) { RetryAfter = TimeSpan.FromSeconds(30), RetryAt = deadline };
+        var client = new StubLlmClient("openai", error);
+        var manager = NewManagerWithClients(_store, _registry, Path.Combine(_dir, "retry-deadline.jsonl"), client);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var failure = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in manager.StreamAsync(TestRequest, null, cancellation.Token)) { }
+        });
+        Assert.Same(error, failure);
+        Assert.Equal(2, client.Calls);
+    }
+
     [Theory]
     [InlineData(400, "Unsupported parameter: reasoning_effort")]
     [InlineData(503, "retryable transport error")]

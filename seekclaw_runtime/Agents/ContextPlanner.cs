@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Providers;
 
@@ -9,6 +10,7 @@ namespace SeekClaw.Runtime.Agents;
 /// </summary>
 public static class ContextPlanner
 {
+    internal const int MaxCatalogTokens = 4_096;
     private const double CharsPerToken = 4.0;
     private const int PerMessageOverheadTokens = 8;
     private const string ContextCheckpointMarker = ">>> [Context compaction]";
@@ -40,6 +42,91 @@ public static class ContextPlanner
         + (message.ToolCalls?.Sum(c => EstimateTokens(c.ArgumentsJson) + EstimateTokens(c.Name)) ?? 0)
         + (message.Images?.Count * 1_200 ?? 0)
         + PerMessageOverheadTokens;
+
+    internal static int CatalogTokenBudget(ModelInfo model)
+    {
+        var capacity = model.Capacity;
+        var output = OpenCodeRouting.ClampMaxOutput(model.Provider, model.Model, capacity.MaxOutput) ?? capacity.MaxOutput;
+        var safeInput = (long)capacity.ContextWindow - output - Math.Clamp(capacity.ContextWindow / 20, 64, 1_500);
+        // Each optional directory can use up to one sixteenth of the safe input budget.
+        return (int)Math.Clamp(safeInput / 16, 0, MaxCatalogTokens);
+    }
+
+    internal sealed record CatalogEntry(string Name, string Text, string? Description = null);
+
+    internal sealed record PromptCatalog(string Prefix, IReadOnlyList<CatalogEntry> Entries, string Suffix)
+    {
+        public string Text => Prefix + string.Concat(Entries.Select(entry => entry.Text)) + Suffix;
+    }
+
+    internal static string CatalogName(string name) => name.Any(char.IsControl) || name != name.Trim()
+        ? JsonValue.Create(name)!.ToJsonString()
+        : name;
+
+    internal static (JsonArray Page, int? NextOffset, int OversizedEntriesOmitted) CatalogPage<T>(
+        IReadOnlyList<T> entries, Func<T, JsonNode> serialize, int offset, int limit, int maxPageChars)
+    {
+        var page = new JsonArray();
+        var length = 2;
+        var omitted = 0;
+        var next = Math.Clamp(offset, 0, entries.Count);
+        while (next < entries.Count && page.Count < limit)
+        {
+            var item = serialize(entries[next]);
+            var cost = item.ToJsonString().Length + (page.Count == 0 ? 0 : 1);
+            if (cost > maxPageChars - length)
+            {
+                if (page.Count > 0) break;
+                omitted++;
+            }
+            else
+            {
+                page.Add(item);
+                length += cost;
+            }
+            next++;
+        }
+        return (page, next < entries.Count ? next : null, omitted);
+    }
+
+    internal static PromptCatalog? FitCatalog(IReadOnlyList<CatalogEntry> entries, int budget,
+        string prefix, string overflow)
+    {
+        if (entries.Count == 0) return null;
+        var capacity = (long)budget * 4;
+        var fixedCost = ContextRequestBudget.TextQuarterTokens(prefix);
+        var nameCosts = entries.Select(entry => ContextRequestBudget.TextQuarterTokens(entry.Text)).ToArray();
+        var remaining = capacity - fixedCost - nameCosts.Sum();
+        if (remaining < 0)
+        {
+            var hintCost = ContextRequestBudget.TextQuarterTokens(overflow);
+            remaining = capacity - fixedCost - hintCost - 1; // newline before the fallback
+            var visible = new List<CatalogEntry>();
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var cost = nameCosts[i];
+                if (cost > remaining) continue;
+                remaining -= cost;
+                visible.Add(entries[i]);
+            }
+            if (visible.Count > 0) return new(prefix, visible, "\n" + overflow);
+            return hintCost <= capacity ? new(overflow, [], "") : null;
+        }
+
+        var fitted = new CatalogEntry[entries.Count];
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            var cost = ContextRequestBudget.TextQuarterTokens(entry.Description);
+            if (cost > 0 && cost <= remaining)
+            {
+                remaining -= cost;
+                entry = entry with { Text = entry.Text + entry.Description };
+            }
+            fitted[i] = entry;
+        }
+        return new(prefix, fitted, "");
+    }
 
     /// <summary>
     /// Truncates a single injected text fragment to <paramref name="maxTokens"/>, keeping

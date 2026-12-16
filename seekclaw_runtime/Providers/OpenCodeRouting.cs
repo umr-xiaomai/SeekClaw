@@ -169,6 +169,9 @@ public static class OpenCodeRouting
     }
 
     public static LlmException CreateError(ProviderConfig provider, int status, string body, TimeSpan? retryAfter) =>
+        CreateError(provider, status, body, new LlmRetryTiming(retryAfter, null));
+
+    internal static LlmException CreateError(ProviderConfig provider, int status, string body, LlmRetryTiming retryAfter) =>
         ClassifyError(provider, LlmApiErrors.FromBody(provider.Id, status, body, retryAfter), body);
 
     internal static LlmException ClassifyError(ProviderConfig provider, LlmException error, string? raw = null)
@@ -196,7 +199,9 @@ public static class OpenCodeRouting
                 ("opencode_go_model", "Check the model ID against the OpenCode Go catalog", false),
             _ when status is 402 || ContainsAny(detail, "insufficient_balance", "insufficient balance", "balance required", "insufficient credits", "payment required") =>
                 ("opencode_go_billing", "Check the Go subscription and route. Zen balance is billed separately", false),
-            _ when ContainsAny(detail, "insufficient_quota", "quota_exceeded", "quotaexceeded", "quota exhausted", "quota exceeded", "quota has been exceeded", "usage limit", "usage quota", "monthly limit", "weekly limit", "rolling limit", "subscription limit", "spending limit", "limit exceeded for", "exceeded your go limit") =>
+            _ when ContainsAny(detail, "insufficient_quota", "quota_exceeded", "quotaexceeded")
+                || (!LlmApiErrors.IsShortRateWindow(detail)
+                    && ContainsAny(detail, "quota exhausted", "quota exceeded", "quota has been exceeded", "usage limit", "usage quota", "monthly limit", "weekly limit", "rolling limit", "subscription limit", "spending limit", "limit exceeded for", "exceeded your go limit")) =>
                 (QuotaCode, "OpenCode Go usage quota exhausted. Check the reset time or select another configured Go model", false),
             _ when (status is 403 or null or 200) && ContainsAny(detail, "free-tier", "free tier", "free model", "freemodel", "only available from within opencode", "only available in opencode", "only available through opencode", "only available to opencode") =>
                 ("opencode_go_free_tier", "Free-tier chat models require the OpenCode client. Select a paid Go model for API access", false),
@@ -214,6 +219,7 @@ public static class OpenCodeRouting
             ErrorType = error.ErrorType,
             ErrorParameter = error.ErrorParameter,
             RetryAfter = error.RetryAfter,
+            RetryAt = error.RetryAt,
         };
     }
 

@@ -47,7 +47,7 @@ public sealed record SkillInfo(SkillManifest Manifest, string Directory, bool En
 
 public interface ISkillManager
 {
-    /// <summary>Rescans global and workspace skills. Directory changes apply without restart.</summary>
+    /// <summary>Discovers global and workspace skills. Directory changes apply without restart.</summary>
     IReadOnlyList<SkillInfo> Discover(WorkspaceInfo workspace);
 
     void SetEnabled(string skillName, bool enabled);
@@ -59,6 +59,10 @@ public interface ISkillManager
 /// </summary>
 public sealed partial class SkillManager : ISkillManager
 {
+    private const int MaxCachedManifests = 512;
+    private const int MaxCachedMetadataChars = 4 * 1024;
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 #pragma warning disable IL2026, IL3050 // YAML manifest parsing uses reflection; acceptable for plugin metadata
     private static readonly IDeserializer Yaml = new DeserializerBuilder()
         .WithNamingConvention(CamelCaseNamingConvention.Instance)
@@ -68,31 +72,40 @@ public sealed partial class SkillManager : ISkillManager
 
     private readonly IConfigStore _configStore;
     private readonly string _globalSkillsDir;
-    private WorkspaceInfo? _workspace;
+    private volatile WorkspaceInfo? _workspace;
+    private readonly Lock _discoveryGate = new();
+    private readonly Dictionary<string, (ManifestSource Source, SkillManifest? Manifest)> _manifestCache = new(PathComparer);
 
     public SkillManager(IConfigStore configStore, IPromptRegistry promptRegistry, string? globalSkillsDir = null)
     {
         _configStore = configStore;
         _globalSkillsDir = globalSkillsDir ?? SeekClawPaths.SkillsDir;
-        // One dynamic contribution: enumerates enabled skills at compose time (hot reload for free).
         promptRegistry.Register(new PromptContribution("skills", PromptSlot.Skill, (ctx, _) =>
-        {
-            if (_workspace is null || !string.Equals(_workspace.Root, ctx.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
-                return ValueTask.FromResult<string?>(null);
-
-            var parts = Discover(_workspace)
-                .Where(s => s.Enabled && File.Exists(s.PromptFile))
-                .Select(s => $"- {s.Name}: {s.Manifest.Description ?? "Reusable workflow"}")
-                .ToList();
-            return ValueTask.FromResult<string?>(parts.Count == 0 ? null :
-                "Available skills (metadata only). Use load_skill to read a relevant skill before following it. "
-                + "Use load_skill with a relative file path to read its scripts or references.\n"
-                + ContextPlanner.FitInjectedText(string.Join("\n", parts)));
-        }));
+            ValueTask.FromResult(BuildCatalog(ctx)?.Text)) { IsLiteral = true });
     }
 
     /// <summary>Binds the manager to the current workspace (called during runtime initialization).</summary>
     public void Attach(WorkspaceInfo workspace) => _workspace = workspace;
+
+    internal ContextPlanner.PromptCatalog? BuildCatalog(PromptRenderContext context)
+    {
+        var attached = _workspace;
+        var workspace = context.Workspace ?? (PathComparer.Equals(attached?.Root, context.WorkspaceRoot) ? attached : null);
+        if (workspace is null) return null;
+        var entries = DiscoverLoadable(workspace).Select(skill =>
+        {
+            var name = ContextPlanner.CatalogName(skill.Name);
+            var description = skill.Manifest.Description?.ReplaceLineEndings(" ").Trim();
+            return new ContextPlanner.CatalogEntry(skill.Name, "\n- " + name,
+                string.IsNullOrWhiteSpace(description) ? null : ": " + description);
+        }).ToArray();
+        return ContextPlanner.FitCatalog(entries, context.CatalogTokenBudget ?? ContextPlanner.MaxCatalogTokens,
+            "Available skills (metadata only). Use load_skill by name for instructions, or with a relative file path for supporting files.",
+            "Call load_skill without a name to list skills.");
+    }
+
+    internal IEnumerable<SkillInfo> DiscoverLoadable(WorkspaceInfo workspace) =>
+        Discover(workspace).Where(skill => skill.Enabled && File.Exists(skill.PromptFile));
 
     public string Load(WorkspaceInfo workspace, string name, string? file = null)
     {
@@ -118,19 +131,20 @@ public sealed partial class SkillManager : ISkillManager
         var roots = new List<string> { _globalSkillsDir };
         // Preserve source-only local skills when executing in a Git worktree. Native
         // SeekClaw directories take precedence over compatible ecosystem layouts.
-        foreach (var project in new[] { workspace.ConfigurationRoot, workspace.Root }.Where(x => x is not null).Distinct())
+        foreach (var project in new[] { workspace.ConfigurationRoot, workspace.Root }.OfType<string>().Distinct(PathComparer))
         {
-            roots.Add(Path.Combine(project!, ".claude", "skills"));
-            roots.Add(Path.Combine(project!, ".agents", "skills"));
+            if (workspace.IsSsh && PathComparer.Equals(project, workspace.Root)) continue;
+            roots.Add(Path.Combine(project, ".claude", "skills"));
+            roots.Add(Path.Combine(project, ".agents", "skills"));
         }
         roots.Add(workspace.SkillsDir);
-        foreach (var root in roots.Distinct())
+        foreach (var root in roots.Select(Path.GetFullPath).Distinct(PathComparer))
         {
             if (!Directory.Exists(root)) continue;
-            foreach (var dir in Directory.EnumerateDirectories(root))
+            foreach (var dir in Directory.EnumerateDirectories(root).Order(PathComparer))
             {
                 if (Path.GetFileName(dir).StartsWith('.')) continue;
-                var manifest = LoadManifest(dir);
+                var manifest = GetDiscoveredManifest(dir);
                 if (manifest is null) continue;
                 var enabled = !disabledGlobal.ContainsKey(manifest.Name)
                               && !disabledWorkspace.Contains(manifest.Name, StringComparer.OrdinalIgnoreCase);
@@ -199,15 +213,44 @@ public sealed partial class SkillManager : ISkillManager
     private static string EscapeYaml(string value) =>
         value.Replace("\\", "\\\\").Replace("\"", "\\\"");
 
-    private static SkillManifest? LoadManifest(string dir)
-    {
-        var file = new[] { "skill.yaml", "skill.yml" }
-            .Select(name => Path.Combine(dir, name))
-            .FirstOrDefault(File.Exists);
+    private enum ManifestKind { Bare, Yaml, Markdown }
 
+    private readonly record struct ManifestSource(ManifestKind Kind, string? Text);
+
+    private SkillManifest? GetDiscoveredManifest(string dir)
+    {
+        // Compare contents so even same-size replacements with preserved timestamps
+        // are visible on the next scan.
+        var source = ReadManifestSource(dir);
+        lock (_discoveryGate)
+        {
+            if (source is null || source.Value.Text?.Length > MaxCachedMetadataChars)
+            {
+                _manifestCache.Remove(dir);
+                return source is { } uncached ? ParseManifest(dir, uncached) : null;
+            }
+            if (!_manifestCache.TryGetValue(dir, out var cached) || cached.Source != source.Value)
+            {
+                cached = (source.Value, ParseManifest(dir, source.Value));
+                if (_manifestCache.Count >= MaxCachedManifests && !_manifestCache.ContainsKey(dir))
+                    _manifestCache.Remove(_manifestCache.Keys.First());
+                _manifestCache[dir] = cached;
+            }
+            var manifest = cached.Manifest;
+            return manifest is null ? null : new SkillManifest
+            {
+                Name = manifest.Name, Description = manifest.Description, Version = manifest.Version, Prompt = manifest.Prompt,
+            };
+        }
+    }
+
+    private static SkillManifest? LoadManifest(string dir) =>
+        ReadManifestSource(dir) is { } source ? ParseManifest(dir, source) : null;
+
+    private static ManifestSource? ReadManifestSource(string dir)
+    {
         try
         {
-            SkillManifest? manifest = null;
             var markdown = Path.Combine(dir, "SKILL.md");
             if (File.Exists(markdown))
             {
@@ -223,20 +266,35 @@ public sealed partial class SkillManager : ISkillManager
                         if (metadata.Length > 64 * 1024) return null;
                     }
                     if (line is null) return null;
-                    lock (Yaml) manifest = Yaml.Deserialize<SkillManifest>(metadata.ToString());
+                    return new(ManifestKind.Markdown, metadata.ToString());
                 }
-                else manifest = new SkillManifest();
-                if (manifest is not null) manifest.Prompt = "SKILL.md";
+                return new(ManifestKind.Markdown, null);
             }
-            else if (file is not null)
+
+            var file = Path.Combine(dir, "skill.yaml");
+            if (!File.Exists(file)) file = Path.Combine(dir, "skill.yml");
+            if (File.Exists(file))
             {
                 if (new FileInfo(file).Length > 64 * 1024) return null;
-                lock (Yaml) manifest = Yaml.Deserialize<SkillManifest>(File.ReadAllText(file));
+                return new(ManifestKind.Yaml, File.ReadAllText(file));
             }
-            else if (File.Exists(Path.Combine(dir, "prompt.txt")))
-                manifest = new SkillManifest(); // bare skill: folder with just a prompt
+            return File.Exists(Path.Combine(dir, "prompt.txt")) ? new(ManifestKind.Bare, null) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
+    private static SkillManifest? ParseManifest(string dir, ManifestSource source)
+    {
+        try
+        {
+            SkillManifest? manifest;
+            if (source.Text is null) manifest = new SkillManifest();
+            else lock (Yaml) manifest = Yaml.Deserialize<SkillManifest>(source.Text);
             if (manifest is null) return null;
+            if (source.Kind == ManifestKind.Markdown) manifest.Prompt = "SKILL.md";
             if (string.IsNullOrWhiteSpace(manifest.Name))
             {
                 var dirName = Path.GetFileName(dir);
@@ -247,7 +305,7 @@ public sealed partial class SkillManager : ISkillManager
             }
             return manifest;
         }
-        catch (Exception ex) when (ex is IOException or YamlDotNet.Core.YamlException)
+        catch (YamlDotNet.Core.YamlException)
         {
             return null;
         }

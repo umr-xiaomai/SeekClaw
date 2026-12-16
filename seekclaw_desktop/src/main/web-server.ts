@@ -20,6 +20,7 @@ import type { PendingApprovalCache } from './pending-approval-cache.js'
 import {
   checkoutGitBranch,
   createGitBranch,
+  getGitBranch,
   getGitBranches,
   getGitCommitDiff,
   getGitHistory,
@@ -770,6 +771,11 @@ export class LanWebServer {
       const body = await readJsonBody<{ path: string }>(req)
       await openProjectTerminal(body.path)
       sendJson(res, 200, { ok: true })
+      return
+    }
+    if (method === 'POST' && pathname === '/api/project/git-branch') {
+      const body = await readJsonBody<{ path: string }>(req)
+      sendJson(res, 200, await getGitBranch(body.path))
       return
     }
     if (method === 'POST' && pathname === '/api/project/git-overview') {

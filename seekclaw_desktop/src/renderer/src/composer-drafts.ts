@@ -1,4 +1,5 @@
 import type { FileAttachment, ImageAttachment } from './types'
+import { readInput, saveInput } from './local-inputs'
 
 export interface ComposerDraft {
   value: string
@@ -16,22 +17,25 @@ export function saveTaskDraft(
 ): void {
   if (!taskId) return
   if (value.trim() || images.length > 0 || files.length > 0) {
-    taskDrafts.set(taskId, {
+    const draft = {
       value,
-      images: [...images],
-      files: [...files]
-    })
+      images: images.map(image => ({ ...image })),
+      files: files.map(file => ({ ...file }))
+    }
+    taskDrafts.set(taskId, draft)
+    void saveInput('draft', taskId, draft)
   } else {
-    taskDrafts.delete(taskId)
+    clearTaskDraft(taskId)
   }
 }
 
 export function getTaskDraft(taskId: string): ComposerDraft | undefined {
   if (!taskId) return undefined
-  return taskDrafts.get(taskId)
+  return taskDrafts.get(taskId) ?? readInput('draft', taskId)
 }
 
 export function clearTaskDraft(taskId: string): void {
   if (!taskId) return
   taskDrafts.delete(taskId)
+  void saveInput('draft', taskId)
 }

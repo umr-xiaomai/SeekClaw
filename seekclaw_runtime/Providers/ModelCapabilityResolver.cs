@@ -85,7 +85,7 @@ public static class ModelCapabilityResolver
     private static (int? ContextWindow, int? MaxOutput) BuiltInCapacity(ModelConfig model) => model.Id.ToLowerInvariant() switch
     {
         // OpenAI model cards.
-        "gpt-6.2-astra" or "gpt-6.2-sol" or "gpt-5.4" or "gpt-5.4-2026-03-05" => (1_050_000, 128_000),
+        "gpt-6.3-astra" or "gpt-6.2-astra" or "gpt-6.2-sol" or "gpt-5.4" or "gpt-5.4-2026-03-05" => (1_050_000, 128_000),
         "gpt-5.2" or "gpt-5.2-2025-12-11" => (400_000, 128_000),
         // Anthropic's Models overview, using the Claude API model IDs.
         "claude-fable-5" or "claude-fable-5-1" or "claude-fable-5-2" or "claude-mythos-5" or "claude-mythos-5-1" or "claude-mythos-5-2"
@@ -203,6 +203,8 @@ public static class ModelCapabilityResolver
     internal static string Protocol(ProviderConfig provider) => IsAnthropic(provider) ? "anthropic" : "openai";
     private static string ModelFamily(ModelConfig model) => SnapshotSuffix.Replace(model.Id.ToLowerInvariant(), "");
 
+    internal static bool SupportsPersistentReasoning(ModelConfig model) => ModelFamily(model) == "gpt-6.3-astra";
+
     // Use explicit model identities and the matching protocol. Unverified variants go through the catalog/manual path.
     private static ReasoningLevel[]? BuiltInLevels(ProviderConfig provider, ModelConfig model)
     {
@@ -219,7 +221,7 @@ public static class ModelCapabilityResolver
 
         return id switch
         {
-            "gpt-6.2-astra" or "gpt-6.2-sol" or "gpt-6-astra" or "gpt-6.1-sol" => WithMax,
+            "gpt-6.3-astra" or "gpt-6.2-astra" or "gpt-6.2-sol" or "gpt-6-astra" or "gpt-6.1-sol" => WithMax,
             "gpt-6.1-terra" or "gpt-6-sol" or "gpt-6-luna"
                 or "gpt-5.6" or "gpt-5.6-sol" or "gpt-5.6-terra" or "gpt-5.6-luna" => [ReasoningLevel.None, .. WithMax],
             "gpt-5.2" or "gpt-5.4" or "gpt-5.4-mini" or "gpt-5.4-nano" => [ReasoningLevel.None, .. WithXHigh],
@@ -261,7 +263,7 @@ public static class ModelCapabilityResolver
     internal static bool AllowsOpenAiTemperature(ModelConfig model, string? effort)
     {
         var id = ModelFamily(model);
-        if (id is "gpt-6.2-astra" or "gpt-6.2-sol" or "gpt-6-astra" or "gpt-5" or "gpt-5-mini" or "gpt-5-nano")
+        if (id is "gpt-6.3-astra" or "gpt-6.2-astra" or "gpt-6.2-sol" or "gpt-6-astra" or "gpt-5" or "gpt-5-mini" or "gpt-5-nano")
             return false;
         if (id is "gpt-5.1" or "gpt-5.2" or "gpt-5.4" or "gpt-5.4-mini" or "gpt-5.4-nano")
             return effort is null or "none";

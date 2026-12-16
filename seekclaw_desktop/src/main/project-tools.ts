@@ -49,6 +49,16 @@ export function parseGitLog(output: string): GitCommit[] {
     .filter((commit) => commit.hash.length > 0)
 }
 
+export async function getGitBranch(path: string): Promise<string> {
+  if (typeof path !== 'string' || !path.trim()) return ''
+  try {
+    const directory = await workspaceDirectory(path)
+    return await git(directory, ['branch', '--show-current']) || 'detached HEAD'
+  } catch {
+    return ''
+  }
+}
+
 export async function getGitOverview(path: string): Promise<GitOverview> {
   const directory = await workspaceDirectory(path)
   try {

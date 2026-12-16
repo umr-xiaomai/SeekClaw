@@ -1,4 +1,5 @@
 import { parseUnifiedDiff, type ParsedFileDiff } from './diff-parser'
+import { readHistoryToolDiff } from './history-details'
 import type { ToolActivity } from './types'
 
 interface ToolPatch {
@@ -59,4 +60,10 @@ export function collectTurnDiff(tools: readonly ToolActivity[]): ToolDiffPreview
     }
   }
   return patches.size ? createToolDiffPreview([...patches.values()]) : null
+}
+
+export async function loadTurnDiff(tools: readonly ToolActivity[]): Promise<ToolDiffPreview | null> {
+  const completed = tools.filter(tool => tool.state !== 'running' && (tool.diff || tool.historyDiff))
+  const loaded = await Promise.all(completed.map(async tool => ({ ...tool, diff: await readHistoryToolDiff(tool) })))
+  return collectTurnDiff(loaded)
 }

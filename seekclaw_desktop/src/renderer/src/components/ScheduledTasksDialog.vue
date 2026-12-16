@@ -103,6 +103,11 @@ const filteredTasks = computed(() => {
 
 const enabledCount = computed(() => tasks.value.filter((t) => t.enabled).length)
 const disabledCount = computed(() => tasks.value.filter((t) => !t.enabled).length)
+const statusOptions = computed(() => [
+  { value: 'all', label: `全部任务（${tasks.value.length}）` },
+  { value: 'enabled', label: `运行中（${enabledCount.value}）` },
+  { value: 'disabled', label: `已暂停（${disabledCount.value}）` }
+])
 
 async function requestJson<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
   const response = await window.seekclaw.daemon.request(method, params)
@@ -399,11 +404,8 @@ onBeforeUnmount(() => {
 
       <template #embedded-controls>
         <div v-if="!editorOpen" class="scheduled-embedded-controls">
-          <select v-model="statusFilter" aria-label="按状态筛选计划任务">
-            <option value="all">全部任务（{{ tasks.length }}）</option>
-            <option value="enabled">运行中（{{ enabledCount }}）</option>
-            <option value="disabled">已暂停（{{ disabledCount }}）</option>
-          </select>
+          <SelectMenu v-model="statusFilter" class="scheduled-status-select" label="按状态筛选计划任务"
+            :options="statusOptions" :disabled="!active" />
           <button type="button" class="secondary-button compact" :disabled="loading" @click="newTask">
             <Plus :size="14" /> 新建任务
           </button>
@@ -576,17 +578,9 @@ onBeforeUnmount(() => {
   padding: 4px var(--workspace-inset) 12px;
 }
 
-.scheduled-embedded-controls select {
-  min-width: 0;
+.scheduled-status-select {
+  flex: 0 1 156px;
   max-width: 100%;
-  height: 34px;
-  padding: 0 8px;
-  color: var(--text);
-  background: var(--workspace-field);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control, 8px);
-  font: inherit;
-  font-size: 13px;
 }
 
 .scheduled-nav {

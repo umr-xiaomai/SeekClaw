@@ -117,13 +117,15 @@ public static class ContextRequestBudget
             ? structured.ToJsonString() : message.Text) + TextTokens(message.ToolCallId)
         + (long)(message.Images?.Count ?? 0) * ImageEstimate;
 
-    internal static long TextTokens(string? text)
+    internal static long TextTokens(string? text) => (TextQuarterTokens(text) + 3) / 4;
+
+    internal static long TextQuarterTokens(string? text)
     {
         if (string.IsNullOrEmpty(text)) return 0;
         long quarterTokens = 0;
         foreach (var rune in text.EnumerateRunes())
             quarterTokens += rune.IsAscii ? 1 : rune.Utf8SequenceLength * 2;
-        return (quarterTokens + 3) / 4;
+        return quarterTokens;
     }
 
     private static bool SendsToolDefinitions(LlmRequest request, bool gemini) => gemini || request.Model.Capabilities.ToolCalling;
@@ -153,6 +155,9 @@ public static class ContextRequestBudget
                 ? MessageOverhead + TextTokens(message.Text) : 0;
         if (message.Role != ChatRole.Assistant) return 0;
 
+        // The live replay replaces the assistant text and calls, and includes opaque reasoning and clock items.
+        if (wireKind == "openai-responses" && OpenAiResponsesClient.MatchesTurn(request, message.ThinkingSignature))
+            return MessageOverhead + TextTokens(message.ThinkingSignature);
         var tokens = MessageOverhead + TextTokens(message.AssistantHistoryText());
         if (wireKind == "anthropic")
         {
@@ -260,6 +265,7 @@ public static class ContextRequestBudget
         hash.Add(request.OptimizeDeepSeek);
         hash.Add(request.EnableThinking);
         hash.Add((int)request.ReasoningLevel);
+        if (OpenAiResponsesClient.UsesPersistentReasoning(request)) hash.Add(request.UltraClock!.Value.TurnId);
         hash.Add(request.EnableThinking ? request.ThinkingBudgetTokens : 0);
         var sendsTools = SendsToolDefinitions(request, IsGemini(request));
         hash.Add(sendsTools);

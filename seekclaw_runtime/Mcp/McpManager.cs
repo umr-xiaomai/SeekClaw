@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -41,14 +42,17 @@ public sealed class McpManager : IMcpManager
     private readonly Dictionary<string, HashSet<string>> _loaded = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _state = new();
+    private readonly Lock _configCacheGate = new();
+    private readonly Dictionary<string, (string Digest, McpConfig? Config)> _configCache = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly IDisposable? _searchRegistration;
     private readonly IDisposable _catalogRegistration;
     private readonly McpToolSearchTool _search;
     private List<McpServerStatus> _status = [];
-    private WorkspaceInfo? _workspace;
+    private volatile WorkspaceInfo? _workspace;
     private IReadOnlyDictionary<string, McpServerConfig> _configs = new Dictionary<string, McpServerConfig>();
     private string? _binding;
-    private bool _disposed;
+    private volatile bool _disposed;
     private string? _statusScope;
 
     public McpManager(IConfigStore configStore, IToolRegistry toolRegistry, IPromptRegistry promptRegistry,
@@ -62,7 +66,7 @@ public sealed class McpManager : IMcpManager
         _search = new McpToolSearchTool(this);
         _searchRegistration = _tools.TryRegister(_search);
         _catalogRegistration = _prompts.Register(new PromptContribution("mcp:catalog", PromptSlot.Tool,
-            (context, _) => ValueTask.FromResult(CatalogInstruction(context))));
+            (context, _) => ValueTask.FromResult(BuildCatalog(context)?.Text)) { IsLiteral = true });
     }
 
     public IReadOnlyList<McpServerStatus> Status
@@ -78,7 +82,7 @@ public sealed class McpManager : IMcpManager
 
     public IReadOnlyList<McpServerStatus> GetStatus(WorkspaceInfo workspace)
     {
-        var statuses = _connections.Status(workspace, LoadServerConfigs(workspace)).ToList();
+        var statuses = _connections.Status(workspace, LoadServerConfigs(workspace, useCache: true)).ToList();
         lock (_state)
         {
             if (_statusScope != McpConnectionPool.Scope(workspace)) return statuses;
@@ -98,31 +102,32 @@ public sealed class McpManager : IMcpManager
         lock (_state) return _loaded.TryGetValue(sessionId, out var names) && names.Contains(toolName);
     }
 
-    internal bool IsAvailable(WorkspaceInfo workspace, bool networkEnabled) => LoadServerConfigs(workspace)
+    internal bool IsAvailable(WorkspaceInfo workspace, bool networkEnabled) => LoadServerConfigs(workspace, useCache: true)
         .Any(pair => pair.Value.Enabled && (networkEnabled || !IsRemote(pair.Value)));
 
-    public IReadOnlyDictionary<string, McpServerConfig> LoadServerConfigs(WorkspaceInfo workspace)
+    public IReadOnlyDictionary<string, McpServerConfig> LoadServerConfigs(WorkspaceInfo workspace) =>
+        LoadServerConfigs(workspace, useCache: false);
+
+    private IReadOnlyDictionary<string, McpServerConfig> LoadServerConfigs(WorkspaceInfo workspace, bool useCache)
     {
         // Model, role and tool preferences remain task snapshots. Service identities and
         // revocations follow their live source so an old task cannot resurrect a removed server.
         var source = _configStore is TaskConfigStore task ? task.Source : _configStore;
         var servers = new Dictionary<string, McpServerConfig>(source.Config.Mcp.Servers, StringComparer.OrdinalIgnoreCase);
         var file = Path.Combine(workspace.McpDir, "servers.json");
-        if (File.Exists(file))
+        try
         {
-            try
-            {
-                var config = JsonSerializer.Deserialize(File.ReadAllText(file), SeekClawJsonContext.Default.McpConfig);
-                foreach (var pair in config?.Servers ?? []) servers[pair.Key] = pair.Value;
-            }
-            catch (JsonException) { }
+            var config = ReadMcpConfig(file, inline: false, useCache, out _);
+            foreach (var pair in config?.Servers ?? []) servers[pair.Key] = pair.Value;
         }
+        catch (JsonException) { }
         var inline = workspace.Config?.Mcp;
-        if (!workspace.IsGlobal && File.Exists(workspace.ConfigFile))
+        if (!workspace.IsGlobal)
         {
             try
             {
-                inline = JsonSerializer.Deserialize(File.ReadAllText(workspace.ConfigFile), SeekClawJsonContext.Default.WorkspaceConfig)?.Mcp;
+                var persisted = ReadMcpConfig(workspace.ConfigFile, inline: true, useCache, out var exists);
+                if (exists || workspace.ProjectStateDirectory is not null) inline = persisted;
             }
             catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
             {
@@ -134,12 +139,49 @@ public sealed class McpManager : IMcpManager
         return servers;
     }
 
+    private McpConfig? ReadMcpConfig(string path, bool inline, bool useCache, out bool exists)
+    {
+        string text;
+        try { text = File.ReadAllText(path); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            lock (_configCacheGate) _configCache.Remove(path);
+            exists = false;
+            return null;
+        }
+        exists = true;
+        if (!useCache) return ParseMcpConfig(text, inline);
+        if (text.Length > 64 * 1024)
+        {
+            lock (_configCacheGate) _configCache.Remove(path);
+            return ParseMcpConfig(text, inline);
+        }
+
+        // Re-read the authority on every use. The cache only avoids parsing identical
+        // content, and its values never escape to callers of the public configuration API.
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        lock (_configCacheGate)
+        {
+            if (_disposed) return ParseMcpConfig(text, inline);
+            if (_configCache.TryGetValue(path, out var cached) && cached.Digest == digest) return cached.Config;
+            _configCache.Remove(path);
+            var config = ParseMcpConfig(text, inline);
+            if (_configCache.Count >= 16) _configCache.Remove(_configCache.Keys.First());
+            _configCache[path] = (digest, config);
+            return config;
+        }
+    }
+
+    private static McpConfig? ParseMcpConfig(string text, bool inline) => inline
+        ? JsonSerializer.Deserialize(text, SeekClawJsonContext.Default.WorkspaceConfig)?.Mcp
+        : JsonSerializer.Deserialize(text, SeekClawJsonContext.Default.McpConfig);
+
     public void MarkConnecting(WorkspaceInfo workspace)
     {
         lock (_state)
         {
             _statusScope = McpConnectionPool.Scope(workspace);
-            _status = LoadServerConfigs(workspace).Select(x => new McpServerStatus(
+            _status = LoadServerConfigs(workspace, useCache: true).Select(x => new McpServerStatus(
                 x.Key, x.Value.Transport, false, 0, x.Value.Enabled ? null : "disabled") { Connecting = x.Value.Enabled }).ToList();
         }
     }
@@ -149,27 +191,31 @@ public sealed class McpManager : IMcpManager
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            var configs = LoadServerConfigs(workspace);
-            await _connections.SynchronizeAsync(workspace, configs, ct).ConfigureAwait(false);
-            var binding = McpConnectionPool.Scope(workspace) + string.Concat(configs.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(x => "\0" + x.Key + ":" + _connections.Fingerprint(x.Key, x.Value)));
-            if (_binding != binding) { lock (_state) _loaded.Clear(); _binding = binding; }
-            _workspace = workspace;
-            _configs = configs;
-            RefreshRegistrations();
+            await PrepareLockedAsync(workspace, ct).ConfigureAwait(false);
             return Status;
         }
         finally { _gate.Release(); }
     }
 
+    private async Task PrepareLockedAsync(WorkspaceInfo workspace, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var configs = LoadServerConfigs(workspace, useCache: true);
+        await _connections.SynchronizeAsync(workspace, configs, ct).ConfigureAwait(false);
+        var binding = McpConnectionPool.Scope(workspace) + string.Concat(configs.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(x => "\0" + x.Key + ":" + _connections.Fingerprint(x.Key, x.Value)));
+        if (_binding != binding) { lock (_state) _loaded.Clear(); _binding = binding; }
+        _workspace = workspace;
+        _configs = configs;
+        RefreshRegistrations();
+    }
+
     public async Task<IReadOnlyList<McpServerStatus>> ConnectAllAsync(WorkspaceInfo workspace, CancellationToken ct)
     {
-        await PrepareAsync(workspace, ct).ConfigureAwait(false);
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            await PrepareLockedAsync(workspace, ct).ConfigureAwait(false);
             await _connections.InvalidateAsync(workspace, ct).ConfigureAwait(false);
             lock (_state) _loaded.Clear();
             var statuses = new List<McpServerStatus>();
@@ -191,15 +237,15 @@ public sealed class McpManager : IMcpManager
         finally { _gate.Release(); }
     }
 
-    internal async Task<ToolResult> SearchAsync(string? query, string? server, int limit,
+    internal async Task<ToolResult> SearchAsync(string? query, string? server, int limit, int offset,
         ToolContext context, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(context.SessionId)) return ToolResult.Fail("Tool discovery requires a conversation.");
-        await PrepareAsync(context.Workspace, ct).ConfigureAwait(false);
+        var workspace = context.SessionWorkspace ?? context.Workspace;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var workspace = _workspace!;
+            await PrepareLockedAsync(workspace, ct).ConfigureAwait(false);
             var enabled = _configs.Where(x => x.Value.Enabled).OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase).ToList();
             if (!string.IsNullOrWhiteSpace(server))
             {
@@ -208,15 +254,8 @@ public sealed class McpManager : IMcpManager
             }
             else if (string.IsNullOrWhiteSpace(query))
             {
-                return ToolResult.Ok(new JsonObject
-                {
-                    ["servers"] = new JsonArray(enabled.Select(x => (JsonNode)new JsonObject
-                    {
-                        ["name"] = x.Key, ["transport"] = x.Value.Transport,
-                        ["connected"] = _connections.Cached(workspace, x.Key, x.Value) is not null,
-                    }).ToArray()),
-                    ["hint"] = "Supply query and/or server to discover tools and load their schemas. Discovery does not execute the tools.",
-                }.ToJsonString(), "Listed MCP servers", mutated: false);
+                return ListServers(workspace, enabled.Where(x => context.NetworkEnabled || !IsRemote(x.Value)).ToArray(),
+                    offset, context.MaxOutputChars);
             }
             else
             {
@@ -276,6 +315,22 @@ public sealed class McpManager : IMcpManager
         finally { _gate.Release(); }
     }
 
+    private ToolResult ListServers(WorkspaceInfo workspace, KeyValuePair<string, McpServerConfig>[] servers,
+        int offset, int maxOutputChars)
+    {
+        var (page, next, omitted) = ContextPlanner.CatalogPage(servers, server => new JsonObject
+        {
+            ["name"] = server.Key, ["transport"] = server.Value.Transport,
+            ["connected"] = _connections.Cached(workspace, server.Key, server.Value) is not null,
+        }, offset, limit: 64, maxOutputChars - 220);
+        return ToolResult.Ok(new JsonObject
+        {
+            ["servers"] = page, ["nextOffset"] = next,
+            ["oversizedEntriesOmitted"] = omitted,
+            ["hint"] = "Supply query and/or server to discover tools and load their schemas. Discovery does not execute the tools.",
+        }.ToJsonString(), "Listed MCP servers", mutated: false);
+    }
+
     private void RefreshRegistrations()
     {
         foreach (var registration in _registrations) registration.Dispose();
@@ -318,7 +373,7 @@ public sealed class McpManager : IMcpManager
     private async Task<McpCallResult> CallAsync(string name, string tool, McpCatalog expected, JsonObject arguments, CancellationToken ct)
     {
         var workspace = _workspace ?? throw new McpException("MCP workspace is unavailable.");
-        var configs = LoadServerConfigs(workspace);
+        var configs = LoadServerConfigs(workspace, useCache: true);
         if (!configs.TryGetValue(name, out var config) || !config.Enabled) throw new McpException($"MCP server '{name}' is disabled or removed.");
         if (_connections.Fingerprint(name, config) != expected.Fingerprint)
             throw new McpException($"MCP server '{name}' changed configuration or authentication; use tool_search again.");
@@ -336,7 +391,8 @@ public sealed class McpManager : IMcpManager
     private async Task<string?> PromptAsync(string name, string prompt, McpCatalog expected, PromptRenderContext context, CancellationToken ct)
     {
         var workspace = _workspace;
-        if (workspace is null || !LoadServerConfigs(workspace).TryGetValue(name, out var config) || !config.Enabled) return null;
+        if (workspace is null || !MatchesWorkspace(workspace, context)
+            || !LoadServerConfigs(workspace, useCache: true).TryGetValue(name, out var config) || !config.Enabled) return null;
         if (_connections.Fingerprint(name, config) != expected.Fingerprint
             || !ReferenceEquals(_connections.Cached(workspace, name, config), expected)) return null;
         if (IsRemote(config) && !NetworkEnabled(context)) return null;
@@ -350,16 +406,30 @@ public sealed class McpManager : IMcpManager
                 : Task.FromResult<string?>(null), ct).ConfigureAwait(false);
     }
 
-    private string? CatalogInstruction(PromptRenderContext context)
+    internal ContextPlanner.PromptCatalog? BuildCatalog(PromptRenderContext context)
     {
-        if (!ReferenceEquals(_tools.Resolve(_search.Name), _search) || !VisibleTools(context).Contains(_search.Name)) return null;
+        if (_disposed || !ReferenceEquals(_tools.Resolve(_search.Name), _search)
+            || !VisibleTools(context).Contains(_search.Name)) return null;
+        var workspace = context.Workspace ?? _workspace;
+        if (workspace is null || !MatchesWorkspace(workspace, context)) return null;
         var networkEnabled = NetworkEnabled(context);
-        var names = _configs.Where(x => x.Value.Enabled && (networkEnabled || !IsRemote(x.Value)))
-            .Select(x => x.Key).Order(StringComparer.OrdinalIgnoreCase).Take(64).ToList();
-        return names.Count == 0 ? null : "MCP servers available for on-demand tool discovery: "
-            + JsonSerializer.Serialize(names, SeekClawJsonContext.Default.ListString)
-            + ". Use tool_search with a server and/or query to load relevant tool schemas before calling them. "
-            + "Tool discovery does not execute the remote tools. Returned tools remain subject to permissions and approvals.";
+        var entries = LoadServerConfigs(workspace, useCache: true)
+            .Where(x => x.Value.Enabled && (networkEnabled || !IsRemote(x.Value)))
+            .OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(x => new ContextPlanner.CatalogEntry(x.Key, "\n- " + ContextPlanner.CatalogName(x.Key),
+                IsRemote(x.Value) ? " (remote)" : " (local)"))
+            .ToArray();
+        return ContextPlanner.FitCatalog(entries, context.CatalogTokenBudget ?? ContextPlanner.MaxCatalogTokens,
+            "MCP servers. Use tool_search with a server or query to load tool schemas. Search does not execute tools or grant permissions.",
+            "Call tool_search without a query or server to list MCP servers.");
+    }
+
+    private static bool MatchesWorkspace(WorkspaceInfo workspace, PromptRenderContext context)
+    {
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (context.Workspace is { } requested)
+            return McpConnectionPool.Scope(requested) == McpConnectionPool.Scope(workspace);
+        return context.WorkspaceRoot is null || context.WorkspaceRoot.Equals(workspace.Root, pathComparison);
     }
 
     private static bool NetworkEnabled(PromptRenderContext context) => !context.Variables.TryGetValue("network", out var value)
@@ -402,6 +472,10 @@ public sealed class McpManager : IMcpManager
             _registrations.Clear();
             _searchRegistration?.Dispose();
             _catalogRegistration.Dispose();
+            _workspace = null;
+            _configs = new Dictionary<string, McpServerConfig>();
+            _binding = null;
+            lock (_configCacheGate) _configCache.Clear();
             lock (_state) { _status.Clear(); _loaded.Clear(); }
             if (_ownsConnections) await _connections.DisposeAsync().ConfigureAwait(false);
         }

@@ -28,7 +28,8 @@ public sealed class SubAgentControlTool(IPromptProvider prompts, SubAgentRunner 
         if (string.IsNullOrWhiteSpace(name)) name = null;
         try
         {
-            JsonNode result = GetString(args, "action") switch
+            var action = GetString(args, "action");
+            JsonNode result = action switch
             {
                 "spawn" => await runner.StartAsync(new SubAgentTaskRequest(GetString(args, "role") ?? "general",
                     GetString(args, "task") ?? "", GetString(args, "model"), GetBool(args, "worktree"), name,
@@ -40,6 +41,25 @@ public sealed class SubAgentControlTool(IPromptProvider prompts, SubAgentRunner 
                 "cancel" => await tasks.CancelAsync(parent, id, ct).ConfigureAwait(false),
                 _ => throw new ArgumentException("Unknown sub-agent action."),
             };
+            if (context.Ultra is { } ultra)
+            {
+                if (result is JsonArray list)
+                {
+                    foreach (var item in list.OfType<JsonObject>())
+                        if (item["status"]?.GetValue<string>() != "running" && item["id"]?.GetValue<string>() is { } completed)
+                            ultra.CollectChild(completed);
+                }
+                else if (result is JsonObject record && record["id"]?.GetValue<string>() is { } taskId)
+                {
+                    if (record["status"]?.GetValue<string>() != "running" || GetBool(args, "leave_running"))
+                        ultra.CollectChild(taskId);
+                    else if (action is "spawn" or "send" or "followup" && record["runId"]?.GetValue<string>() is { } runId)
+                    {
+                        var (completion, stop) = tasks.ObserveRun(parent, taskId, runId);
+                        ultra.TrackChild(taskId, completion, record["instructionQueued"]?.GetValue<bool>() == true ? null : stop);
+                    }
+                }
+            }
             return ToolResult.Ok(result.ToJsonString(), mutated: false);
         }
         catch (SubAgentBusyException ex)

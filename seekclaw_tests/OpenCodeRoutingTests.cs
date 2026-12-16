@@ -172,6 +172,7 @@ public sealed class OpenCodeRoutingTests : IDisposable
 
     [Theory]
     [InlineData(429, "quota exceeded", "opencode_go_quota", false)]
+    [InlineData(429, "Per-minute quota exceeded.", "opencode_go_throttled", true)]
     [InlineData(429, "Too many requests", "opencode_go_throttled", true)]
     [InlineData(403, "workspace privacy policy", "opencode_go_privacy", false)]
     [InlineData(402, "insufficient balance", "opencode_go_billing", false)]

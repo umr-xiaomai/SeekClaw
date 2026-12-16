@@ -2,6 +2,7 @@ import type { ModelReasoningCapabilities, ResolvedModelReasoning } from './model
 import { parseConversationWidgets } from './conversation-widgets'
 import { countDiffLines } from './diff-parser'
 import { isInternalUserMessage } from './internal-messages'
+import type { HistoryDetailFactory } from './history-details'
 import type {
   ChatMessage,
   FileAttachment,
@@ -54,6 +55,7 @@ export interface RuntimeSessionHeader {
   hasStarted?: boolean
   reasoningLevel?: string
   modelRef?: string | null
+  approvalMode?: string | null
   networkEnabled?: boolean
   llmRounds?: number
   executionSteps?: number
@@ -70,7 +72,9 @@ export interface RuntimeSession extends RuntimeSessionHeader {
   messages: Array<{
     role: 'user' | 'assistant' | 'tool'
     text: string
-    images?: ImageAttachment[]
+    historyMessageId?: string
+    transcriptIndex?: number
+    images?: Array<ImageAttachment & { historyImageIndex?: number }>
     thinking?: string
     modelRef?: string
     finishReason?: string | null
@@ -79,11 +83,15 @@ export interface RuntimeSession extends RuntimeSessionHeader {
     viewedImages?: Array<{ id: string; name: string }>
     contextCompacted?: boolean
     toolBatchId?: string
-    toolCalls?: Array<{ id?: string; name: string; detail?: string; input?: string }>
+    toolCalls?: Array<{ id?: string; name: string; detail?: string; input?: string; historyInputIndex?: number }>
     toolCallId?: string
     toolName?: string
     toolSuccess?: boolean
     toolDiff?: string
+    historyToolDiff?: boolean
+    historyToolResult?: boolean
+    toolAddedLines?: number
+    toolRemovedLines?: number
     toolFilePath?: string
     toolContent?: Array<Record<string, unknown>> | null
     toolStructuredContent?: unknown
@@ -257,13 +265,20 @@ export function mergeSubAgentActivities(messages: ChatMessage[], previous: ChatM
 function retainLiveMessageIds(messages: ChatMessage[], previous: ChatMessage[], sessionId: string): void {
   if (!previous.length) return
   const oldMessages = previous.filter((message) => !isInternalUserMessage(message))
+  const byHistoryId = new Map(oldMessages.flatMap((message) => message.historyMessageId
+    ? [[message.historyMessageId, message] as const] : []))
   let visibleIndex = 0
   for (const message of messages) {
     if (isInternalUserMessage(message)) continue
+    const stored = message.historyMessageId ? byHistoryId.get(message.historyMessageId) : undefined
     const old = oldMessages[visibleIndex++]
+    if (stored) {
+      message.id = stored.id
+      continue
+    }
     // Stored ids use raw transcript positions. Only carry renderer ids across
     // snapshots so a shifted stored id cannot collide with a different row.
-    if (!old || old.role !== message.role || old.id.startsWith(`${sessionId}:`)) continue
+    if (!old || old.historyMessageId || old.role !== message.role || old.id.startsWith(`${sessionId}:`)) continue
     const sameCall = message.tools?.some((tool) => old.tools?.some((previousTool) => previousTool.id === tool.id))
     const sameText = Boolean(message.content) && old.content === message.content
     const sameAttachment = message.images?.some((image) => old.images?.some((previousImage) => previousImage.id === image.id))
@@ -275,57 +290,81 @@ function validTranscriptTime(value: number | undefined): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
 }
 
-export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] = []): ChatMessage[] {
+export function historyMessageKey(sessionId: string, reference: string): string {
+  return `${sessionId}:history:${reference}`
+}
+
+export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] = [], detail?: HistoryDetailFactory): ChatMessage[] {
   const messages: ChatMessage[] = []
   const resultCallIds = new Set<string>()
   let assistant: ChatMessage | undefined
+  let orphan: ChatMessage | undefined
+  let batchId: string | undefined
   saved.messages.forEach((item, index) => {
+    const position = item.transcriptIndex ?? index
+    const reference = item.historyMessageId
+    const id = reference ? historyMessageKey(saved.id, reference) : `${saved.id}:${position}`
+    const timestamp = validTranscriptTime(item.timestamp)
+    const createdAt = timestamp ?? new Date(saved.createdAt).getTime() + position
     if (item.role === 'tool') {
-      if (assistant) {
-        assistant.tools ??= []
-        const callId = item.toolCallId?.trim() ? item.toolCallId : undefined
-        const toolName = item.toolName
-        const matchedById = callId ? assistant.tools.find((activity) => activity.callId === callId) : undefined
-        // Legacy results can match by name when either side lacks an id.
-        const tool = matchedById ?? (toolName ? assistant.tools.find((activity) =>
-          activity.state === 'interrupted'
-          && (!activity.callId || (!callId && !resultCallIds.has(activity.callId)))
-          && activity.name.toLowerCase() === toolName.toLowerCase()) : undefined)
-        const name = tool?.name || toolName
-        if (!name) return
-        const hydrated: ToolActivity = tool ?? {
-          id: callId ?? `${saved.id}:tool:${index}`,
-          callId,
-          name,
-          state: 'done'
-        }
-        hydrated.callId ??= callId
-        hydrated.finishedAt = validTranscriptTime(item.timestamp)
-        hydrated.batchId ??= saved.messages[assistant.transcriptIndex!]?.toolBatchId
-        hydrated.state = item.toolSuccess === false ? 'error' : 'done'
-        hydrated.output = item.text
-        hydrated.content = item.toolContent ?? undefined
-        hydrated.structuredContent = item.toolStructuredContent ?? undefined
-        hydrated.metadata = item.toolMetadata ?? undefined
-        hydrated.widgets = parseConversationWidgets(item.toolWidgets)
-        if (item.toolFilePath) {
-          hydrated.filePath = item.toolFilePath
-          if (!hydrated.detail) hydrated.detail = item.toolFilePath
-        }
-        if (item.toolDiff) {
-          hydrated.diff = item.toolDiff
-          const counts = countDiffLines(item.toolDiff)
-          hydrated.addedLines = counts.addedLines
-          hydrated.removedLines = counts.removedLines
-        }
-        if (!hydrated.detail && item.text && !item.text.includes('\n')) {
-          hydrated.detail = item.text
-        }
-        if (!tool) assistant.tools.push(hydrated)
+      // A page can start inside a tool exchange. Rehydrating with the older
+      // assistant row uses the original calls and no longer needs this bubble.
+      let owner = assistant ?? orphan
+      if (!owner) {
+        owner = orphan = { id, historyMessageId: reference, transcriptIndex: position, role: 'assistant',
+          content: '', state: 'done', createdAt }
+        messages.push(owner)
       }
+      const tools = owner.tools ??= []
+      const callId = item.toolCallId?.trim() ? item.toolCallId : undefined
+      const toolName = item.toolName
+      const matchedById = callId ? tools.find((activity) => activity.callId === callId) : undefined
+      // Legacy results can match by name when either side lacks an id.
+      const tool = matchedById ?? (toolName ? tools.find((activity) =>
+        activity.state === 'interrupted'
+        && (!activity.callId || (!callId && !resultCallIds.has(activity.callId)))
+        && activity.name.toLowerCase() === toolName.toLowerCase()) : undefined)
+      const name = tool?.name || toolName || (orphan ? 'tool' : undefined)
+      if (!name) return
+      const hydrated: ToolActivity = tool ?? {
+        id: callId ?? `${saved.id}:tool:${position}`,
+        callId,
+        name,
+        state: 'done'
+      }
+      hydrated.callId ??= callId
+      hydrated.finishedAt = timestamp
+      hydrated.batchId ??= batchId ?? item.toolBatchId
+      hydrated.state = item.toolSuccess === false ? 'error' : 'done'
+      hydrated.output = item.text
+      hydrated.content = item.toolContent ?? undefined
+      hydrated.structuredContent = item.toolStructuredContent ?? undefined
+      hydrated.metadata = item.toolMetadata ?? undefined
+      hydrated.widgets = parseConversationWidgets(item.toolWidgets)
+      if (reference && detail) {
+        if (item.historyToolResult) hydrated.historyResult = detail(reference, 'toolResult')
+        if (item.historyToolDiff) hydrated.historyDiff = detail(reference, 'diff')
+      }
+      hydrated.addedLines = item.toolAddedLines
+      hydrated.removedLines = item.toolRemovedLines
+      if (item.toolFilePath) {
+        hydrated.filePath = item.toolFilePath
+        if (!hydrated.detail) hydrated.detail = item.toolFilePath
+      }
+      if (item.toolDiff) {
+        hydrated.diff = item.toolDiff
+        const counts = countDiffLines(item.toolDiff)
+        hydrated.addedLines = counts.addedLines
+        hydrated.removedLines = counts.removedLines
+      }
+      if (!hydrated.detail && item.text && !item.text.includes('\n')) {
+        hydrated.detail = item.text
+      }
+      if (!tool) tools.push(hydrated)
       return
     }
 
+    orphan = undefined
     let messageContent = item.text
     let messageFiles: FileAttachment[] | undefined
     if (item.role === 'user' && item.text) {
@@ -335,11 +374,14 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
     }
 
     const message: ChatMessage = {
-      id: `${saved.id}:${index}`,
-      transcriptIndex: index,
+      id,
+      historyMessageId: reference,
+      transcriptIndex: position,
       role: item.role,
       content: messageContent,
-      images: item.images,
+      images: item.images?.map(({ historyImageIndex, ...image }) =>
+        reference && detail && historyImageIndex !== undefined
+          ? { ...image, historyData: detail(reference, 'image', historyImageIndex) } : image),
       files: messageFiles,
       thinking: item.thinking,
       modelRef: item.modelRef,
@@ -348,7 +390,7 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
       tools: item.toolCalls?.map((call, callIndex) => {
         const callId = call.id?.trim() ? call.id : undefined
         return {
-          id: callId ?? `${saved.id}:tool-call:${index}:${callIndex}`,
+          id: callId ?? `${saved.id}:tool-call:${position}:${callIndex}`,
           callId,
           batchId: item.toolBatchId,
           // A synthetic exchange is saved after execution. Its assistant timestamp is not a launch time.
@@ -356,6 +398,8 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
           name: call.name,
           detail: call.detail,
           input: call.input,
+          historyInput: reference && detail && call.historyInputIndex !== undefined
+            ? detail(reference, 'toolInput', call.historyInputIndex) : undefined,
           // The assistant requested this call. Only a tool result confirms that it settled.
           state: 'interrupted'
         }
@@ -364,12 +408,13 @@ export function hydrateMessages(saved: RuntimeSession, previous: ChatMessage[] =
         ? (item.errorMessage || item.finishReason === 'error' ? 'error' : 'done')
         : undefined,
       errorMessage: item.errorMessage ?? undefined,
-      createdAt: validTranscriptTime(item.timestamp) ?? new Date(saved.createdAt).getTime() + index
+      createdAt
     }
     messages.push(message)
 
     if (item.role !== 'assistant') return
     assistant = message
+    batchId = item.toolBatchId
     resultCallIds.clear()
     if (!item.toolCalls?.length) return
     // Reserve the calls with exact matches before handling an earlier result without an id.
@@ -394,6 +439,11 @@ export function sessionStats(saved: RuntimeSession): ThreadStats {
     outputTokens: saved.outputTokens ?? 0,
     outputElapsedMs: saved.outputElapsedMs ?? 0
   }
+}
+
+export function daemonErrorDetail(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.replace(/^Error invoking remote method 'daemon:request': (?:Error: )?/, '')
 }
 
 export function sessionScope(thread: ThreadItem, project?: ProjectItem): Record<string, unknown> {

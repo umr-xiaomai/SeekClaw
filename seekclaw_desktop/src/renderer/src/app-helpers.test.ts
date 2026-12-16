@@ -110,6 +110,29 @@ describe('formatMessageTime', () => {
 })
 
 describe('hydrateMessages', () => {
+  it('keeps leading tool results visible with their original row identity', () => {
+    const patch = '--- a/demo.ts\n+++ b/demo.ts\n@@ -1 +1 @@\n-old\n+new'
+    const timestamp = 1757890000000
+    const messages = hydrateMessages({
+      id: 'session', createdAt: '2026-11-24T00:00:00Z', updatedAt: '2026-11-24T00:00:03Z',
+      messages: [
+        { role: 'tool', text: 'updated', historyMessageId: 'edit-row', transcriptIndex: 64, timestamp,
+          toolCallId: 'edit', toolName: 'edit_file', toolFilePath: 'demo.ts', toolDiff: patch },
+        { role: 'tool', text: 'failed', historyMessageId: 'read-row', transcriptIndex: 65,
+          toolCallId: 'read', toolSuccess: false },
+        { role: 'assistant', text: 'answer', historyMessageId: 'answer-row', transcriptIndex: 66 }
+      ]
+    })
+    expect(messages).toMatchObject([
+      { id: 'session:history:edit-row', historyMessageId: 'edit-row', transcriptIndex: 64,
+        role: 'assistant', content: '', createdAt: timestamp, tools: [
+          { callId: 'edit', name: 'edit_file', output: 'updated', diff: patch, addedLines: 1, removedLines: 1 },
+          { callId: 'read', name: 'tool', output: 'failed', state: 'error' }
+        ] },
+      { historyMessageId: 'answer-row', transcriptIndex: 66, content: 'answer' }
+    ])
+  })
+
   it('keeps live turn keys and raw transcript positions after saving tool and internal records', () => {
     const hydrated = hydrateMessages({
       id: 'session', createdAt: '2026-11-24T00:00:00Z', updatedAt: '2026-11-24T00:00:03Z',
@@ -133,6 +156,19 @@ describe('hydrateMessages', () => {
     expect(hydrated.map(({ id, transcriptIndex }) => [id, transcriptIndex])).toEqual([
       ['live-user', 0], ['session:1', 1], ['live-tool', 2], ['live-answer', 4],
       ['live-followup', 5], ['live-followup-answer', 6]
+    ])
+  })
+
+  it('keeps a live message key attached to its saved row when older messages are prepended', () => {
+    const recent = { role: 'assistant' as const, text: 'answer', historyMessageId: 'recent', transcriptIndex: 68 }
+    const saved = { id: 'session', createdAt: '2026-11-24T00:00:00Z', updatedAt: '2026-11-24T00:00:03Z' }
+    const latest = hydrateMessages({ ...saved, messages: [recent] }, [
+      { id: 'live-answer', role: 'assistant', content: 'answer', createdAt: 1 }
+    ])
+
+    const merged = hydrateMessages({ ...saved, messages: [{ ...recent, historyMessageId: 'older', transcriptIndex: 67 }, recent] }, latest)
+    expect(merged.map(({ id, historyMessageId, transcriptIndex }) => [id, historyMessageId, transcriptIndex])).toEqual([
+      ['session:history:older', 'older', 67], ['live-answer', 'recent', 68]
     ])
   })
 

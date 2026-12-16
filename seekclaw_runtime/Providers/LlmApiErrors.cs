@@ -5,13 +5,18 @@ using SeekClaw.Runtime.Configuration;
 
 namespace SeekClaw.Runtime.Providers;
 
+internal readonly record struct LlmRetryTiming(TimeSpan? Delay, DateTimeOffset? Deadline);
+
 internal static partial class LlmApiErrors
 {
     public static bool IsJson(string? mediaType) => mediaType is not null
         && (mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
             || mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
 
-    public static LlmException FromBody(string providerId, int status, string body, TimeSpan? retryAfter)
+    public static LlmException FromBody(string providerId, int status, string body, TimeSpan? retryAfter) =>
+        FromBody(providerId, status, body, new LlmRetryTiming(retryAfter, null));
+
+    public static LlmException FromBody(string providerId, int status, string body, LlmRetryTiming retryAfter)
     {
         JsonNode? payload = null;
         try { payload = JsonNode.Parse(body); }
@@ -25,7 +30,7 @@ internal static partial class LlmApiErrors
             || IsContextCode(ReadCode(root["code"])) || IsContextCode(ReadString(root["type"])));
 
     public static LlmException FromPayload(string prefix, JsonNode? payload, int? status = null,
-        bool retryable = false, TimeSpan? retryAfter = null, string? fallback = null)
+        bool retryable = false, LlmRetryTiming retryAfter = default, string? fallback = null)
     {
         var root = payload as JsonObject;
         var nested = root?["error"] as JsonObject;
@@ -36,20 +41,23 @@ internal static partial class LlmApiErrors
             ?? ReadString(root?["message"]) ?? fallback ?? payload?.ToJsonString();
         if (string.IsNullOrWhiteSpace(detail)) detail = "(empty body)";
         if (detail.Length > 400 && fallback == detail) detail = detail[..400];
-        return new LlmException($"{prefix}: {detail}", status, retryable)
+        var quotaExhausted = IsQuotaExhaustion(status, code, type, detail);
+        return new LlmException($"{prefix}: {detail}", status, retryable && !quotaExhausted)
         {
-            ErrorCode = code ?? DeepSeekOptimizationPolicy.ClassifyErrorCode(status, detail),
+            ErrorCode = code ?? (quotaExhausted ? "QUOTA" : status == 429 ? "RATE_LIMIT"
+                : DeepSeekOptimizationPolicy.ClassifyErrorCode(status, detail)),
             ErrorType = type,
             ErrorParameter = parameter,
-            RetryAfter = retryAfter,
+            RetryAfter = retryAfter.Delay,
+            RetryAt = retryAfter.Deadline,
         };
     }
 
     internal static LlmException FromResponsePayload(ProviderConfig provider, string prefix, JsonNode? payload,
-        int status, bool retryable = false, TimeSpan? retryAfter = null, string? fallback = null)
+        int status, bool retryable = false, LlmRetryTiming retryAfter = default, string? fallback = null)
     {
         if (!OpenCodeRouting.IsActive(provider))
-            return FromPayload(prefix, payload, status, retryable, fallback: fallback);
+            return FromPayload(prefix, payload, status, retryable, retryAfter, fallback);
 
         // The streaming connection can return 200 even when the gateway error frame
         // carries the upstream status. Keep that status for route and quota diagnostics.
@@ -77,6 +85,58 @@ internal static partial class LlmApiErrors
 
     public static LlmContextOverflowException ContextOverflow(ModelInfo candidate, LlmException failure) =>
         new(candidate, failure);
+
+    internal static bool IsQuotaExhaustion(LlmException failure) =>
+        IsQuotaExhaustion(failure.StatusCode, failure.ErrorCode, failure.ErrorType, failure.Message);
+
+    private static bool IsQuotaExhaustion(int? status, string? code, string? type, string detail)
+    {
+        static bool IsQuotaCode(string? value) => value?.Trim().ToLowerInvariant() is
+            "insufficient_quota" or "quota_exceeded" or "opencode_go_quota"
+            or "billing_hard_limit_reached" or "insufficient_balance";
+        return IsQuotaCode(code) || IsQuotaCode(type)
+            || (status == 429 && !IsRateLimitCode(code) && !IsRateLimitCode(type)
+                && (code?.Equals("quota", StringComparison.OrdinalIgnoreCase) == true
+                    || type?.Equals("quota", StringComparison.OrdinalIgnoreCase) == true
+                    || (!IsShortRateWindow(detail) && QuotaExhaustionMessage().IsMatch(detail))));
+    }
+
+    [GeneratedRegex(@"\b(?:insufficient[_ ]quota|quota (?:has been )?(?:exhausted|exceeded)|exceeded your current quota|billing hard limit|insufficient balance|insufficient credits)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex QuotaExhaustionMessage();
+
+    internal static bool IsShortRateWindow(string detail) => ShortRateWindow().IsMatch(detail);
+
+    [GeneratedRegex(@"\b(?:(?:per[ -]+|each +)(?:second|minute|hour)|(?:requests?|tokens?)/\s*(?:second|minute|hour)|rpm|tpm|rps|tps)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ShortRateWindow();
+
+    internal static bool IsRateLimitFailure(LlmException failure) =>
+        failure.ContainsRateLimitFailure || failure.StatusCode == 429 || IsQuotaExhaustion(failure)
+        || IsRateLimitCode(failure.ErrorCode) || IsRateLimitCode(failure.ErrorType);
+
+    private static bool IsRateLimitCode(string? value) => value?.Trim().ToLowerInvariant() is
+        "rate_limit" or "rate_limit_error" or "rate_limit_exceeded" or "opencode_go_throttled";
+
+    internal static string UserMessage(LlmException failure)
+    {
+        if (failure.ContainsRateLimitFailure || RateLimitHint(failure) is not { } hint) return failure.Message;
+        return hint + "\n" + failure.Message;
+    }
+
+    internal static string? RateLimitHint(LlmException failure)
+    {
+        if (!IsRateLimitFailure(failure)) return null;
+        var quotaExhausted = IsQuotaExhaustion(failure);
+        var help = failure.ContainsRateLimitFailure
+            ? "模型请求因限流或额度不足失败，请检查供应商或切换模型。"
+            : quotaExhausted
+            ? "模型服务额度已耗尽，请检查账户额度或切换模型。"
+            : "模型服务暂时限流，请稍后重试或切换模型。";
+        if (failure.RetryAt is { } retryAt)
+            help += $"服务商建议重试时间：{retryAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", System.Globalization.CultureInfo.InvariantCulture)}。";
+        return help;
+    }
 
     private static bool IsContextCode(string? code) => code?.Trim().ToLowerInvariant() is
         "context_length_exceeded" or "context_window_exceeded" or "model_context_window_exceeded"

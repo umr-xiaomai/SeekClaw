@@ -52,6 +52,116 @@ public sealed class McpDiscoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task ServerCatalog_UsesRequestWorkspaceAndReadsChangedOrRemovedConfig()
+    {
+        WorkspaceInfo Project(string name) => new()
+        {
+            Root = Path.Combine(_directory, name),
+            ProjectKinds = [],
+            ProjectStateDirectory = Directory.CreateDirectory(Path.Combine(_directory, "state", name)).FullName,
+            Config = new WorkspaceConfig
+            {
+                Mcp = new McpConfig
+                {
+                    Servers = new Dictionary<string, McpServerConfig> { ["stale"] = new() { Command = "unused" } },
+                },
+            },
+        };
+
+        var first = Project("first");
+        var second = Project("second");
+        await File.WriteAllTextAsync(first.ConfigFile, """{"mcp":{"servers":{"alpha":{"command":"unused"}}}}""");
+        await File.WriteAllTextAsync(second.ConfigFile, """{"mcp":{"servers":{"bravo":{"command":"unused"}}}}""");
+        var factory = new FakeFactory();
+        await using var pool = new McpConnectionPool(transportFactory: factory.Create);
+        var prompts = new PromptRegistry();
+        var tools = new ToolRegistry();
+        await using var manager = new McpManager(Config(), tools, prompts, connections: pool);
+        await manager.PrepareAsync(second, CancellationToken.None);
+        var resolver = Assert.Single(prompts.All, x => x.Id == "mcp:catalog").Resolver;
+        ValueTask<string?> Catalog(WorkspaceInfo workspace) => resolver(new PromptRenderContext
+        {
+            Workspace = workspace, WorkspaceRoot = workspace.Root,
+            Variables = new Dictionary<string, string> { ["tool"] = "tool_search" },
+        }, CancellationToken.None);
+
+        Assert.Contains("- alpha", await Catalog(first));
+        Assert.DoesNotContain("- bravo", await Catalog(first));
+        Assert.Contains("- bravo", await Catalog(second));
+        var timestamp = File.GetLastWriteTimeUtc(first.ConfigFile);
+        await File.WriteAllTextAsync(first.ConfigFile, """{"mcp":{"servers":{"delta":{"command":"unused"}}}}""");
+        File.SetLastWriteTimeUtc(first.ConfigFile, timestamp);
+        Assert.Contains("- delta", await Catalog(first));
+        Assert.DoesNotContain("- alpha", await Catalog(first));
+        manager.LoadServerConfigs(first)["delta"].Enabled = false;
+        Assert.Contains("- delta", await Catalog(first));
+        await File.WriteAllTextAsync(first.ConfigFile, "{invalid");
+        await Assert.ThrowsAsync<McpException>(() => Catalog(first).AsTask());
+        File.Delete(first.ConfigFile);
+        Assert.Null(await Catalog(first));
+        Assert.Contains("- bravo", await Catalog(second));
+        Assert.Empty(factory.Transports);
+    }
+
+    [Fact]
+    public async Task ServerCatalog_ListsBeyondOldLimitAndPagesOfflineWithoutConnecting()
+    {
+        var config = Config(Enumerable.Range(0, 68).Select(i => $"local-{i:00}").ToArray());
+        config.Config.Mcp.Servers["remote"] = new McpServerConfig { Transport = "http", Url = "https://example.invalid" };
+        var factory = new FakeFactory();
+        await using var pool = new McpConnectionPool(transportFactory: factory.Create);
+        var tools = new ToolRegistry();
+        await using var manager = new McpManager(config, tools, new PromptRegistry(), connections: pool);
+        var workspace = Workspace();
+        PromptRenderContext Render(int budget) => new()
+        {
+            Workspace = workspace, WorkspaceRoot = workspace.Root, CatalogTokenBudget = budget,
+            Variables = new Dictionary<string, string> { ["tool"] = "tool_search", ["network"] = "disabled" },
+        };
+
+        var large = manager.BuildCatalog(Render(ContextPlanner.MaxCatalogTokens));
+        Assert.NotNull(large);
+        Assert.Equal(68, large.Entries.Count);
+        Assert.DoesNotContain(large.Entries, entry => entry.Name == "remote");
+        var small = manager.BuildCatalog(Render(16));
+        Assert.Equal("Call tool_search without a query or server to list MCP servers.", small?.Text);
+
+        var tool = Assert.IsType<McpToolSearchTool>(tools.Resolve("tool_search"));
+        var context = Context("offline", workspace, network: false);
+        var first = JsonNode.Parse((await tool.ExecuteAsync(new(), context, CancellationToken.None)).Output)!;
+        Assert.Equal(64, first["servers"]!.AsArray().Count);
+        var second = JsonNode.Parse((await tool.ExecuteAsync(new() { ["offset"] = first["nextOffset"]!.GetValue<int>() },
+            context, CancellationToken.None)).Output)!;
+        Assert.Equal(new[] { "local-64", "local-65", "local-66", "local-67" },
+            second["servers"]!.AsArray().Select(node => node!["name"]!.GetValue<string>()));
+        Assert.Null(second["nextOffset"]);
+        Assert.Empty(factory.Transports);
+    }
+
+    [Fact]
+    public async Task SameServerName_WithSeparateWorkspaceStateDoesNotShareConnection()
+    {
+        WorkspaceInfo Project(string state) => new()
+        {
+            Root = _directory, ProjectKinds = [],
+            ProjectStateDirectory = Directory.CreateDirectory(Path.Combine(_directory, state)).FullName,
+        };
+        var first = Project("first-state");
+        var second = Project("second-state");
+        var factory = new FakeFactory();
+        await using var pool = new McpConnectionPool(transportFactory: factory.Create);
+        var firstTools = new ToolRegistry();
+        var secondTools = new ToolRegistry();
+        await using var firstManager = new McpManager(Config("files"), firstTools, new PromptRegistry(), connections: pool);
+        await using var secondManager = new McpManager(Config("files"), secondTools, new PromptRegistry(), connections: pool);
+
+        Assert.True((await Search(firstTools, Context("first", first), "files", "read_file")).Success);
+        Assert.True((await Search(secondTools, Context("second", second), "files", "read_file")).Success);
+        Assert.Equal(2, factory.Transports.Count);
+        Assert.All(factory.Transports, transport => Assert.False(transport.Disposed));
+    }
+
+    [Fact]
     public async Task Search_LoadsOnlySelectedSchemas_WithoutCallingTools_AndResetPreventsGuessedCalls()
     {
         var factory = new FakeFactory();
@@ -554,6 +664,7 @@ public sealed class McpDiscoveryTests : IDisposable
         Assert.Equal("done", result.Text);
         Assert.Equal(3, model.Requests.Count);
         Assert.Contains("Use the tools declared for this request.", model.Requests[0].System);
+        Assert.Contains("- files (local)", model.Requests[0].System);
         Assert.Equal(model.Requests[0].System, model.Requests[1].System);
         Assert.Equal(model.Requests[0].System, model.Requests[2].System);
         Assert.Contains(model.Requests[0].Tools, tool => tool.Name == "tool_search");

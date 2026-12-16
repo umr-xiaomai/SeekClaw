@@ -1,25 +1,36 @@
 <script setup lang="ts">
-import { MessageSquare, Search, X } from '@lucide/vue'
+import { Archive, ArchiveRestore, MessageSquare, Search, X } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { vAppOverlay } from '../app-overlay'
-import { adjacentSearchIndex, type SearchResult, type SearchScope } from '../workspace-search'
+import { adjacentSearchIndex, type SearchResult, type SearchScope, type TaskSearchFilter } from '../workspace-search'
 
 const props = defineProps<{
   open: boolean
   scope: SearchScope
   query: string
+  taskFilter: TaskSearchFilter
   results: SearchResult[]
   canSearchConversation: boolean
   conversationLoading: boolean
   selectedHitId: string
+  restorePending: string
+  restoreError: string
 }>()
 const emit = defineEmits<{
   close: []
   closed: []
   select: [id: string]
+  restore: [id: string]
   'update:scope': [scope: SearchScope]
   'update:query': [query: string]
+  'update:taskFilter': [filter: TaskSearchFilter]
 }>()
+
+const taskFilters = [
+  { id: 'active', label: '未归档' },
+  { id: 'archived', label: '已归档' },
+  { id: 'all', label: '全部' }
+] as const
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const input = ref<HTMLInputElement | null>(null)
@@ -48,10 +59,14 @@ watch(() => props.open, async open => {
   revealHighlighted()
 })
 
-watch([() => props.query, () => props.scope, () => props.open], () => {
+watch([() => props.query, () => props.scope, () => props.open, () => props.taskFilter], () => {
   const selected = props.scope === 'conversation' ? props.results.findIndex(result => result.id === props.selectedHitId) : -1
   highlightedIndex.value = selected >= 0 ? selected : 0
 }, { flush: 'post' })
+
+watch(() => props.results.length, length => {
+  highlightedIndex.value = length ? Math.min(Math.max(0, highlightedIndex.value), length - 1) : -1
+})
 
 function changeScope(scope: SearchScope): void {
   emit('update:scope', scope)
@@ -93,7 +108,7 @@ function handleKeydown(event: KeyboardEvent): void {
     if (event.target !== input.value && !onResult) return
     event.preventDefault()
     highlightedIndex.value = adjacentSearchIndex(highlightedIndex.value, props.results.length, event.key === 'ArrowDown' ? 1 : -1)
-    if (onResult) resultsList.value?.querySelectorAll('button')[highlightedIndex.value]?.focus({ preventScroll: true })
+    if (onResult) resultsList.value?.querySelectorAll<HTMLElement>('[data-search-result]')[highlightedIndex.value]?.focus({ preventScroll: true })
     revealHighlighted()
   }
 }
@@ -114,26 +129,38 @@ function handleKeydown(event: KeyboardEvent): void {
               @click="clearOrClose"><X :size="16" aria-hidden="true" /></button>
           </div>
 
-          <div class="search-body">
-            <div class="search-heading">
-              <span>{{ scope === 'global' ? (query.trim() ? '任务' : '最近任务') : '会话消息' }}</span>
-              <span v-if="scope === 'conversation' && query.trim() && !conversationLoading" data-search-count role="status">{{ results.length }} 条结果</span>
+          <div class="search-heading">
+            <span>{{ scope === 'global' ? (query.trim() ? '任务' : '最近任务') : '会话消息' }}</span>
+            <div v-if="scope === 'global'" class="search-filters" role="group" aria-label="归档状态">
+              <button v-for="filter in taskFilters" :key="filter.id" type="button" :data-search-filter="filter.id"
+                :aria-pressed="taskFilter === filter.id" @click="emit('update:taskFilter', filter.id)">{{ filter.label }}</button>
             </div>
+            <span v-if="scope === 'conversation' && query.trim() && !conversationLoading" data-search-count role="status">{{ results.length }} 条结果</span>
+          </div>
+          <div class="search-body">
+            <p v-if="scope === 'global' && restoreError" class="search-empty" role="alert">{{ restoreError }}</p>
             <ul v-if="results.length" ref="resultsList" class="search-results" :aria-label="scope === 'global' ? '任务结果' : '会话消息结果'">
-              <li v-for="(result, index) in results" :key="result.id">
+              <li v-for="(result, index) in results" :key="result.id" class="search-result-row">
                 <button type="button" class="search-result" :class="{ 'is-highlighted': highlightedIndex === index }"
                   data-search-result :data-search-hit="scope === 'conversation' ? result.id : undefined"
                   :aria-current="scope === 'conversation' && result.id === selectedHitId ? 'true' : undefined"
                   :title="result.title" :tabindex="index === highlightedIndex ? 0 : -1" @focus="highlightedIndex = index"
                   @click="emit('select', result.id)">
-                  <MessageSquare :size="15" :stroke-width="1.7" aria-hidden="true" />
+                  <component :is="result.archived ? Archive : MessageSquare" :size="15" :stroke-width="1.7" aria-hidden="true" />
                   <span class="result-title">{{ result.title }}</span>
                   <span v-if="result.detail" class="result-detail">{{ result.detail }}</span>
+                  <span v-if="result.archived" class="result-archived">已归档</span>
+                </button>
+                <button v-if="result.canRestore" type="button" class="icon-button search-restore" data-search-restore
+                  :aria-label="`恢复任务 ${result.title}`" title="恢复任务" :aria-disabled="Boolean(restorePending) || undefined"
+                  :aria-busy="restorePending === result.id || undefined" @click="!restorePending && emit('restore', result.id)">
+                  <ArchiveRestore :size="15" :stroke-width="1.7" aria-hidden="true" />
                 </button>
               </li>
             </ul>
             <p v-else class="search-empty" role="status">{{ conversationLoading && scope === 'conversation'
-              ? '正在加载会话…' : query.trim() ? '没有匹配的结果' : scope === 'conversation' ? '输入关键词搜索消息' : '暂无任务' }}</p>
+              ? '正在加载会话…' : query.trim() ? '没有匹配的结果' : scope === 'conversation' ? '输入关键词搜索消息'
+                : taskFilter === 'archived' ? '暂无已归档任务' : '暂无任务' }}</p>
           </div>
 
           <footer class="search-scopes" role="group" aria-label="搜索范围">
@@ -210,14 +237,17 @@ function handleKeydown(event: KeyboardEvent): void {
 .search-body { min-height: 0; overflow: auto; padding: 6px; }
 .search-heading {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 9px;
+  padding: 7px 15px 3px;
   color: var(--text-muted);
   font-size: 12px;
 }
 .search-results { list-style: none; padding: 0; margin: 0; }
-.search-result, .search-scopes button {
+.search-result, :is(.search-filters, .search-scopes) button {
   background: transparent;
   border: 0;
   border-radius: var(--radius-control);
@@ -226,14 +256,16 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 .search-result {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 9px;
-  width: 100%;
+  min-width: 0;
   min-height: 34px;
   padding: 6px 9px;
   text-align: start;
 }
-.search-result.is-highlighted, .search-result:hover, .search-scopes button:is(:hover, [aria-pressed='true']):not(:disabled) {
+.search-result.is-highlighted, .search-result:hover,
+:is(.search-filters, .search-scopes) button:is(:hover, [aria-pressed='true']):not(:disabled) {
   background: var(--surface-hover);
   color: var(--text);
 }
@@ -241,11 +273,17 @@ function handleKeydown(event: KeyboardEvent): void {
 .result-title, .result-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-title { flex: 1; }
 .result-detail { max-width: 36%; color: var(--text-muted); font-size: 12px; }
-.search-empty { padding: 18px 9px; margin: 0; color: var(--text-muted); }
+.result-archived { flex: none; color: var(--text-muted); font-size: 12px; }
+.search-result-row { display: flex; align-items: center; gap: 4px; }
+.search-restore { flex: none; }
+.search-restore[aria-disabled='true'] { opacity: .5; cursor: default; }
+.search-filters { display: flex; flex-wrap: wrap; gap: 2px; }
+.search-filters button { padding: 4px 8px; }
+.search-empty { padding: 18px 9px; margin: 0; color: var(--text-muted); overflow-wrap: anywhere; }
 .search-scopes { display: flex; flex: none; flex-wrap: wrap; gap: 4px; padding: 6px; border-top: 1px solid var(--border); }
 .search-scopes button { padding: 5px 10px; }
 .search-scopes button:disabled { opacity: .48; }
-.search-result:focus-visible, .search-scopes button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+.search-result:focus-visible, :is(.search-filters, .search-scopes) button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
 .workspace-search-enter-active, .workspace-search-leave-active { transition: opacity 155ms ease; }
 .workspace-search-enter-active .search-card, .workspace-search-leave-active .search-card { transition: transform 155ms ease; }
 .workspace-search-enter-from, .workspace-search-leave-to { opacity: 0; }

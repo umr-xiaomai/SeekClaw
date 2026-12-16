@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
+using SeekClaw.Runtime.Agents;
+using SeekClaw.Runtime.Configuration;
+using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Workspaces;
 
@@ -9,7 +12,7 @@ namespace SeekClaw.Runtime.Sessions;
 /// Fast in-memory session store used by sub-agents. Avoids SQLite disk I/O
 /// and prevents transient sub-agent runs from cluttering user session lists.
 /// </summary>
-public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
+public sealed class InMemorySessionStore(IConfigStore? configStore = null) : ISessionStore, ISessionHistoryReader
 {
     private readonly ConcurrentDictionary<string, AgentSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private long _nextMessageId;
@@ -49,7 +52,8 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
         ReasoningLevel reasoningLevel = ReasoningLevel.High,
         bool networkEnabled = true,
         string? parentSessionId = null,
-        string? modelRef = null)
+        string? modelRef = null,
+        string? approvalMode = null)
     {
         var id = Guid.NewGuid().ToString("N")[..8];
         var header = new SessionHeader
@@ -60,6 +64,7 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
             ModelRef = modelRef,
             ReasoningLevel = reasoningLevel.NormalizeUserSelection(),
             NetworkEnabled = networkEnabled,
+            ApprovalMode = AgentModeExtensions.ResolveApprovalMode(approvalMode, workspace.Config?.Mode, configStore?.Config.Agent.Mode).ToModeString(),
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
         };
@@ -67,7 +72,7 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
         {
             Header = header,
             FilePath = ":memory:",
-            Scope = workspace.Root,
+            Scope = SeekClawDatabase.ScopeKey(workspace),
         };
         _sessions[id] = session;
         return session;
@@ -134,28 +139,30 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
     {
         var source = Load(workspace, sourceSessionId)
             ?? throw new KeyNotFoundException($"Session {sourceSessionId} not found.");
-        var forked = Create(workspace, source.Header.ReasoningLevel, source.Header.NetworkEnabled,
-            modelRef: source.Header.ModelRef);
-        forked.Header.HasStarted = source.Header.HasStarted;
-        forked.Header.Title = title ?? source.Header.Title;
-        forked.Header.TitleSource = "manual";
         lock (source)
         {
+            var forked = Create(workspace, source.Header.ReasoningLevel, source.Header.NetworkEnabled,
+                modelRef: source.Header.ModelRef, approvalMode: source.Header.ApprovalMode);
+            forked.Header.HasStarted = source.Header.HasStarted;
+            forked.Header.Title = title ?? source.Header.Title;
+            forked.Header.TitleSource = "manual";
             var count = keepMessageCount > 0 ? Math.Min(keepMessageCount, source.Messages.Count) : source.Messages.Count;
             forked.Messages.AddRange(source.Messages.Take(count));
             for (var index = 0; index < count; index++)
                 forked.MessageIds.Add(Interlocked.Increment(ref _nextMessageId));
             if (source.ContextCheckpoint is { } checkpoint && checkpoint.CoveredMessageCount <= count)
                 forked.ContextCheckpoint = checkpoint;
+            return forked;
         }
-        return forked;
     }
 
     public AgentSession? Load(WorkspaceInfo workspace, string sessionId)
-        => _sessions.GetValueOrDefault(sessionId);
+        => _sessions.GetValueOrDefault(sessionId) is { } session && session.Scope == SeekClawDatabase.ScopeKey(workspace)
+            ? session : null;
 
     public AgentSession? LoadLatest(WorkspaceInfo workspace)
-        => _sessions.Values.Where(s => s.Header.ParentSessionId is null).MaxBy(s => s.Header.UpdatedAt);
+        => _sessions.Values.Where(s => s.Scope == SeekClawDatabase.ScopeKey(workspace)
+            && s.Header.ParentSessionId is null).MaxBy(s => s.Header.UpdatedAt);
 
     public IReadOnlySet<string> ObservedModelRefs() => _sessions.Values.Select(session => session.Header)
         .Where(header => header.HasStarted).Select(header => header.ModelRef).OfType<string>()
@@ -163,7 +170,8 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
 
     public IReadOnlyList<SessionHeader> List(WorkspaceInfo workspace, bool includeArchived = false)
         => _sessions.Values
-            .Where(s => s.Header.ParentSessionId is null && (includeArchived || !s.Header.Archived))
+            .Where(s => s.Scope == SeekClawDatabase.ScopeKey(workspace)
+                && s.Header.ParentSessionId is null && (includeArchived || !s.Header.Archived))
             .Select(s => s.Header)
             .ToList();
 
@@ -195,10 +203,11 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
         bool clearModelRef = false,
         bool setModelRefIfMissing = false,
         bool markStarted = false,
-        bool setReasoningLevelOnlyWhenBinding = false)
+        bool setReasoningLevelOnlyWhenBinding = false,
+        string? approvalMode = null)
     {
-        if (!_sessions.TryGetValue(sessionId, out var session))
-            throw new KeyNotFoundException($"Session {sessionId} not found.");
+        var session = Load(workspace, sessionId)
+            ?? throw new FileNotFoundException($"Session {sessionId} not found.");
         if (title is not null)
         {
             session.Header.Title = title;
@@ -209,6 +218,8 @@ public sealed class InMemorySessionStore : ISessionStore, ISessionHistoryReader
         if (networkEnabled.HasValue) session.Header.NetworkEnabled = networkEnabled.Value;
         lock (session)
         {
+            if (approvalMode is not null)
+                session.Header.ApprovalMode = AgentModeExtensions.ResolveApprovalMode(approvalMode, null, null).ToModeString();
             var bindingNewModel = modelRef is not null && session.Header.ModelRef is null;
             if (reasoningLevel.HasValue && (!setReasoningLevelOnlyWhenBinding || bindingNewModel))
                 session.Header.ReasoningLevel = reasoningLevel.Value.NormalizeUserSelection();

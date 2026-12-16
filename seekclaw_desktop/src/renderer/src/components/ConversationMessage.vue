@@ -11,7 +11,7 @@ import {
   Split
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref } from 'vue'
-import type { ChatMessage, ConversationWidget, SubAgentActivity } from '../types'
+import type { ChatMessage, ConversationWidget, SubAgentActivity, ToolActivity } from '../types'
 import { formatMessageTime } from '../app-helpers'
 import type { ToolDiffPreview } from '../conversation-diffs'
 import MessageAttachments from './MessageAttachments.vue'
@@ -26,6 +26,7 @@ const props = withDefaults(defineProps<{
   message: ChatMessage
   widgets?: ConversationWidget[]
   turnDiff?: ToolDiffPreview | null
+  turnDiffTools?: readonly ToolActivity[]
   sessionId?: string
   workspace?: string
   imageSources?: Record<string, string>
@@ -223,6 +224,7 @@ const isVisible = computed(() => {
   if (props.message.role === 'user') return true
   return hasContent.value || visibleTools.value.length > 0 || hasVisibleSubAgents.value
     || hasImages.value || hasError.value || props.widgets.length > 0 || Boolean(props.turnDiff)
+    || props.turnDiffTools?.some(tool => tool.historyDiff)
 })
 </script>
 
@@ -286,7 +288,7 @@ const isVisible = computed(() => {
         <ToolActivityList :tools="visibleTools" :workspace="workspace" :streaming="streaming"
           @open-diff="(path, diff) => emit('openDiff', path, diff)" />
       </div>
-      <ConversationWidgets :widgets="widgets" :session-id="sessionId" :workspace="workspace" :diff="turnDiff"
+      <ConversationWidgets :widgets="widgets" :session-id="sessionId" :workspace="workspace" :diff="turnDiff" :diff-tools="turnDiffTools"
         @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
       <div v-if="activeError" class="model-error-card" role="alert">
         <CircleAlert :size="16" class="model-error-icon" />

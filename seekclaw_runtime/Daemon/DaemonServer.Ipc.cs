@@ -30,7 +30,7 @@ public sealed partial class DaemonServer
     private static bool IsControlRequest(string method, JsonObject request) => method is
         "agent.cancel" or "agent.steer" or "agent.approve" or "agent.approval" or "agent.answer"
         or "browser.attach" or "browser.reply" or "command.write" or "command.terminate" or "command.close"
-        or "subagent.cancel"
+        or "subagent.cancel" or "agent.turnStatus"
         || (method == "session.compact" && Params(request)["cancel"] is JsonValue cancel
             && cancel.TryGetValue<bool>(out var requested) && requested);
 

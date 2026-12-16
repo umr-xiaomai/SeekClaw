@@ -78,7 +78,7 @@ public sealed class CommandLoopGuardTests
         {
             var workspace = new WorkspaceInfo { Root = root.FullName, ProjectKinds = [] };
             var sessions = new InMemorySessionStore();
-            var session = sessions.Create(workspace);
+            var session = sessions.Create(workspace, approvalMode: "full");
             await using var commands = new CommandSessionManager();
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             var token = deadline.Token;

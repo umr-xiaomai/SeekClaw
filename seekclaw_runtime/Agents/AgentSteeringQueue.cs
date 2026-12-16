@@ -10,6 +10,7 @@ public sealed class AgentSteeringQueue
 {
     private readonly Lock _gate = new();
     private readonly Queue<ChatMessage> _messages = new();
+    private TaskCompletionSource? _inputReady;
     private bool _accepting = true;
     private readonly int _capacity;
 
@@ -21,15 +22,40 @@ public sealed class AgentSteeringQueue
 
     public bool TryEnqueue(ChatMessage message) => Enqueue(message) == AgentSteeringEnqueueResult.Accepted;
 
-    internal AgentSteeringEnqueueResult Enqueue(ChatMessage message)
+    internal AgentSteeringEnqueueResult Enqueue(ChatMessage message, Action? recordAcceptance = null)
     {
         lock (_gate)
         {
             if (!_accepting) return AgentSteeringEnqueueResult.Closed;
             if (_messages.Count >= _capacity) return AgentSteeringEnqueueResult.Full;
+            if (recordAcceptance is not null)
+            {
+                _messages.EnsureCapacity(_messages.Count + 1);
+                recordAcceptance();
+            }
             _messages.Enqueue(message);
+            SignalInput();
             return AgentSteeringEnqueueResult.Accepted;
         }
+    }
+
+    // Observing readiness does not drain input. The agent must finish pairing tool results first.
+    internal Task InputReady
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_messages.Count != 0 || !_accepting) return Task.CompletedTask;
+                return (_inputReady ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+        }
+    }
+
+    private void SignalInput()
+    {
+        _inputReady?.TrySetResult();
+        _inputReady = null;
     }
 
     public IReadOnlyList<ChatMessage> Drain()
@@ -52,13 +78,18 @@ public sealed class AgentSteeringQueue
         {
             if (_messages.Count > 0) return false;
             _accepting = false;
+            SignalInput();
             return true;
         }
     }
 
     public void Complete()
     {
-        lock (_gate) _accepting = false;
+        lock (_gate)
+        {
+            _accepting = false;
+            SignalInput();
+        }
     }
 }
 

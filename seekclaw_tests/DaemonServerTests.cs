@@ -1701,6 +1701,53 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ArchivedSessions_DeleteGlobalAndMissingProjectWithoutRecreatingDirectory()
+    {
+        var connection = await StartServerAsync((_, _, _, _) => Task.FromResult(new AgentTurnResult("ok", false, null)));
+        var project = CreateWorkspace("removed-archive-project");
+        var scopes = new[] { new JsonObject { ["global"] = true }, new JsonObject { ["workspace"] = project } };
+        var requestId = 0;
+        foreach (var scope in scopes)
+        {
+            await connection.SendAsync(++requestId, "session.new", scope.DeepClone().AsObject());
+            var id = (await connection.ReadAsync())["data"]!.GetValue<string>();
+            var target = scope.DeepClone().AsObject();
+            target["id"] = id;
+            await connection.SendAsync(++requestId, "session.archive", target.DeepClone().AsObject());
+            Assert.True(ParseData(await connection.ReadAsync())["archived"]!.GetValue<bool>());
+            if (scope.ContainsKey("workspace")) Directory.Move(project, project + "-moved");
+
+            var list = scope.DeepClone().AsObject();
+            list["includeArchived"] = true;
+            await connection.SendAsync(++requestId, "session.list", list.DeepClone().AsObject());
+            Assert.Contains(JsonNode.Parse((await connection.ReadAsync())["data"]!.GetValue<string>())!.AsArray(),
+                item => item!["id"]!.GetValue<string>() == id);
+            target["requireArchived"] = true;
+            await connection.SendAsync(++requestId, "session.delete", target);
+            Assert.Equal(id, (await connection.ReadAsync())["data"]!.GetValue<string>());
+            await connection.SendAsync(++requestId, "session.list", list);
+            Assert.DoesNotContain(JsonNode.Parse((await connection.ReadAsync())["data"]!.GetValue<string>())!.AsArray(),
+                item => item!["id"]!.GetValue<string>() == id);
+        }
+        Assert.False(Directory.Exists(project));
+    }
+
+    [Fact]
+    public async Task ArchivedSessions_DeleteDoesNotRemoveRestoredTask()
+    {
+        var connection = await StartServerAsync((_, _, _, _) => Task.FromResult(new AgentTurnResult("ok", false, null)));
+        var session = _runtime!.Sessions.Create(_runtime.Workspace);
+        var id = session.Header.Id;
+        _runtime.Sessions.UpdateMetadata(_runtime.Workspace, id, archived: true);
+        _runtime.Sessions.UpdateMetadata(_runtime.Workspace, id, archived: false);
+        await connection.SendAsync(1, "session.delete", new JsonObject { ["id"] = id, ["requireArchived"] = true });
+        var rejected = await connection.ReadAsync();
+        Assert.Equal("error", rejected["event"]!.GetValue<string>());
+        Assert.Contains("已恢复", rejected["data"]!.GetValue<string>());
+        Assert.False(_runtime.Sessions.GetHeader(_runtime.Workspace, id)!.Archived);
+    }
+
+    [Fact]
     public async Task ProjectUpsert_RejectsUserProfileAndSeekClawStateDirectories()
     {
         var workspace = CreateWorkspace("forbidden-project");
@@ -2010,7 +2057,8 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     private async Task<TestConnection> StartServerAsync(
         Func<AgentSession, WorkspaceInfo, string, CancellationToken, Task<AgentTurnResult>>? runTurn,
         string? workspace = null,
-        IProviderManager? providers = null)
+        IProviderManager? providers = null,
+        string? worktreeRoot = null)
     {
         workspace ??= CreateWorkspace("workspace");
         var configStore = new ConfigStore(
@@ -2019,7 +2067,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         var databaseFile = Path.Combine(_tempDir, "seekclaw.db");
         var health = new OfflineHealthChecker(new HealthChecker(new LlmHttpFactory(), configStore));
         var workspaces = TestWorkspaceManager();
-        _runtime = providers is null
+        _runtime = providers is null && worktreeRoot is null
             ? SeekClawRuntime.Create(workspace, configStore, databaseFile, health, workspaces)
             : SeekClawRuntime.CreateIsolated(workspaces.Detect(workspace), configureServices: services =>
             {
@@ -2027,7 +2075,10 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
                 services.AddSingleton<IConfigStore>(configStore);
                 services.AddSingleton(new SeekClawDatabase(databaseFile));
                 services.AddSingleton<IHealthChecker>(health);
-                services.AddSingleton(providers);
+                if (providers is not null) services.AddSingleton(providers);
+                if (worktreeRoot is not null)
+                    services.AddSingleton(sp => new WorktreeManager(
+                        sp.GetRequiredService<Runtime.Execution.ExecutionRecordStore>(), workspaces, worktreeRoot));
             });
         var globalWorkspace = new WorkspaceManager().CreateGlobal(Path.Combine(_tempDir, "global-state"));
         _server = new DaemonServer(_runtime, runTurn, globalWorkspace, isolateTurns: providers is null);
@@ -2176,7 +2227,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
             => inner.RunChecks(workspace);
     }
 
-    private sealed class StubTitleProviders(LlmCompletion reply, bool titleFails = false) : IProviderManager
+    private sealed class StubTitleProviders(LlmCompletion reply, bool titleFails = false, LlmCompletion? followUp = null) : IProviderManager
     {
         private ModelInfo Model { get; } = new(
             new ProviderConfig { Id = "test-provider" }, new ModelConfig { Id = "test-title" });
@@ -2203,9 +2254,9 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
             }
             else
             {
-                TurnRequest.TrySetResult(request);
+                var first = TurnRequest.TrySetResult(request);
                 await ReleaseTurn.Task.WaitAsync(ct);
-                yield return new LlmCompleted(reply);
+                yield return new LlmCompleted(first ? reply : followUp ?? reply);
             }
         }
 
@@ -2299,12 +2350,12 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
 
         public async ValueTask DisposeAsync()
         {
+            await _writer.DisposeAsync();
             client.Dispose();
             try { await serverTask.WaitAsync(TimeSpan.FromSeconds(5)); }
             catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException) { }
             server.Dispose();
             _reader.Dispose();
-            await _writer.DisposeAsync();
         }
     }
 }

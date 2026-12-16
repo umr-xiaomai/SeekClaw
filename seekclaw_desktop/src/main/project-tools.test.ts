@@ -1,8 +1,36 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { getGitCommitDiff, listWorkspaceFiles, normalizeDiffForGit, openProjectTerminal, parseGitLog, revertFileDiffs } from './project-tools.js'
+import { checkoutGitBranch, createGitBranch, getGitBranch, getGitCommitDiff, listWorkspaceFiles, normalizeDiffForGit, openProjectTerminal, parseGitLog, revertFileDiffs } from './project-tools.js'
+
+describe('getGitBranch', () => {
+  it('reads HEAD from the workspace and reflects checkout without a cached result', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'seekclaw-test-branch-'))
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: directory, windowsHide: true, stdio: 'pipe' })
+    try {
+      expect(await getGitBranch(directory)).toBe('')
+      expect(await getGitBranch(join(directory, 'missing'))).toBe('')
+      expect(await getGitBranch('')).toBe('')
+      git('init', '-b', 'main')
+      expect(await getGitBranch(directory)).toBe('main')
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+        'commit', '--allow-empty', '-m', 'fixture')
+      const nested = join(directory, 'nested')
+      mkdirSync(nested)
+      const branch = 'feature/long-branch-name-for-the-composer-status-row'
+      expect(await createGitBranch(directory, branch)).toMatchObject({ success: true })
+      expect(await getGitBranch(nested)).toBe(branch)
+      expect(await checkoutGitBranch(directory, 'main')).toMatchObject({ success: true })
+      expect(await getGitBranch(nested)).toBe('main')
+      git('checkout', '--detach', 'HEAD')
+      expect(await getGitBranch(nested)).toBe('detached HEAD')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
 
 describe('parseGitLog', () => {
   it('parses record and unit separated git log output', () => {

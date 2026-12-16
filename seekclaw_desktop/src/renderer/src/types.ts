@@ -40,6 +40,13 @@ export interface ToolActivity {
   structuredContent?: unknown
   metadata?: Record<string, unknown>
   widgets?: ConversationWidget[]
+  historyInput?: HistoryDetailReference
+  historyResult?: HistoryDetailReference
+  historyDiff?: HistoryDetailReference
+}
+
+export interface HistoryDetailReference {
+  read(): Promise<Record<string, unknown>>
 }
 
 /** Display state from the existing sub-agent lifecycle events and task records. */
@@ -89,6 +96,7 @@ export interface ImageAttachment {
   data: string
   sizeBytes: number
   path?: string
+  historyData?: HistoryDetailReference
 }
 
 export interface FileAttachment {
@@ -103,6 +111,7 @@ export interface ChatMessage {
   id: string
   /** Zero-based position in the saved transcript, including tool and internal messages. */
   transcriptIndex?: number
+  historyMessageId?: string
   role: 'user' | 'assistant'
   content: string
   images?: ImageAttachment[]
@@ -167,6 +176,7 @@ export type ConversationWidget = ScheduleWidget | ArtifactWidget
 
 export interface QueuedMessage {
   id: string
+  pendingSteer?: { turnId: string; steerId: string; scope: Record<string, unknown> }
   content: string
   images: ImageAttachment[]
   files?: FileAttachment[]
@@ -244,6 +254,9 @@ export interface ThreadItem {
   messages: ChatMessage[]
   sessionId?: string
   sessionLoaded?: boolean
+  historyHasOlder?: boolean
+  /** Timeline entries for the prefix whose full messages have not been fetched. */
+  earlierTurns?: Array<{ id: string; userText: string; timestamp: number }>
   executionWorkspace?: string
   worktree?: { path: string; status: string; baseCommit?: string }
   archived?: boolean
@@ -271,12 +284,17 @@ export interface ThreadItem {
   hasStarted?: boolean
   reasoningLevel?: ReasoningLevel
   modelRef?: string
+  approvalMode?: string
   /** Per-task "联网" toggle; controls web_search + web_fetch together. */
   networkEnabled?: boolean
   /** Messages waiting for the current agent turn to finish. */
   queuedMessages?: QueuedMessage[]
   /** Prevents multiple queued messages from starting at the same time. */
   queueDraining?: boolean
+  /** Restored input is never sent until the user resumes the queue. */
+  queueHeld?: boolean
+  recoveringTurn?: string
+  recoveryNotice?: string
   /** Locally displayed guidance messages waiting to be persisted by the Agent. */
   pendingGuidance?: number
   /** Live per-session model/token statistics, populated from daemon events. */

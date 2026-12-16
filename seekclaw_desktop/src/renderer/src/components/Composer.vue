@@ -21,12 +21,10 @@ import {
 import { requestImagePreview } from '../image-preview'
 import ApprovalModeMenu from './ApprovalModeMenu.vue'
 import ModelReasoningMenu from './ModelReasoningMenu.vue'
-import ContextWindowPopover from './ContextWindowPopover.vue'
 import { AcpQuotaPopover } from '../optional-acp'
 import type { AcpQuotaSnapshot } from '@shared/acp-quota'
 import SelectMenu from './SelectMenu.vue'
 import { acpModeChoices, resolveAcpMode, type AcpChoice, type AcpMode, type AcpSessionOptions } from '../../../shared/acp'
-import type { ContextWindowView } from '../context-window'
 
 const props = defineProps<{
   busy: boolean
@@ -35,7 +33,10 @@ const props = defineProps<{
   modelChangePending?: boolean
   disabledPlaceholder?: string
   taskId?: string
-  contextWindow?: ContextWindowView
+  offline?: boolean
+  recovering?: boolean
+  queueHeld?: boolean
+  approvalPending?: boolean
   workspacePath?: string
   hasActiveSession?: boolean
   compactionStop?: 'manual' | 'cancelling' | 'automatic'
@@ -94,7 +95,7 @@ const acpReasoningLevel = computed(() => effectiveAcpChoice(acpReasoning.value, 
 const stopLabel = computed(() => props.compactionStop === 'cancelling' ? '正在取消压缩'
   : props.compactionStop === 'manual' ? '停止压缩' : '停止生成')
 const hasDraft = computed(() => Boolean(value.value.trim() || images.value.length || attachedFiles.value.length))
-const sendDisabled = computed(() => (props.acp && (props.busy || props.acpSendBlocked)) || composerControlsDisabled.value || Boolean(props.compactionStop) || !isTypedCompactCommand(value.value) && (
+const sendDisabled = computed(() => props.offline || props.approvalPending || (props.acp && (props.busy || props.acpSendBlocked)) || composerControlsDisabled.value || Boolean(props.compactionStop) || !isTypedCompactCommand(value.value) && (
   !hasDraft.value
   || (images.value.length > 0 && !props.supportsImages)
 ))
@@ -559,7 +560,8 @@ export type { ComposerDraft }
 
 function submit(): void {
   const message = value.value.trim()
-  if (composerControlsDisabled.value || props.compactionStop || (props.acp && (props.busy || props.acpSendBlocked))) return
+  if (props.offline || props.approvalPending || composerControlsDisabled.value || props.compactionStop
+    || (props.acp && (props.busy || props.acpSendBlocked))) return
   if (isTypedCompactCommand(message)) {
     submitCompactCommand()
     return
@@ -928,13 +930,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => textareaResizeObserver?.disconnect())
 
-watch(() => props.taskId, (newTaskId, oldTaskId) => {
-  // 1. 如果此前有活动的会话，暂存该会话当前未发送的草稿内容（文本及附件）
-  if (oldTaskId) {
-    saveTaskDraft(oldTaskId, value.value, images.value, attachedFiles.value)
-  }
-
-  // 2. 切换到新会话：如果新会话有暂存草稿则恢复，否则呈现全新的空输入框
+watch(() => props.taskId, (newTaskId) => {
   const draft = newTaskId ? getTaskDraft(newTaskId) : undefined
   if (draft) {
     value.value = draft.value
@@ -950,7 +946,11 @@ watch(() => props.taskId, (newTaskId, oldTaskId) => {
   triggerMatch.value = null
   triggerDismissed.value = false
   void nextTick(focus)
-})
+}, { immediate: true })
+
+watch([value, images, attachedFiles], () => {
+  if (props.taskId) saveTaskDraft(props.taskId, value.value, images.value, attachedFiles.value)
+}, { deep: true, flush: 'post' })
 
 watch(() => props.supportsImages, async (supported) => {
   if (!supported) {
@@ -1065,8 +1065,9 @@ watch(() => props.supportsImages, async (supported) => {
           />
           <ApprovalModeMenu
             v-else
+            :key="taskId"
             :model-value="mode"
-            :disabled="composerControlsDisabled || obscured"
+            :disabled="composerControlsDisabled || obscured || busy || offline || approvalPending"
             @update:model-value="emit('changeMode', $event)"
           />
           <div v-if="$slots.context" class="composer-toolbar-context">
@@ -1130,14 +1131,6 @@ watch(() => props.supportsImages, async (supported) => {
             @refresh="emit('refreshAcpQuota')"
           />
 
-          <ContextWindowPopover
-            v-if="contextWindow"
-            :acp="acp"
-            :context="contextWindow"
-            :context-key="taskId"
-            :disabled="obscured || (acp && acpSendBlocked)"
-          />
-
           <!-- Unified Model & Reasoning Depth Menu -->
           <ModelReasoningMenu
             v-if="!acp"
@@ -1157,23 +1150,23 @@ watch(() => props.supportsImages, async (supported) => {
 
           <!-- Send / Stop Button -->
           <button
-            v-if="compactionStop || (busy && (acp || !hasDraft))"
+            v-if="compactionStop || (busy && (acp || recovering || !hasDraft))"
             class="send-button active"
             type="button"
             :title="compactionStop ? stopLabel : '停止'"
             :aria-label="stopLabel"
-            :disabled="Boolean(compactionStop) && (disabled || compactionStop === 'cancelling')"
+            :disabled="offline || (Boolean(compactionStop) && (disabled || compactionStop === 'cancelling'))"
             @click="emit('stop')"
           >
             <Square :size="13" fill="currentColor" />
           </button>
           <button
-            v-else
+            v-if="!compactionStop && (!busy || (!acp && hasDraft))"
             class="send-button"
             type="button"
             :class="{ active: hasDraft }"
-            :title="busy ? '排队发送（本轮结束后自动发送）' : '发送'"
-            :aria-label="busy ? '排队发送消息' : '发送消息'"
+            :title="queueHeld || recovering ? '加入待发队列' : busy ? '排队发送（本轮结束后自动发送）' : '发送'"
+            :aria-label="busy || queueHeld || recovering ? '排队发送消息' : '发送消息'"
             :disabled="sendDisabled"
             @click="submit"
           >

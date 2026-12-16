@@ -68,7 +68,7 @@ public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) 
         if (string.IsNullOrWhiteSpace(context.SessionId)) return Fail("The browser requires a conversation.");
         if (!context.NetworkEnabled) return Fail("Network access is disabled for this conversation.");
         if (!IsAvailable) return Fail("Open or reconnect SeekClaw Desktop to use the conversation browser.");
-        var mode = AgentModeExtensions.Parse(context.Workspace.Config?.Mode ?? context.Agent.Mode);
+        var mode = context.Mode;
         var actionName = args["action"]?.GetValue<string>();
         if (args.ContainsKey("presentation") && (actionName != "open" || args["presentation"] is not JsonValue presentation ||
             !presentation.TryGetValue<string>(out var host) || host is not ("panel" or "window")))

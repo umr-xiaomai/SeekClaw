@@ -28,6 +28,9 @@ namespace SeekClaw.Runtime.Agents;
 /// </summary>
 public sealed record AgentTurnResult(string Text, bool Cancelled, string? Error, Task? Maintenance = null)
 {
+    public bool Paused { get; init; }
+    /// <summary>A stable pause category: step_limit, output_limit, goal_paused, ultra_pending, or verification_failed.</summary>
+    public string? StopReason { get; init; }
     internal string? TitleReply { get; init; }
     internal string? InvokedModelRef { get; init; }
 }
@@ -58,7 +61,8 @@ public sealed partial class Agent(
     SeekClaw.Runtime.Skills.SkillManager? skills = null,
     SessionGoalStore? goals = null,
     IMcpManager? mcp = null,
-    CircuitBreaker? circuitBreaker = null)
+    CircuitBreaker? circuitBreaker = null,
+    TimeProvider? timeProvider = null)
 {
     public async Task<AgentTurnResult> RunTurnAsync(
         AgentSession session,
@@ -114,6 +118,7 @@ public sealed partial class Agent(
         var error = (string?)null;
         var cancelled = false;
         var reachedMaxSteps = false;
+        string? pauseReason = null;
         var commandLoop = new CommandLoopGuard();
         var step = 0;
         var lastUsageStep = 0;
@@ -176,16 +181,30 @@ public sealed partial class Agent(
             // not cut short by their own repair loop.
             var maxSteps = agentConfig.MaxSteps + Math.Clamp(agentConfig.MaxRepairAttempts, 0, 128);
             var maxTotalSteps = Math.Max(maxSteps, agentConfig.MaxTotalSteps);
-            var contextState = new TurnContextState(sessionStore.ReadModelContext(session));
+            using var contextState = new TurnContextState(sessionStore.ReadModelContext(session));
             var isContinuation = false;
             var truncatedSteps = 0;
             var preambleNudges = 0;
+            var recoveryAttempts = 0;
             string? lastRepeatToolName = null;
             string? lastRepeatToolArgs = null;
             var consecutiveRepeatToolCount = 0;
             ModelInfo? activeModel = null;
             // New attachments, steering screenshots and tool results can change the route preference mid-turn.
             bool TurnHasImages() => session.Messages.Skip(turnMessageIndex).Any(message => message.Images is { Count: > 0 });
+            IReadOnlyList<ChatMessage> ApplyPendingSteering()
+            {
+                var guidance = AppendSteering(session, steering, turnInstructions, goal);
+                PublishSteering(guidance);
+                if (guidance.Count > 0)
+                {
+                    contextState.Ultra?.OnSteering();
+                    commandLoop.Reset();
+                    ResetRepeatToolTracking(ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
+                }
+                return guidance;
+            }
+
             var isChild = subAgentScope is { Depth: > 0 };
             // Capture the user's selection once. Failover changes the wire mapping and the
             // eligible delegation targets, not the orchestration mode of an ongoing turn.
@@ -194,7 +213,7 @@ public sealed partial class Agent(
                 turnSelection = null;
             else if (pinSessionModel && session.Header.ModelRef is not null)
                 turnSelection ??= session.Header.ReasoningLevel;
-            SubAgentTurnBudget? subAgentBudget = null;
+            using var subAgentBudget = new SubAgentTurnBudget();
             var nudgedUnsupportedUltraCalls = false;
             events.Publish(new WorkflowEvent(0, "start", "开始任务"));
             while (true)
@@ -202,9 +221,7 @@ public sealed partial class Agent(
                 ct.ThrowIfCancellationRequested();
                 goal?.Refresh();
                 if (goal?.IsPaused == true) break;
-                var nextGuidance = AppendSteering(session, steering, turnInstructions, goal);
-                PublishSteering(nextGuidance);
-                if (nextGuidance.Count > 0) commandLoop.Reset();
+                ApplyPendingSteering();
                 // Let a completion request get its tool-free final response at the step limit.
                 var finalizingGoal = goal?.HasCompletionRequest == true;
                 step++;
@@ -221,6 +238,7 @@ public sealed partial class Agent(
                     if (extension <= 0)
                     {
                         reachedMaxSteps = true;
+                        pauseReason = "step_limit";
                         steering?.Complete();
                         break;
                     }
@@ -233,6 +251,9 @@ public sealed partial class Agent(
                 var model = pinnedModel ?? providerManager.ResolveActive(workspace.Config);
                 if (!isChild)
                     turnSelection ??= ModelCapabilityResolver.ResolveMainDefault(configStore.Config, model.Provider, model.Model);
+                if (turnSelection == ReasoningLevel.Ultra)
+                    contextState.Ultra ??= new UltraTurn(timeProvider ?? TimeProvider.System, steering, ct);
+                var ultra = contextState.Ultra;
                 var effectiveNetworkEnabled = session.Header.NetworkEnabled && agentConfig.NetworkEnabled;
                 activeModel = model;
 
@@ -241,21 +262,27 @@ public sealed partial class Agent(
 
                 var (completion, invokedModel, streamFailure, tools, invokedSelection) = await StreamOnceAsync(
                     model, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
-                    turnSelection ?? ReasoningLevel.Auto, TurnHasImages(), allowTools: !finalizingGoal,
+                    turnSelection ?? ReasoningLevel.Auto, TurnHasImages,
+                    allowTools: () => step <= maxSteps && goal?.HasCompletionRequest != true,
                     includeGoalTool: goal is not null, includeAskUser: askUser is not null,
-                    goal is null ? null : goal.SupplementPrompt, ct, pinnedModel, turnInstructions).ConfigureAwait(false);
+                    goal is null ? null : goal.SupplementPrompt, ct, pinnedModel, turnInstructions,
+                    applyPendingSteering: ApplyPendingSteering).ConfigureAwait(false);
+                finalizingGoal = goal?.HasCompletionRequest == true;
+                var goalFinalizationWithdrawnAtLimit = step > maxSteps && !finalizingGoal;
                 invokedModelRef = invokedModel.Ref;
-                if (streamFailure is { Retryable: true })
+                if (streamFailure is { Retryable: true } && !LlmApiErrors.IsRateLimitFailure(streamFailure))
                 {
                     goal?.Refresh();
-                    if (goal?.RecoveryDelay(streamFailure.RetryAfter) is { } delay)
+                    if ((goal?.ActiveGoal is not null || (ultra is not null && goal?.IsPaused != true))
+                        && RecoveryDelay(streamFailure.RetryAfter, ref recoveryAttempts) is { } delay)
                     {
                         ct.ThrowIfCancellationRequested();
                         if (completion.Text.Length > 0 || completion.Thinking.Length > 0)
                             events.Publish(new AssistantStreamResetEvent(invokedModel.Ref,
                                 completion.Text.Length, completion.Thinking.Length));
-                        events.Publish(new StatusEvent("Recovering goal", "模型连接中断，正在重试当前请求"));
-                        await Task.Delay(delay, ct).ConfigureAwait(false);
+                        var backoff = Task.Delay(delay, timeProvider ?? TimeProvider.System, ct);
+                        events.Publish(new StatusEvent(ultra is null ? "Recovering goal" : "Recovering Ultra", "模型连接中断，正在重试当前请求"));
+                        await backoff.ConfigureAwait(false);
                         step--;
                         continue;
                     }
@@ -299,6 +326,8 @@ public sealed partial class Agent(
                 // StreamOnceAsync preserves partial text on cancellation. Stop the turn after
                 // persisting that text instead of reporting the cancelled request as completed.
                 ct.ThrowIfCancellationRequested();
+                if (ultra is not null && completion.FinishReason != "reasoning_deadline_exceeded")
+                    ultra.RenewingDeadline = false;
 
                 if (unsupportedUltraCalls && !nudgedUnsupportedUltraCalls && string.IsNullOrWhiteSpace(completion.Text))
                 {
@@ -320,7 +349,7 @@ public sealed partial class Agent(
                 if (completion.ToolCalls.Count > 0 && goal is not null)
                 {
                     goal.Refresh();
-                    if (goal.IsPaused || finalizingGoal)
+                    if (goal.IsPaused || finalizingGoal || goalFinalizationWithdrawnAtLimit)
                     {
                         var reason = goal.IsPaused
                             ? "Tool execution was skipped because the conversation goal was paused."
@@ -328,6 +357,7 @@ public sealed partial class Agent(
                         foreach (var call in completion.ToolCalls)
                             sessionStore.Append(session, ChatMessage.ToolResult(call.Id, call.Name, reason, false));
                         if (finalizingGoal) goal.Pause("模型未能输出目标的最终总结，可继续执行目标。");
+                        if (goalFinalizationWithdrawnAtLimit) pauseReason = "step_limit";
                         break;
                     }
                 }
@@ -345,6 +375,13 @@ public sealed partial class Agent(
                 }
                 else if (completion.ToolCalls.Count > 0)
                 {
+                    if (ultra is not null && completion.ToolCalls.Count > 1 && completion.ToolCalls.Any(call =>
+                        call.Name.Equals(Tools.Builtin.UltraWaitTool.ToolName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        foreach (var call in completion.ToolCalls)
+                            SkipToolCall(session, call, "No tools were executed. Complete independent work first and call ultra_wait alone.");
+                        continue;
+                    }
                     if (completion.ToolCalls.Count > 1 && completion.ToolCalls.Any(call => call.Name == Tools.Builtin.AskUserTool.ToolName))
                     {
                         foreach (var call in completion.ToolCalls)
@@ -374,9 +411,7 @@ public sealed partial class Agent(
                                 "The question was cancelled before the user answered.", false));
                             throw;
                         }
-                        var questionGuidance = AppendSteering(session, steering, turnInstructions, goal);
-                        PublishSteering(questionGuidance);
-                        if (questionGuidance.Count > 0) commandLoop.Reset();
+                        ApplyPendingSteering();
                         ResetRepeatToolTracking(ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
                         truncatedSteps = 0;
                         isContinuation = false;
@@ -384,9 +419,9 @@ public sealed partial class Agent(
                     }
 
                     var ultraBudget = !isChild && invokedSelection == ReasoningLevel.Ultra
-                        ? (subAgentBudget ??= new SubAgentTurnBudget()) : null;
+                        ? subAgentBudget : null;
                     using var ultraApprovals = ultraBudget is not null
-                        && AgentModeExtensions.Parse(workspace.Config?.Mode ?? agentConfig.Mode).RequiresProcessIsolation()
+                        && ResolveSessionMode(session, workspace).RequiresProcessIsolation()
                         ? new SemaphoreSlim(1) : null;
                     var readOnlyBatch = new List<ToolCallRequest>();
                     var completedCalls = 0;
@@ -416,10 +451,17 @@ public sealed partial class Agent(
 
                     async Task RunReadOnlyBatchAsync()
                     {
-                        IEnumerable<IReadOnlyList<ToolCallRequest>> waves = ultraBudget is null
-                            ? [readOnlyBatch] : SplitUltraToolBatch(readOnlyBatch);
+                        var remaining = readOnlyBatch.Count(call =>
+                            call.Name.Equals(InvokeSubAgentTool.ToolName, StringComparison.OrdinalIgnoreCase));
+                        IEnumerable<IReadOnlyList<ToolCallRequest>> waves = remaining <= 1
+                            ? [readOnlyBatch] : SplitSubAgentToolBatch(readOnlyBatch, () => SubAgentConcurrencyLimit(session.Header.Id));
                         foreach (var wave in waves)
                         {
+                            if (ultraBudget is not null)
+                            {
+                                remaining -= wave.Count(call => call.Name.Equals(InvokeSubAgentTool.ToolName, StringComparison.OrdinalIgnoreCase));
+                                ultraBudget.Waiting = remaining;
+                            }
                             ct.ThrowIfCancellationRequested();
                             foreach (var call in wave) PublishWorkflow(step, "tool", call.Name);
                             var results = await Task.WhenAll(wave.Select(RunReadOnlyToolAsync)).ConfigureAwait(false);
@@ -453,6 +495,8 @@ public sealed partial class Agent(
                                 && !resolved.Mutating
                                 && !resolved.Name.Equals("browser", StringComparison.OrdinalIgnoreCase)
                                 && !resolved.Name.Equals("subagent", StringComparison.OrdinalIgnoreCase)
+                                && resolved is not Tools.Builtin.UltraWaitTool
+                                && (ultra is null || resolved is not Tools.Builtin.PlanTool)
                                 && resolved is not (GoalTool or McpToolSearchTool))
                             {
                                 readOnlyBatch.Add(call);
@@ -474,7 +518,8 @@ public sealed partial class Agent(
                                 var started = Stopwatch.GetTimestamp();
                                 var singleResult = await ExecuteToolAsync(
                                     preparedCall, workspace, sessionWorkspace, invokedModel, invokedSelection, session,
-                                    effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId, ultraBudget)
+                                    effectiveNetworkEnabled, turnRequestId, askUser, ct, goal, tools, assistant.ToolBatchId, ultraBudget,
+                                    ultra: ultra)
                                     .ConfigureAwait(false);
                                 var elapsed = Stopwatch.GetElapsedTime(started);
                                 mutated |= singleResult.ToolMutated;
@@ -501,14 +546,7 @@ public sealed partial class Agent(
                     // Steering must be appended only after every tool result for this
                     // assistant turn. A user message between assistant(tool_calls) and
                     // tool(result) breaks provider pairing and fails the next request.
-                    var toolSteering = AppendSteering(session, steering, turnInstructions, goal);
-                    PublishSteering(toolSteering);
-                    if (toolSteering.Count > 0)
-                    {
-                        commandLoop.Reset();
-                        ResetRepeatToolTracking(ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
-                    }
-                    else if (commandLoop.StopReason is { } stopReason)
+                    if (ApplyPendingSteering().Count == 0 && commandLoop.StopReason is { } stopReason)
                     {
                         goal?.Pause(stopReason);
                         finalText = error = stopReason;
@@ -522,13 +560,26 @@ public sealed partial class Agent(
                 }
 
                 ResetRepeatToolTracking(ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
-                var guidance = AppendSteering(session, steering, turnInstructions, goal);
-                if (guidance.Count > 0)
+                if (ApplyPendingSteering().Count > 0)
                 {
-                    PublishSteering(guidance);
-                    commandLoop.Reset();
                     truncatedSteps = 0;
                     isContinuation = false;
+                    continue;
+                }
+
+                // A hosted deadline is independent of the output limit. Renew once without
+                // adding a synthetic user turn or repeating any previous tool execution.
+                if (ultra is not null && completion.FinishReason == "reasoning_deadline_exceeded")
+                {
+                    if (ultra.RenewingDeadline)
+                    {
+                        pauseReason = "ultra_pending";
+                        goal?.Pause("模型持续推理时间未能续期。");
+                        events.Publish(new WarningEvent("模型持续推理时间未能续期，Ultra 已暂停。"));
+                        break;
+                    }
+                    ultra.RenewingDeadline = true;
+                    events.Publish(new StatusEvent("Renewing Ultra", "正在延长持续推理时间"));
                     continue;
                 }
 
@@ -540,6 +591,7 @@ public sealed partial class Agent(
                     truncatedSteps++;
                     if (truncatedSteps > agentConfig.MaxOutputContinuations)
                     {
+                        pauseReason = "output_limit";
                         goal?.Pause("输出多次达到模型长度上限，可继续执行目标。");
                         events.Publish(new WarningEvent(
                             $"输出连续 {agentConfig.MaxOutputContinuations} 次达到长度上限，回合已停止。可在模型配置中调大 maxOutput 或拆分任务。"));
@@ -573,7 +625,7 @@ public sealed partial class Agent(
                 // nudge it to invoke the necessary tools instead of stopping prematurely on an unfulfilled promise.
                 if (completion.ToolCalls.Count == 0
                     && tools.Count > 0
-                    && !mutated
+                    && (!mutated || ultra is not null)
                     && preambleNudges < 1
                     && IsStandaloneActionPreamble(completion.Text))
                 {
@@ -583,8 +635,46 @@ public sealed partial class Agent(
                     sessionStore.Append(session, nudgeDirective, suggestInputTitle: false);
                     events.Publish(new StatusEvent("Auto-executing promised actions..."));
                     PublishWorkflow(step, "tool", "自动执行工具");
-                    PublishSteering(guidance);
                     continue;
+                }
+
+                if (ultra is { HasPendingWork: true })
+                {
+                    goal?.Refresh();
+                    if (goal?.IsPaused == true) break;
+                    if (completion.FinishReason is "content_filter" or "cancelled")
+                    {
+                        pauseReason = "ultra_pending";
+                        goal?.Pause("模型响应已中断，仍有未完成的任务。");
+                        break;
+                    }
+                    if (ultra.HasChildren)
+                    {
+                        events.Publish(new StatusEvent("Waiting for sub-agents", "正在等待本轮子代理返回结果"));
+                        await ultra.WaitForChildrenAsync(ct).ConfigureAwait(false);
+                        ct.ThrowIfCancellationRequested();
+                        if (ApplyPendingSteering().Count > 0) continue;
+                        goal?.Refresh();
+                        if (goal?.IsPaused == true) break;
+                    }
+                    // Explicit goals own their checkpoints, but completion still requires all live results.
+                    if (ultra.HasOutstandingResults || goal?.ActiveGoal is null)
+                    {
+                        goal?.WithdrawCompletion();
+                        if (ultra.NextAction() is { } next)
+                        {
+                            var instruction = ChatMessage.User(UltraContinuationPrefix + next + "]");
+                            sessionStore.Append(session, instruction, suggestInputTitle: false);
+                            turnInstructions.Add(instruction);
+                            events.Publish(new StatusEvent("Continuing Ultra", "正在继续处理未完成的任务"));
+                            continue;
+                        }
+                        if (steering is not null && !steering.TryCompleteIfEmpty()) continue;
+                        pauseReason = "ultra_pending";
+                        goal?.Pause("本轮仍有未收集的结果，请检查子代理和命令状态。");
+                        events.Publish(new WarningEvent("Ultra 仍有未完成的工作，未检测到新进展，已暂停。"));
+                        break;
+                    }
                 }
 
                 // Model believes it is done. If it changed files, prove the project still builds.
@@ -592,7 +682,8 @@ public sealed partial class Agent(
                     && ShouldVerify(workspace, agentConfig))
                 {
                     PublishWorkflow(step, "verify", "构建验证");
-                    var verification = await RunVerificationAsync(workspace, repairAttempts + 1, ct).ConfigureAwait(false);
+                    var verification = await RunVerificationAsync(workspace, repairAttempts + 1, ct,
+                        ResolveSessionMode(session, workspace)).ConfigureAwait(false);
                     var sameFailure = verification.FailureSignature is not null
                         && string.Equals(verification.FailureSignature, lastFailedVerifySignature, StringComparison.Ordinal);
                     lastFailedVerifySignature = verification.FailureSignature;
@@ -616,14 +707,15 @@ public sealed partial class Agent(
                         goal?.Pause("构建验证未通过，修复后可继续执行目标。");
                     }
                 }
-                var lateGuidance = AppendSteering(session, steering, turnInstructions, goal);
-                if (lateGuidance.Count > 0)
-                {
-                    PublishSteering(lateGuidance);
-                    commandLoop.Reset();
-                    continue;
-                }
+                if (ApplyPendingSteering().Count > 0) continue;
                 goal?.Refresh();
+                if (ultra is not null && goal?.IsPaused != true && lastFailedVerifySignature is not null)
+                {
+                    if (steering is not null && !steering.TryCompleteIfEmpty()) continue;
+                    pauseReason = "verification_failed";
+                    events.Publish(new WarningEvent("验证未通过，Ultra 已暂停。"));
+                    break;
+                }
                 if (goal?.HasCompletionRequest != true && goal?.ContinueAfterAnswer() == true)
                 {
                     sessionStore.Append(session, ChatMessage.User(
@@ -661,9 +753,10 @@ public sealed partial class Agent(
 
                         var (finalCompletion, wrapUpModel, _, _, wrapUpSelection) = await StreamOnceAsync(
                             activeModel, session, workspace, contextState, new ContextCompactionTurn(turnMessageIndex, step),
-                            turnSelection ?? ReasoningLevel.Auto, TurnHasImages(), allowTools: false,
+                            turnSelection ?? ReasoningLevel.Auto, TurnHasImages, allowTools: static () => false,
                             includeGoalTool: false, includeAskUser: false, goal is null ? null : goal.SupplementPrompt,
-                            ct, pinnedModel, turnInstructions, excludeFromTurnUsage: true).ConfigureAwait(false);
+                            ct, pinnedModel, turnInstructions, excludeFromTurnUsage: true,
+                            applyPendingSteering: ApplyPendingSteering).ConfigureAwait(false);
                         invokedModelRef = wrapUpModel.Ref;
                         var assistantSummary = new ChatMessage
                         {
@@ -702,7 +795,7 @@ public sealed partial class Agent(
                 && agentConfig.EnableCrossSessionMemory
                 && !cancelled
                 && error is null
-                && !reachedMaxSteps
+                && pauseReason is null
                 && goal?.IsPaused != true
                 && !resumeGoal
                 && activeModel is not null
@@ -725,9 +818,10 @@ public sealed partial class Agent(
         catch (LlmException ex)
         {
             goal?.Refresh();
-            goal?.Pause(ex.Retryable ? "模型连接暂时不可用，自动重试已停止。" : "模型请求失败，处理错误后可继续。");
-            error = ex.Message;
-            events.Publish(new ErrorEvent("LLM request failed", ex.Message));
+            error = LlmApiErrors.UserMessage(ex);
+            goal?.Pause(LlmApiErrors.RateLimitHint(ex)
+                ?? (ex.Retryable ? "模型连接暂时不可用，自动重试已停止。" : "模型请求失败，处理错误后可继续。"));
+            events.Publish(new ErrorEvent("LLM request failed", error));
         }
         catch (Exception ex)
         {
@@ -737,18 +831,21 @@ public sealed partial class Agent(
             events.Publish(new ErrorEvent("Turn failed", ex.Message));
         }
 
-        var paused = goal?.IsPaused == true || (reachedMaxSteps && goal?.IsCompleted != true);
+        steering?.Complete();
+        PublishSteering(AppendSteering(session, steering, turnInstructions, goal));
+        if (goal?.IsCompleted == true) pauseReason = null;
+        if (goal?.IsPaused == true) pauseReason ??= "goal_paused";
+        var paused = !cancelled && error is null && pauseReason is not null;
         events.Publish(error is not null || cancelled
             ? new WorkflowEvent(step, "error", "任务失败")
             : paused
-                ? new WorkflowEvent(step, "paused", goal?.IsPaused == true ? "任务已暂停" : "达到步数上限已暂停")
+                ? new WorkflowEvent(step, "paused", pauseReason == "step_limit" ? "达到步数上限已暂停" : "任务已暂停")
                 : new WorkflowEvent(step, "done", "任务完成"));
-        if (!cancelled && error is null)
-            PublishSteering(AppendSteering(session, steering, turnInstructions, goal));
-        steering?.Complete();
         events.Publish(new TurnCompletedEvent(session.Header.Id, cancelled, error));
         return new AgentTurnResult(finalText, cancelled, error, maintenance)
         {
+            Paused = paused,
+            StopReason = paused ? pauseReason : null,
             TitleReply = !paused && !cancelled && error is null ? titleReply : null,
             InvokedModelRef = invokedModelRef,
         };
@@ -756,6 +853,13 @@ public sealed partial class Agent(
 
     private static string SessionTurnKey(AgentSession session) =>
         session.FilePath + "|" + session.Scope + "|" + session.Header.Id;
+
+    private static TimeSpan? RecoveryDelay(TimeSpan? retryAfter, ref int attempts)
+    {
+        if (attempts >= 2 || retryAfter > TimeSpan.FromSeconds(30)) return null;
+        var delay = TimeSpan.FromSeconds(++attempts * 2);
+        return retryAfter > delay ? retryAfter : delay;
+    }
 
     private void ReloadSessionForTurn(AgentSession session, WorkspaceInfo sessionWorkspace)
     {
@@ -775,6 +879,7 @@ public sealed partial class Agent(
             session.Header.HasStarted = latest.Header.HasStarted;
             session.Header.ReasoningLevel = latest.Header.ReasoningLevel;
             session.Header.ModelRef = latest.Header.ModelRef;
+            session.Header.ApprovalMode = latest.Header.ApprovalMode;
             session.Header.LlmRounds = latest.Header.LlmRounds;
             session.Header.ExecutionSteps = latest.Header.ExecutionSteps;
             session.Header.InputTokens = latest.Header.InputTokens;
@@ -783,6 +888,7 @@ public sealed partial class Agent(
             session.Header.OutputTokens = latest.Header.OutputTokens;
             session.Header.OutputElapsedMs = latest.Header.OutputElapsedMs;
         }
+        session.ApplyTurnApprovalModeOverride();
     }
 
     private void SkipToolCall(AgentSession session, ToolCallRequest call, string reason)

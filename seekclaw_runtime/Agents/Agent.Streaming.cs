@@ -14,8 +14,10 @@ public sealed record ContextCompactionResult(string Status, string? Detail, long
 
 public sealed partial class Agent
 {
-    private sealed class TurnContextState(SessionModelContext modelContext)
+    private sealed class TurnContextState(SessionModelContext modelContext) : IDisposable
     {
+        public UltraTurn? Ultra { get; set; }
+        public void Dispose() => Ultra?.Dispose();
         public SessionModelContext ModelContext { get; set; } = modelContext;
         public bool RecoveryAttempted { get; set; }
         public bool PendingCompaction { get; set; }
@@ -27,6 +29,15 @@ public sealed partial class Agent
     private sealed record CandidateRequest(
         ModelInfo Model, IReadOnlyList<ITool> Tools, ReasoningLevel Selection, string ProjectionKey,
         ContextRequestPreparation Preparation);
+
+    private static ToolDefinition DescribeTool(ITool tool, bool ultra)
+    {
+        var schema = tool.ParameterSchema;
+        if (ultra && tool is Execution.ExecCommandTool or Execution.WriteStdinTool or SubAgents.SubAgentControlTool)
+            schema["properties"]!["leave_running"] = ToolSchema.Boolean(
+                "Set only for an intended background service or task that should outlive this turn. Otherwise collect its results.");
+        return new ToolDefinition(tool.Name, tool.Description, schema);
+    }
 
     private async Task<LlmCompletion?> CollectCompletionAsync(
         Func<ModelInfo, LlmRequest> requestFactory, WorkspaceInfo workspace, CancellationToken ct,
@@ -49,15 +60,23 @@ public sealed partial class Agent
         var config = configStore.Config;
         var isChild = subAgentScope is { Depth: > 0 };
         var effectiveNetwork = session.Header.NetworkEnabled && config.Agent.NetworkEnabled;
+        var approvalMode = ResolveSessionMode(session, workspace);
         var tools = allowTools && model.Capabilities.ToolCalling
-            ? ActiveTools(workspace, model, effectiveNetwork, session.Header.Id).Where(tool =>
+            ? FilterActiveTools(toolRegistry.All, config.Agent, workspace, model, effectiveNetwork, session.Header.Id,
+                approvalMode, ultra: state.Ultra is not null).Where(tool =>
                 (includeGoalTool || tool.Name != SeekClaw.Runtime.Goals.GoalTool.ToolName)
                 && (includeAskUser || tool.Name != Tools.Builtin.AskUserTool.ToolName)).ToList()
             : [];
-        var systemPrompt = await ComposeSystemPromptAsync(workspace, model, tools, effectiveNetwork, ct).ConfigureAwait(false);
+        var systemPrompt = await ComposeSystemPromptAsync(workspace, model, tools, effectiveNetwork, ct, approvalMode).ConfigureAwait(false);
         systemPrompt = supplementPrompt?.Invoke(systemPrompt) ?? systemPrompt;
         selection = isChild ? ModelCapabilityResolver.ResolveChildDefault(model.Provider, model.Model) : selection.NormalizeUserSelection();
-        if (!isChild && selection == ReasoningLevel.Ultra) systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools);
+        var clock = allowTools ? state.Ultra?.ReadClock() : null;
+        if (!isChild && selection == ReasoningLevel.Ultra)
+        {
+            systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools, session.Header.Id);
+            if (clock is { } ultra)
+                systemPrompt = AddUltraPersistenceInstructions(systemPrompt, tools, ultra);
+        }
 
         const string projectionKey = "history-images-v1";
         var source = BuildContextCompactionSource(session, includeImages: true, turnInstructions, turn);
@@ -67,13 +86,14 @@ public sealed partial class Agent
             Model = model.Model,
             Messages = source.Messages,
             System = systemPrompt,
-            Tools = tools.Select(tool => new ToolDefinition(tool.Name, tool.Description, tool.ParameterSchema)).ToList(),
+            Tools = tools.Select(tool => DescribeTool(tool, state.Ultra is not null)).ToList(),
             Temperature = workspace.Config?.Temperature ?? config.Temperature,
             MaxTokens = ModelCapabilityResolver.ResolveCapacity(model.Provider, model.Model).MaxOutput,
             EnableThinking = ReasoningLevelAdapter.Normalize(model.Provider, model.Model, selection)
                 is not (ReasoningLevel.None or ReasoningLevel.Auto),
             ThinkingBudgetTokens = config.Agent.ThinkingBudgetTokens,
             ReasoningLevel = selection,
+            UltraClock = state.Ultra?.LocalOnly == true ? null : clock,
             OptimizeDeepSeek = config.Routing.DeepSeekOptimizationEnabled,
             SessionId = session.Header.Id,
         };
@@ -117,9 +137,10 @@ public sealed partial class Agent
         IReadOnlyList<ITool> Tools, ReasoningLevel Selection)> StreamOnceAsync(
         ModelInfo activeModel, AgentSession session, WorkspaceInfo workspace,
         TurnContextState state, ContextCompactionTurn turn, ReasoningLevel reasoningSelection,
-        bool turnHasImages, bool allowTools, bool includeGoalTool, bool includeAskUser,
+        Func<bool> turnHasImages, Func<bool> allowTools, bool includeGoalTool, bool includeAskUser,
         Func<string, string>? supplementPrompt, CancellationToken ct, ModelInfo? pinnedModel,
-        IReadOnlySet<ChatMessage> turnInstructions, bool excludeFromTurnUsage = false)
+        IReadOnlySet<ChatMessage> turnInstructions, bool excludeFromTurnUsage = false,
+        Func<IReadOnlyList<ChatMessage>>? applyPendingSteering = null)
     {
         var boundModelRef = session.Header.ModelRef ?? pinnedModel?.Ref ?? activeModel.Ref;
         CandidateRequest? candidate = null;
@@ -129,6 +150,9 @@ public sealed partial class Agent
         var streamedThinking = new StringBuilder();
         var thinkingOpen = false;
         var replaying = false;
+        var steeringUpdated = false;
+        var steeringHasImages = false;
+        var preparedRoutes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var reportedDetails = new HashSet<string>(StringComparer.Ordinal);
 
         void ResetStream(string modelRef, bool recovery = false)
@@ -141,10 +165,42 @@ public sealed partial class Agent
             completion = null;
         }
 
+        bool ApplySteering()
+        {
+            if (applyPendingSteering?.Invoke() is not { Count: > 0 } guidance) return false;
+            steeringUpdated = true;
+            steeringHasImages |= guidance.Any(message => message.Images is { Count: > 0 });
+            return true;
+        }
+
         async Task<LlmRequest> PrepareAsync(ModelInfo model, ContextCompactionTrigger trigger, CancellationToken token)
         {
-            candidate = await PrepareCandidateAsync(model, session, workspace, turn, state, trigger, reasoningSelection,
-                allowTools, includeGoalTool, includeAskUser, supplementPrompt, turnInstructions, token).ConfigureAwait(false);
+            preparedRoutes.Add(model.Ref);
+            ApplySteering();
+            while (true)
+            {
+                if (steeringUpdated && trigger == ContextCompactionTrigger.Automatic)
+                    trigger = ContextCompactionTrigger.Revalidate;
+                if (steeringHasImages && !ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model))
+                    throw new LlmImageInputRequiredException();
+
+                try
+                {
+                    candidate = await PrepareCandidateAsync(model, session, workspace, turn, state, trigger, reasoningSelection,
+                        allowTools(), includeGoalTool, includeAskUser, supplementPrompt, turnInstructions, token).ConfigureAwait(false);
+                }
+                catch (LlmException) when (!token.IsCancellationRequested)
+                {
+                    ApplySteering();
+                    throw;
+                }
+
+                // Compaction may await another model after taking its transcript snapshot.
+                // Rebuild against the committed checkpoint and the latest live instructions.
+                if (!ApplySteering()) break;
+                if (trigger != ContextCompactionTrigger.Overflow || candidate.Preparation.CanSend)
+                    trigger = ContextCompactionTrigger.Revalidate;
+            }
             if (!candidate.Preparation.CanSend)
                 throw new ContextRequestRejected(candidate.Preparation.Detail ?? ContextTooLarge);
             if (candidate.Preparation.Detail is { } detail && reportedDetails.Add(detail))
@@ -212,22 +268,53 @@ public sealed partial class Agent
                 : null;
             try
             {
-                await ConsumeAsync(providerManager.StreamPreparedAsync(
-                    (model, token) => PrepareAsync(model, ContextCompactionTrigger.Automatic, token),
-                    workspace.Config, ct, candidateFilter, pinnedModel, preferImageInput: turnHasImages)).ConfigureAwait(false);
+                while (true)
+                {
+                    try
+                    {
+                        await ConsumeAsync(providerManager.StreamPreparedAsync(
+                            (model, token) => PrepareAsync(model, ContextCompactionTrigger.Automatic, token),
+                            workspace.Config, ct, candidateFilter, pinnedModel, preferImageInput: turnHasImages())).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (LlmException rejection) when (state.Ultra is { LocalOnly: false } && candidate is not null
+                        && streamedText.Length == 0 && streamedThinking.Length == 0
+                        && OpenAiResponsesClient.IsPersistentRejection(candidate.Preparation.Request, rejection))
+                    {
+                        // A beta option can be unavailable even when ordinary reasoning works.
+                        state.Ultra.LocalOnly = true;
+                        events.Publish(new StatusEvent("Local Ultra", "模型接口未启用原生持续推理，正在使用本地 Ultra 调度"));
+                    }
+                }
             }
             catch (LlmContextOverflowException overflow) when (!state.RecoveryAttempted)
             {
                 state.RecoveryAttempted = true;
                 replaying = true;
                 ResetStream(overflow.Candidate.Ref, recovery: true);
-                var request = await PrepareAsync(overflow.Candidate, ContextCompactionTrigger.Overflow, ct).ConfigureAwait(false);
-                await ConsumeAsync(providerManager.StreamSingleAsync(overflow.Candidate, request, ct)).ConfigureAwait(false);
+                var replayModel = overflow.Candidate;
+                LlmRequest request;
+                try
+                {
+                    request = await PrepareAsync(replayModel, ContextCompactionTrigger.Overflow, ct).ConfigureAwait(false);
+                }
+                catch (LlmImageInputRequiredException) when (pinnedModel is null && configStore.Config.Routing.FailoverEnabled)
+                {
+                    var plan = OpenCodeRouting.Plan(replayModel.Provider);
+                    var imageModel = providerManager.BuildCandidates(workspace.Config).FirstOrDefault(model =>
+                        !preparedRoutes.Contains(model.Ref) && candidateFilter?.Invoke(model) != false
+                        && (plan is null || OpenCodeRouting.Plan(model.Provider) is not { } otherPlan || otherPlan == plan)
+                        && ModelCapabilityResolver.SupportsImageInput(model.Provider, model.Model));
+                    if (imageModel is null) throw;
+                    replayModel = imageModel;
+                    request = await PrepareAsync(replayModel, ContextCompactionTrigger.Revalidate, ct).ConfigureAwait(false);
+                }
+                await ConsumeAsync(providerManager.StreamSingleAsync(replayModel, request, ct)).ConfigureAwait(false);
             }
 
             if (completion is { CanCaptureContextUsage: true } done && candidate is not null)
             {
-                if (turnHasImages && !state.ReportedTextOnlyImages
+                if (turnHasImages() && !state.ReportedTextOnlyImages
                     && !ModelCapabilityResolver.SupportsImageInput(candidate.Model.Provider, candidate.Model.Model))
                 {
                     state.ReportedTextOnlyImages = true;
@@ -259,15 +346,16 @@ public sealed partial class Agent
         }
         catch (LlmException ex) when (ex is not ContextRequestRejected)
         {
-            if (replaying)
+            var message = LlmApiErrors.UserMessage(ex);
+            if (replaying && ex is not LlmImageInputRequiredException && !LlmApiErrors.IsRateLimitFailure(ex))
             {
                 if (streamedText.Length > 0 || streamedThinking.Length > 0) ResetStream(candidate?.Model.Ref ?? activeModel.Ref);
-                throw new ContextRequestRejected(ex.Message);
+                throw new ContextRequestRejected(message);
             }
             // Preserve partial output from other transport errors, without dispatching partially streamed tools.
             return Result(new LlmCompletion
             {
-                Text = streamedText.ToString(), Thinking = streamedThinking.ToString(), FinishReason = "error", ErrorMessage = ex.Message,
+                Text = streamedText.ToString(), Thinking = streamedThinking.ToString(), FinishReason = "error", ErrorMessage = message,
             }, ex);
         }
         finally
@@ -308,7 +396,7 @@ public sealed partial class Agent
             var selection = session.Header.ModelRef is null
                 ? ModelCapabilityResolver.ResolveMainDefault(configStore.Config, model.Provider, model.Model)
                 : session.Header.ReasoningLevel;
-            var state = new TurnContextState(sessionStore.ReadModelContext(session));
+            using var state = new TurnContextState(sessionStore.ReadModelContext(session));
             var candidate = await PrepareCandidateAsync(model, session, workspace, new ContextCompactionTurn(), state,
                 ContextCompactionTrigger.Manual, selection, allowTools: true,
                 includeGoalTool: goals is not null && !session.Header.Archived, includeAskUser: false,
@@ -331,7 +419,7 @@ public sealed partial class Agent
         }
         catch (LlmException failure)
         {
-            return new("failed", failure.Message);
+            return new("failed", LlmApiErrors.UserMessage(failure));
         }
     }
 }

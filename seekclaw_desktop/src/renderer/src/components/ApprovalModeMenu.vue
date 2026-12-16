@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { Check, Hand, ShieldAlert, ShieldCheck } from '@lucide/vue'
+import { Check, Eye, Hand, ShieldAlert, ShieldCheck } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { observeChatPopoverBounds, placeChatPopover } from '../chat-popover-bounds'
 import { vAppOverlay } from '../app-overlay'
 
-export type ApprovalMode = 'manual' | 'guardrail' | 'full'
+export type ApprovalMode = 'readonly' | 'manual' | 'guardrail' | 'full'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -20,49 +20,61 @@ const trigger = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
 const menuStyle = ref<Record<string, string>>({})
 
-const normalizedMode = computed<ApprovalMode>(() => {
+const normalizedMode = computed(() => {
   const m = (props.modelValue || '').trim().toLowerCase()
-  if (m === 'manual' || m === 'ask' || m === 'readonly' || m === 'plan') return 'manual'
-  if (m === 'full' || m === 'full_access' || m === 'full-access' || m === 'auto') return 'full'
-  return 'guardrail'
+  if (m === 'ask') return 'manual'
+  if (m === 'full_access' || m === 'full-access') return 'full'
+  return m
 })
 
-interface ModeOption {
-  id: ApprovalMode
+interface ModePresentation {
   title: string
   shortLabel: string
   description: string
   icon: typeof Hand
 }
 
-const options: ModeOption[] = [
+const options: (ModePresentation & { id: ApprovalMode })[] = [
+  {
+    id: 'readonly',
+    title: '只读模式',
+    shortLabel: '只读',
+    description: '禁止修改文件和执行命令',
+    icon: Eye
+  },
   {
     id: 'manual',
     title: '请求批准',
     shortLabel: '请求批准',
-    description: '编辑外部文件和使用互联网时始终询问',
+    description: '编辑文件和使用联网工具时请求批准',
     icon: Hand
   },
   {
     id: 'guardrail',
     title: '帮我批准',
     shortLabel: '帮我批准',
-    description: '仅对检测到的风险操作请求批准',
+    description: '允许编辑工作区内的文件，外部编辑和联网需批准',
     icon: ShieldCheck
   },
   {
     id: 'full',
     title: '完全访问权限',
     shortLabel: '完全访问',
-    description: '自由地访问网络和电脑上的任何内容',
+    description: '允许访问任意文件和执行命令',
     icon: ShieldAlert
   }
 ]
 
-const defaultOption: ModeOption = options[1]!
+const legacyModes: Record<string, ModePresentation> = {
+  plan: { title: '计划模式', shortLabel: '计划', description: '只读分析并制定计划', icon: Hand },
+  edit: { title: '编辑模式', shortLabel: '编辑', description: '允许工作区内的文件编辑和命令执行', icon: ShieldAlert },
+  auto: { title: '自主模式', shortLabel: '自主', description: '允许自动执行工具', icon: ShieldAlert }
+}
 
-const currentOption = computed<ModeOption>(() =>
-  options.find((opt) => opt.id === normalizedMode.value) ?? defaultOption
+const currentOption = computed<ModePresentation>(() =>
+  options.find((opt) => opt.id === normalizedMode.value) ?? legacyModes[normalizedMode.value] ?? {
+    title: '会话权限', shortLabel: '权限', description: '使用会话的默认审批模式', icon: ShieldCheck
+  }
 )
 
 const placedAbove = ref(true)
@@ -190,7 +202,7 @@ onBeforeUnmount(removeListeners)
           :data-placement="placedAbove ? 'above' : 'below'" role="dialog" aria-label="选择操作批准模式"
           :style="menuStyle" @keydown="handleKeydown">
           <header class="approval-popover-header">
-            <span class="approval-header-title">应如何批准 SeekClaw 操作？</span>
+            <span class="approval-header-title">当前会话权限</span>
             <a href="https://seekclaw.hoilai.com/doc/daemon/#agent-mode" target="_blank" rel="noopener noreferrer"
               class="approval-learn-more" title="查看操作批准模式说明">
               了解更多

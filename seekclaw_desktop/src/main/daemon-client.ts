@@ -7,6 +7,8 @@ import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type
 interface PendingRequest {
   method: string
   localAcpChat: boolean
+  desktopNativeChat: boolean
+  answerQuestionId?: string
   resolve: (message: DaemonMessage) => void
   reject: (error: Error) => void
   /** Safety net that rejects the request if the daemon never answers at all. */
@@ -23,7 +25,7 @@ export class DaemonClient extends EventEmitter {
   private readonly pending = new Map<number, PendingRequest>()
   // Keep ACP response routing even if the caller has already timed out.
   private readonly localAcpRequests = new Map<number, string>()
-  private readonly questions = new Map<string, UserQuestion>()
+  private readonly questions = new Map<string, { question: UserQuestion; desktopEvent?: DaemonMessage }>()
 
   constructor(readonly endpoint: string) {
     super()
@@ -31,6 +33,16 @@ export class DaemonClient extends EventEmitter {
 
   get state(): DaemonState {
     return { connected: this.socket?.readyState === 'open', endpoint: this.endpoint }
+  }
+
+  desktopPendingQuestions(): DaemonMessage[] {
+    if (!this.state.connected) return []
+    return [...this.questions.values()].flatMap(({ desktopEvent }) => desktopEvent ? [desktopEvent] : [])
+  }
+
+  desktopQuestionEvent(message: DaemonMessage): DaemonMessage | undefined {
+    const question = parseQuestionRequest(message)
+    return question ? this.questions.get(question.questionId)?.desktopEvent : undefined
   }
 
   async connect(): Promise<DaemonState> {
@@ -92,9 +104,11 @@ export class DaemonClient extends EventEmitter {
     params: Record<string, unknown> = {},
     options: DaemonRequestOptions = {}
   ): Promise<DaemonMessage> {
+    let answerQuestionId: string | undefined
     if (method === 'agent.answer') {
       if (this.socket?.readyState !== 'open' || typeof params.questionId !== 'string'
         || !this.questions.has(params.questionId)) throw new Error('此问题已不再等待回答')
+      answerQuestionId = params.questionId
     } else {
       const state = await this.connect()
       if (!state.connected || !this.socket)
@@ -105,7 +119,8 @@ export class DaemonClient extends EventEmitter {
     const timeoutMs = options.timeoutMs ?? 60_000
     return new Promise<DaemonMessage>((resolve, reject) => {
       const localAcpChat = method === 'chat' && params.clientSurface === 'desktop' && params.expectedBackend === 'acp'
-      const pending: PendingRequest = { method, localAcpChat, resolve, reject }
+      const desktopNativeChat = method === 'chat' && params.clientSurface === 'desktop' && !localAcpChat
+      const pending: PendingRequest = { method, localAcpChat, desktopNativeChat, answerQuestionId, resolve, reject }
       this.pending.set(id, pending)
       if (isAcpMethod(method)) this.localAcpRequests.set(id, method)
       // A request that never produces any event (for example a chat turn the
@@ -210,13 +225,20 @@ export class DaemonClient extends EventEmitter {
     const requestMethod = request?.method ?? this.localAcpRequests.get(message.id)
     const event = requestMethod ? { ...message, requestMethod } : message
     const question = parseQuestionRequest(event)
-    if (question && request?.method === 'chat') this.questions.set(question.questionId, question)
+    if (question && request?.method === 'chat') {
+      const desktopEvent = request.desktopNativeChat
+        ? { ...event, details: { ...event.details, desktopPendingQuestion: true } }
+        : undefined
+      this.questions.set(question.questionId, { question, desktopEvent })
+    }
     const resolved = parseQuestionResolved(event)
-    if (resolved && this.questions.get(resolved.questionId)?.sessionId === resolved.sessionId)
+    if (resolved && this.questions.get(resolved.questionId)?.question.sessionId === resolved.sessionId)
       this.questions.delete(resolved.questionId)
+    if (event.event === 'result' && request?.answerQuestionId)
+      this.questions.delete(request.answerQuestionId)
     if (TERMINAL_EVENTS.has(event.event)) {
-      for (const [id, pendingQuestion] of this.questions) {
-        if (finishesQuestionTurn(event, pendingQuestion)) this.questions.delete(id)
+      for (const [id, pending] of this.questions) {
+        if (finishesQuestionTurn(event, pending.question)) this.questions.delete(id)
       }
     }
     this.emit('event', event)

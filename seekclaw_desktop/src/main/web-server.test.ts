@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { EventEmitter } from 'node:events'
 import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises'
@@ -120,6 +121,20 @@ describe('LanWebServer', () => {
     expect(infoRes.status).toBe(200)
     const info = (await infoRes.json()) as { runtimeMode: string }
     expect(info.runtimeMode).toBe('web')
+
+    const workspace = join(userData, 'project')
+    await mkdir(workspace)
+    execFileSync('git', ['init', '-b', 'fixture-branch'], { cwd: workspace, windowsHide: true, stdio: 'pipe' })
+    const branchRoute = (path: string, authorized = true) => fetch(`${baseUrl}/api/project/git-branch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(authorized ? { Authorization: 'Bearer test-token-1234' } : {}) },
+      body: JSON.stringify({ path })
+    })
+    expect((await branchRoute(workspace, false)).status).toBe(401)
+    const branch = await branchRoute(workspace)
+    expect(branch.status).toBe(200)
+    expect(await branch.json()).toBe('fixture-branch')
+    expect(await (await branchRoute(join(workspace, 'missing'))).json()).toBe('')
 
     for (const readMethod of ['project.list', 'config.status', 'provider.list', 'session.list', 'mcp.list', 'skill.list', 'memory.list']) {
       const readRes = await fetch(`${baseUrl}/api/daemon/request`, {

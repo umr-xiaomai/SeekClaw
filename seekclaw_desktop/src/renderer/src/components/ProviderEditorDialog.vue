@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Eye, EyeOff, Plus, RefreshCw, Save, Settings2, Trash2, X } from '@lucide/vue'
+import { Eye, EyeOff, Info, Plus, RefreshCw, Save, Settings2, Trash2, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AppOverlay from './AppOverlay.vue'
 import FieldLabel from './FieldLabel.vue'
@@ -48,6 +48,8 @@ const form = reactive<Omit<ProviderFormValue, 'headers'>>({
 })
 const modelList = ref<ModelDetailConfig[]>([])
 const newModelInput = ref('')
+const modelIdInput = ref<HTMLInputElement | null>(null)
+const showModelHint = ref(false)
 const modelConfigModalOpen = ref(false)
 const selectedModelConfig = ref<ModelDetailConfig | null>(null)
 const firstInput = ref<HTMLInputElement | null>(null)
@@ -184,7 +186,7 @@ function onAdvancedToggle(): void {
 
 function syncModelsFromProps(): void {
   if (props.value.modelDetails && props.value.modelDetails.length > 0) {
-    modelList.value = props.value.modelDetails.map((m) => ({ ...m }))
+    modelList.value = props.value.modelDetails.filter((m) => m.id?.trim()).map((m) => ({ ...m }))
   } else if (props.value.models) {
     const ids = props.value.models
       .split(/[\n,]/)
@@ -226,6 +228,7 @@ async function fetchModels(): Promise<void> {
     const fetched = JSON.parse(result.data) as ModelDetailConfig[]
     let added = 0
     for (const model of fetched) {
+      if (!model.id?.trim()) continue
       const existing = modelList.value.find(item => item.id.toLowerCase() === model.id.toLowerCase())
       if (existing) {
         existing.detectedContextWindow = model.detectedContextWindow
@@ -299,6 +302,11 @@ function save(): void {
   if (modelConfigModalOpen.value || !form.id.trim() || props.saving || !checkRouting()) return
   const headers = headersForRequest()
   if (headers === null) return
+  if (!modelList.value.length) {
+    showModelHint.value = true
+    void nextTick(() => modelIdInput.value?.focus())
+    return
+  }
   if (!showAdvanced.value) {
     resetAdvancedToDefaults()
   }
@@ -339,6 +347,8 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
+watch(() => modelList.value.length, () => { showModelHint.value = false })
+
 watch(() => props.open, (open) => {
   if (!open) {
     document.removeEventListener('keydown', handleKeydown)
@@ -350,6 +360,7 @@ watch(() => props.open, (open) => {
   Object.assign(form, savedForm, { isOpenCode: savedForm.isOpenCode ?? false })
   headerRows.value = Object.entries(headers ?? {}).map(([name, value]) => createHeaderRow(name, value))
   validateHeadersOnSubmit.value = false
+  showModelHint.value = false
   syncModelsFromProps()
   newModelInput.value = ''
   showAdvanced.value = Boolean(props.editingId && hasCustomAdvancedSettings(props.value))
@@ -530,7 +541,9 @@ onBeforeUnmount(() => { fetchSequence++ })
               </div>
 
               <div class="model-add-bar">
-                <input v-model="newModelInput" class="model-add-input" aria-label="手动输入模型 ID" placeholder="输入模型 ID，如 gpt-5，支持逗号或换行粘贴批量输入"
+                <input ref="modelIdInput" v-model="newModelInput" class="model-add-input" aria-label="手动输入模型 ID"
+                  :aria-describedby="modelList.length ? undefined : 'provider-models-tip'"
+                  placeholder="输入模型 ID，如 gpt-5，支持逗号或换行粘贴批量输入"
                   @keydown.enter="handleAddModelKeydown" />
                 <button type="button" class="secondary-button compact-button add-model-btn"
                   :disabled="!newModelInput.trim()" @click="addModel">
@@ -541,8 +554,13 @@ onBeforeUnmount(() => { fetchSequence++ })
               <p v-if="fetchError" class="provider-fetch-error" role="alert">{{ fetchError }}</p>
               <p v-if="fetchNotice" class="fetch-notice" role="status">{{ fetchNotice }}</p>
 
-              <div v-if="modelList.length === 0" class="models-empty-tip">
-                填写连接信息后点击「获取模型」，也可以手动添加模型 ID
+              <div v-if="modelList.length === 0" id="provider-models-tip" class="models-empty-tip"
+                :class="{ 'is-hint': showModelHint }" role="status">
+                <template v-if="showModelHint">
+                  <Info :size="15" aria-hidden="true" />
+                  请至少添加一个模型后再保存。
+                </template>
+                <template v-else>填写连接信息后点击「获取模型」，也可以手动添加模型 ID</template>
               </div>
 
               <div v-else class="provider-models-table" tabindex="0" role="region" aria-label="已添加的模型">
@@ -904,6 +922,18 @@ onBeforeUnmount(() => { fetchSequence++ })
   border: 1px dashed var(--border);
   border-radius: var(--radius-control);
 }
+
+.models-empty-tip.is-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--border));
+}
+
+.models-empty-tip.is-hint svg { flex-shrink: 0; color: var(--accent); }
 
 .provider-models-table {
   flex: 1;

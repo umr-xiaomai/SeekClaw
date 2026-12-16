@@ -19,7 +19,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
     private static readonly SlashCommand[] ReplCommands =
     [
         new("/model", "[provider/model]", "Show or switch the active model", SubmitsOnSelect: false),
-        new("/mode", "[plan|auto|readonly|edit]", "Show or switch agent execution mode", SubmitsOnSelect: false),
+        new("/mode", "[manual|guardrail|full|edit|plan|readonly|auto]", "Show or switch this conversation's approval mode", SubmitsOnSelect: false),
         new("/theme", "[auto|light|dark]", "Change the terminal theme", SubmitsOnSelect: true),
         new("/cd", "<directory>", "Change working directory", SubmitsOnSelect: false),
         new("/mcp", "", "List connected MCP servers and tools", SubmitsOnSelect: true),
@@ -80,7 +80,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
             var session = ResolveSession(continueLast, resumeId);
             using var renderer = new TerminalRenderer(
                 runtime.Events,
-                getModeText: GetModeDisplay,
+                getModeText: () => CurrentMode(session).ToModeString(),
                 getContextWindow: () => GetActiveModel(session)?.Model.EffectiveContextWindow,
                 getActiveModel: () => GetActiveModel(session)?.Ref,
                 getWorkingDirectory: () => runtime.Workspace.Root,
@@ -167,7 +167,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
         InteractiveSessionState? sessionState = null;
         using var renderer = new TerminalRenderer(
             runtime.Events,
-            getModeText: GetModeDisplay,
+            getModeText: () => CurrentMode(sessionState?.Session).ToModeString(),
             getContextWindow: () => GetActiveModel(sessionState?.Session)?.Model.EffectiveContextWindow,
             getActiveModel: () => GetActiveModel(sessionState?.Session)?.Ref,
             getWorkingDirectory: () => runtime.Workspace.Root,
@@ -187,7 +187,7 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
         var editor = new LineEditor(
             ReplCommands,
             _history,
-            () => runtime.Workspace.Config?.Mode ?? runtime.ConfigStore.Config.Agent.Mode,
+            () => CurrentMode(sessionState.Session).ToModeString(),
             renderer.SetInputFrame,
             renderer.SubmitInput,
             getPalette: () => renderer.Palette,
@@ -391,9 +391,29 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
         return runtime.Sessions.Create(runtime.Workspace);
     }
 
-    private string GetModeDisplay () =>
-        AgentModeExtensions.Parse(runtime.Workspace.Config?.Mode ?? runtime.ConfigStore.Config.Agent.Mode)
-            .ToDisplayString();
+    private AgentMode CurrentMode (AgentSession? session)
+    {
+        var stored = session?.Header.ApprovalMode;
+        var mode = stored ?? runtime.Workspace.Config?.Mode ?? runtime.ConfigStore.Config.Agent.Mode;
+        if (stored is null && string.IsNullOrWhiteSpace(mode)) return AgentMode.Guardrail;
+        return AgentModeExtensions.TryParse(mode, out var parsed) ? parsed : AgentMode.ReadOnly;
+    }
+
+    private async Task SetSessionModeAsync (InteractiveSessionState sessionState, AgentMode target, CancellationToken ct)
+    {
+        var workspace = sessionState.StorageWorkspace;
+        var session = sessionState.Session;
+        var key = $"{session.FilePath}|{SeekClawDatabase.ScopeKey(workspace)}|{session.Header.Id}";
+        using var lease = await runtime.Turns.TryAcquireAsync(key, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("Wait for the current turn to finish before switching approval modes.");
+        var header = runtime.Sessions.GetHeader(workspace, session.Header.Id)
+            ?? throw new InvalidOperationException($"Session '{session.Header.Id}' not found.");
+        if (header.ParentSessionId is not null || header.Archived)
+            throw new InvalidOperationException("Approval mode can only be changed for an active user conversation.");
+        using var transition = runtime.SubAgentTasks.BeginApprovalModeChange(header.Id, target);
+        var updated = runtime.Sessions.UpdateMetadata(workspace, header.Id, approvalMode: target.ToModeString());
+        session.Header.ApprovalMode = updated.ApprovalMode;
+    }
 
     private ModelInfo ResolveSessionModel (AgentSession? session)
     {
@@ -616,21 +636,33 @@ public sealed class ChatLoop (SeekClawRuntime runtime, bool useRunModelOverride 
             case "/mode":
                 if (parts.Length > 1 && parts[1].Length > 0)
                 {
-                    var targetMode = AgentModeExtensions.Parse(parts[1]);
-                    if (runtime.Workspace.Config is not null)
+                    if (!AgentModeExtensions.TryParse(parts[1], out var targetMode))
                     {
-                        runtime.Workspace.Config.Mode = targetMode.ToString().ToLowerInvariant();
+                        renderer.WriteLine("Available modes: manual | guardrail | full | edit | plan | readonly | auto".Style(Ansi.Yellow));
+                        return false;
                     }
-                    runtime.ConfigStore.Config.Agent.Mode = targetMode.ToString().ToLowerInvariant();
-                    runtime.ConfigStore.Save();
-                    renderer.WriteLine($"mode → {targetMode.ToDisplayString()}".Style(Ansi.Green));
+                    if (turnRunning)
+                    {
+                        renderer.WriteLine("Wait for the current turn to finish before switching approval modes.".Style(Ansi.Yellow));
+                        return false;
+                    }
+                    try
+                    {
+                        await SetSessionModeAsync(sessionState, targetMode, ct).ConfigureAwait(false);
+                        renderer.WriteLine($"mode → {targetMode.ToDisplayString()}".Style(Ansi.Green));
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        renderer.WriteLine(Ansi.StripControls(ex.Message).Style(Ansi.Red));
+                    }
                 }
                 else
                 {
-                    var rawMode = runtime.Workspace.Config?.Mode ?? runtime.ConfigStore.Config.Agent.Mode;
-                    var currentMode = AgentModeExtensions.Parse(rawMode);
+                    session.Header.ApprovalMode = runtime.Sessions.GetHeader(sessionState.StorageWorkspace, session.Header.Id)?.ApprovalMode
+                        ?? session.Header.ApprovalMode;
+                    var currentMode = CurrentMode(session);
                     renderer.WriteLine($"current mode: {currentMode.ToDisplayString()}".Style(Ansi.Cyan));
-                    renderer.WriteLine("available modes: plan | readonly | edit | auto".Style(Ansi.Gray));
+                    renderer.WriteLine("available modes: manual | guardrail | full | edit | plan | readonly | auto".Style(Ansi.Gray));
                 }
                 return false;
 

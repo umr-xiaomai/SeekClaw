@@ -427,6 +427,8 @@ export function installWebBridge(): DesktopApi {
     project: {
       openTerminal: (path: string) =>
         apiJson('/api/project/open-terminal', { method: 'POST', body: JSON.stringify({ path }) }),
+      gitBranch: (path: string) =>
+        apiJson<string>('/api/project/git-branch', { method: 'POST', body: JSON.stringify({ path }) }),
       gitOverview: (path: string) =>
         apiJson<GitOverview>('/api/project/git-overview', { method: 'POST', body: JSON.stringify({ path }) }),
       gitHistory: (path: string) =>

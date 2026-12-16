@@ -12,6 +12,7 @@ public sealed partial class Agent
 {
     private const string UltraToolBatchPrefix = "internal:ultra:";
     private const string UltraFindingsPrefix = ">>> [System Directive: Ultra delegation findings]";
+    private const string UltraContinuationPrefix = ">>> [System Directive: Ultra continuation. ";
     private const int UltraHistoryTurnLimit = 8;
     private const int UltraHistoryReportLimit = 6;
     private const int UltraHistoryReportChars = 900;
@@ -28,6 +29,7 @@ public sealed partial class Agent
 
     internal static bool IsUltraTurnInstruction(ChatMessage message) => message.Role == ChatRole.User && !message.StartsTurn
         && (message.Text.StartsWith(UltraFindingsPrefix, StringComparison.Ordinal)
+            || message.Text.StartsWith(UltraContinuationPrefix, StringComparison.Ordinal)
             || message.Text.Equals(UltraNoToolsNotice, StringComparison.Ordinal));
 
     /// <summary>Projects legacy automatic batches without changing their persisted messages or model-authored tool exchanges.</summary>

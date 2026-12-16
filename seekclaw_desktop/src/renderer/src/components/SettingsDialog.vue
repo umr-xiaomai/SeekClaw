@@ -68,6 +68,7 @@ import {
   type MemoryGroup
 } from './memory-groups'
 import type { ProjectItem, SettingsSection, SettingsWorkspacePage, ThreadItem } from '../types'
+import type { ArchiveDeletion } from '../thread-actions'
 import ArchivedTasksDialog from './ArchivedTasksDialog.vue'
 import CustomizationPage from './CustomizationPage.vue'
 import ScheduledTasksDialog from './ScheduledTasksDialog.vue'
@@ -172,12 +173,14 @@ const props = defineProps<{
   zoomFactor?: number
   showSessionStats: boolean
   hideSessionStatsToggle?: boolean
+  keepRunning?: boolean
   daemonConnected: boolean
   acpStatus?: AcpStatus
   activeSection: SettingsSection
   workspacePath?: string
   projects: ProjectItem[]
   threads: ThreadItem[]
+  archiveDeletion: ArchiveDeletion
 }>()
 
 const emit = defineEmits<{
@@ -189,6 +192,8 @@ const emit = defineEmits<{
   changeMonoFontFamily: [font: string]
   changeZoomFactor: [factor: number]
   changeShowSessionStats: [visible: boolean]
+  changeKeepRunning: [enabled: boolean]
+  factoryReset: []
   openWorkspace: []
   selectSection: [section: SettingsSection]
   selectThread: [id: string]
@@ -963,6 +968,7 @@ async function factoryReset(): Promise<void> {
   beginAction('factory.reset')
   try {
     await requestJson<{ ok: boolean; home: string }>('factory.reset')
+    emit('factoryReset')
     emit('runtimeChanged')
     emit('close')
   } catch (reason) {
@@ -1458,6 +1464,7 @@ onBeforeUnmount(() => {
           @close="emit('close')" />
         <ArchivedTasksDialog v-if="visitedWorkspacePages.has('archived')" v-show="workspacePage === 'archived'"
           :open="true" embedded :active="workspacePage === 'archived'" :projects="projects" :threads="threads"
+          :archive-deletion="archiveDeletion"
           @close="emit('close')" @select-thread="emit('selectThread', $event)" @restore-task="emit('restoreTask', $event)"
           @delete-task="emit('deleteTask', $event)" @delete-all="emit('deleteArchivedTasks')" />
       </div>
@@ -1467,6 +1474,17 @@ onBeforeUnmount(() => {
         </div>
 
         <template v-else-if="section === 'general'">
+          <section v-if="keepRunning !== undefined && !hideSessionStatsToggle" class="settings-group">
+            <label class="provider-enabled-row">
+              <span>
+                <strong>断线后继续执行</strong>
+                <small>仅限本机原生会话。运行时退出后任务结束，断线期间需要确认的操作会被拒绝。</small>
+              </span>
+              <input class="sr-only" type="checkbox" aria-label="断线后继续执行" :checked="keepRunning"
+                @change="emit('changeKeepRunning', ($event.target as HTMLInputElement).checked)" />
+              <span class="toggle-switch" aria-hidden="true"><span /></span>
+            </label>
+          </section>
           <section class="settings-group">
             <div class="settings-row">
               <div><strong>外观</strong><small>界面主题</small></div>
@@ -1775,7 +1793,7 @@ onBeforeUnmount(() => {
             <label class="provider-enabled-row">
               <span>
                 <strong>显示会话统计</strong>
-                <small>在输入框下方显示轮次、缓存命中率、生成速度和输入／输出 token 数</small>
+                <small>在输入框下方显示轮次、步数、生成速度、token 总量和缓存命中率，悬停可查看详细用量</small>
               </span>
               <input class="sr-only" type="checkbox" aria-label="显示会话统计"
                 :checked="showSessionStats"

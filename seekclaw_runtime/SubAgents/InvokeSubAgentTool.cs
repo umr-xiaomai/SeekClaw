@@ -15,6 +15,8 @@ public sealed class InvokeSubAgentTool(
     public override bool Mutating => false;
     public override bool RequiresWorkspace => true;
 
+    internal int ConcurrencyLimit(string parent) => runner.ConcurrencyLimit(parent);
+
     public override JsonObject ParameterSchema => ToolSchema.Object(
         ("role", ToolSchema.String("Specialist role of the sub-agent: 'researcher', 'coder', 'tester', or 'general'"), true),
         ("task", ToolSchema.String("Clear, self-contained task description and instructions for the sub-agent"), true),

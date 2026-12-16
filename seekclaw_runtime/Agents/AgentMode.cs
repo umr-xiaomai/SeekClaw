@@ -32,7 +32,12 @@ public static class AgentModeExtensions
     public static AgentMode Parse(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return AgentMode.Guardrail;
-        return text.Trim().ToLowerInvariant() switch
+        return TryParse(text, out var mode) ? mode : AgentMode.Edit;
+    }
+
+    public static bool TryParse(string? text, out AgentMode mode)
+    {
+        AgentMode? parsed = text?.Trim().ToLowerInvariant() switch
         {
             "plan" or "planning" => AgentMode.Plan,
             "readonly" or "read-only" or "read_only" or "ro" => AgentMode.ReadOnly,
@@ -41,8 +46,18 @@ public static class AgentModeExtensions
             "guardrail" => AgentMode.Guardrail,
             "full" or "full_access" or "full-access" or "bypass" => AgentMode.Full,
             "edit" => AgentMode.Edit,
-            _ => AgentMode.Edit,
+            _ => null,
         };
+        mode = parsed ?? AgentMode.ReadOnly;
+        return parsed.HasValue;
+    }
+
+    internal static AgentMode ResolveApprovalMode(string? stored, string? workspaceDefault, string? globalDefault)
+    {
+        var value = stored ?? workspaceDefault ?? globalDefault;
+        if (stored is null && string.IsNullOrWhiteSpace(value)) return AgentMode.Guardrail;
+        TryParse(value, out var mode);
+        return mode;
     }
 
     public static string ToModeString(this AgentMode mode) => mode switch

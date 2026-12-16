@@ -62,6 +62,7 @@ const api: DesktopApi = {
   },
   project: {
     openTerminal: (path) => ipcRenderer.invoke('project:open-terminal', path),
+    gitBranch: (path) => ipcRenderer.invoke('project:git-branch', path),
     gitOverview: (path) => ipcRenderer.invoke('project:git-overview', path),
     gitHistory: (path) => ipcRenderer.invoke('project:git-history', path),
     gitBranches: (path) => ipcRenderer.invoke('project:git-branches', path),

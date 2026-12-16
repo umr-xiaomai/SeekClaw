@@ -6,11 +6,14 @@ import {
   ChevronDown,
   ChevronUp,
   CornerDownLeft,
+  Database,
   Folder,
+  Gauge,
+  GitBranch,
   Hammer,
-  LoaderCircle,
   Pencil,
   PanelLeft,
+  Play,
   RefreshCw,
   Telescope,
   Trash2,
@@ -25,17 +28,19 @@ import {
   isAcpHistoryConfirmationRequired, isAcpMode, resolveAcpMode,
   type AcpContextUsage, type AcpMode, type AcpSessionOptions, type AcpStatus
 } from '../../shared/acp'
-import { finishesQuestionTurn, parseQuestionRequest, parseQuestionResolved, type UserQuestion } from '../../shared/user-questions'
+import { finishesQuestionTurn, parseQuestionResolved } from '../../shared/user-questions'
+import { receivePendingUserQuestion, type PendingUserQuestion } from './pending-user-questions'
 import AppTitleBar from './components/AppTitleBar.vue'
 import WorkspaceSearchDialog from './components/WorkspaceSearchDialog.vue'
 import WorkspaceSearchTrigger from './components/WorkspaceSearchTrigger.vue'
-import { adjacentSearchIndex, searchMessages, searchTasks, type SearchScope } from './workspace-search'
+import { adjacentSearchIndex, searchMessages, searchTasks, type SearchScope, type TaskSearchFilter } from './workspace-search'
 import ActivityBar from './components/ActivityBar.vue'
 import AboutDialog from './components/AboutDialog.vue'
 import Composer from './components/Composer.vue'
 import { useAcpQuota } from './optional-acp'
 import ComposerProjectSelector from './components/ComposerProjectSelector.vue'
 import ConfigAnomalyDialog from './components/ConfigAnomalyDialog.vue'
+import ContextWindowPopover from './components/ContextWindowPopover.vue'
 import CreateProjectDialog from './components/CreateProjectDialog.vue'
 import InlineApprovalCard from './components/InlineApprovalCard.vue'
 import InlineQuestionCard from './components/InlineQuestionCard.vue'
@@ -45,6 +50,7 @@ import AcpHistoryPreview from './components/AcpHistoryPreview.vue'
 import { restoreAcpHistoryDraft, useAcpHistoryConsent, type AcpHistoryConsent } from './acp-history-consent'
 import ConversationProcess from './components/ConversationProcess.vue'
 import SubAgentConversationPanel from './components/SubAgentConversationPanel.vue'
+import SubAgentConcurrencyControl from './components/SubAgentConcurrencyControl.vue'
 import ConversationBrowserPanel from './components/ConversationBrowserPanel.vue'
 import BrowserApprovalDialog from './components/BrowserApprovalDialog.vue'
 import BrowserResultPanel from './components/BrowserResultPanel.vue'
@@ -74,7 +80,10 @@ import GitWorkspacePanel from './components/GitWorkspacePanel.vue'
 import { createToolDiffPreview, type ToolDiffPreview } from './conversation-diffs'
 import ConversationTimeline from './components/ConversationTimeline.vue'
 import ConversationCompactionNotice from './components/ConversationCompactionNotice.vue'
-import { getTaskDraft, saveTaskDraft, type ComposerDraft } from './composer-drafts'
+import { clearTaskDraft, getTaskDraft, saveTaskDraft, taskDrafts, type ComposerDraft } from './composer-drafts'
+import { clearLocalInputs, copyQueuedMessage, inputKey, openLocalInputs, saveInput, saveQueue } from './local-inputs'
+import { createTurnRecovery, holdQueue, restoreQueue, type TurnSnapshot } from './turn-recovery'
+import { parseSteerStatus, settleSteer, steerConfirmationParams } from './steer-recovery'
 import { extractConversationTurns, type ConversationTurn } from './components/conversation-turns'
 
 import ProjectPropertiesDialog from './components/ProjectPropertiesDialog.vue'
@@ -100,13 +109,13 @@ import type { ChatMessage, ConversationWidget, FileAttachment, ImageAttachment, 
 import {
   formatModelName,
   formatPromptWithFiles,
-  hydrateMessages,
   makeId,
   MIN_SIDEBAR_WIDTH,
   normalizePath,
   normalizeReasoningLevel,
   pathName,
   plainImages,
+  daemonErrorDetail,
   queuedImageUrl,
   queuedMessagePreview,
   samePath,
@@ -115,13 +124,19 @@ import {
 } from './app-helpers'
 import type { RuntimeModelCatalogItem, RuntimeProject, RuntimeSession, RuntimeSessionHeader, RuntimeWorkspace } from './app-helpers'
 import {
-  beginThreadSessionReload,
+  applySessionMode,
+  invalidateThreadHistory,
+  loadOlderThreadHistory,
+  loadThreadHistoryDiffs,
+  readAllThreadHistory,
+  syncThreadSession,
   refreshAllProjectSessions as refreshAllProjectSessionsFromStore,
   refreshGlobalSessions as refreshGlobalSessionsFromStore,
   refreshProjectSessions as refreshProjectSessionsFromStore,
   reloadThreadSession as reloadThreadSessionFromStore
 } from './session-sync'
 import { expandSubAgentHistory } from './subagent-history'
+import { loadMessageHistoryImages } from './history-details'
 import { effectiveReasoningLevel, supportedReasoningLevels } from './model-reasoning'
 import { buildContextWindowView, findContextWindowCapacity, readContextUsage, type ContextWindowView } from './context-window'
 import { createThreadActions } from './thread-actions'
@@ -136,7 +151,7 @@ import {
   type PendingToolApproval
 } from './tool-approval'
 import { useSidebarVisibility } from './sidebar-expansion'
-import { createConversationScroller } from './conversation-scroll'
+import { approachingHistoryStart, captureHistoryPosition, createConversationScroller, historyStartInput } from './conversation-scroll'
 import {
   collectMessageImageSources,
   projectConversationItems,
@@ -383,6 +398,24 @@ const zoomFactor = ref<number>(
 )
 const SESSION_STATS_STORAGE_KEY = 'seekclaw-show-session-stats'
 const showSessionStats = ref(localStorage.getItem(SESSION_STATS_STORAGE_KEY) !== 'false')
+const keepRunning = ref(localStorage.getItem('seekclaw-keep-running') === 'true')
+const turnRecoverySupported = ref(false)
+const steerReceiptsSupported = ref(false)
+const steerRequests = new Set<string>()
+const concurrencySupported = ref(false)
+
+function changeKeepRunning(enabled: boolean): void {
+  keepRunning.value = enabled
+  localStorage.setItem('seekclaw-keep-running', String(enabled))
+}
+
+function resetLocalInputs(): void {
+  recovery.stop()
+  taskDrafts.clear()
+  clearLocalInputs()
+  changeKeepRunning(false)
+  if (activeThread.value) composer.value?.clearSubmittedDraft(inputKey(activeThread.value))
+}
 const storedTheme = localStorage.getItem('seekclaw-theme')
 const theme = ref<AppearanceTheme>(
   storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'system' ? storedTheme : 'system')
@@ -511,7 +544,8 @@ function importLegacyReasoningDefaults(): Promise<RuntimeModelCatalogItem[] | un
   })()
   return reasoningDefaultsImport
 }
-const mode = ref('guardrail')
+const approvalModeChanges = shallowReactive(new Map<string, Promise<void>>())
+const draftApprovalModes = shallowReactive(new WeakMap<ThreadItem, { scope: string; mode: string }>())
 const busy = computed(() => Boolean(activeThread.value?.running))
 const scrollArea = ref<HTMLElement | null>(null)
 const conversationContent = ref<HTMLElement | null>(null)
@@ -527,6 +561,10 @@ const searchOpen = ref(false)
 const searchOverlayOpen = ref(false)
 const searchScope = ref<SearchScope>('global')
 const searchQuery = ref('')
+const taskSearchFilter = ref<TaskSearchFilter>('active')
+const searchPinnedIds = shallowRef<ReadonlySet<string>>(new Set())
+const searchRestorePending = ref('')
+const searchRestoreError = ref('')
 let searchReturnFocus: HTMLElement | null = null
 let searchSelection: { scope: SearchScope; id: string; query: string; threadId: string } | null = null
 const turnHeights = shallowReactive(new Map<string, number>())
@@ -562,6 +600,37 @@ const conversationContentOffset = ref(0)
 const conversationSelectionToken = { value: 0 }
 
 const activeThread = computed(() => threads.value.find((thread) => thread.id === activeThreadId.value))
+const activeDraftScope = computed(() => {
+  const thread = activeThread.value
+  if (!thread || thread.sessionId) return undefined
+  return JSON.stringify(sessionScope(thread, projects.value.find(project => project.id === thread.projectId)))
+})
+const draftDefaultApprovalMode = ref<{ scope: string; mode: string }>()
+const mode = computed(() => {
+  const thread = activeThread.value
+  if (thread?.sessionId) return thread.approvalMode ?? ''
+  const scope = activeDraftScope.value
+  const selected = thread && draftApprovalModes.get(thread)
+  if (selected && selected.scope === scope) return selected.mode
+  const fallback = draftDefaultApprovalMode.value
+  return fallback && fallback.scope === scope ? fallback.mode : ''
+})
+
+watch([activeDraftScope, () => daemonState.value.connected], async ([scope, connected], _, onCleanup) => {
+  draftDefaultApprovalMode.value = undefined
+  if (!scope || !connected) return
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const response = await window.seekclaw.daemon.request('agent.mode.get', JSON.parse(scope))
+    if (current) draftDefaultApprovalMode.value = { scope, mode: response.data }
+  } catch { /* Session creation resolves the authoritative default. */ }
+}, { immediate: true })
+
+function draftApprovalMode(thread: ThreadItem, scope: Record<string, unknown>): string | undefined {
+  const selected = draftApprovalModes.get(thread)
+  return selected?.scope === JSON.stringify(scope) ? selected.mode : undefined
+}
 
 function threadSidePanelKey(thread: ThreadItem): string {
   return thread.sessionId ? `session:${thread.sessionId}` : `draft:${thread.id}:${thread.projectId ?? ''}`
@@ -608,6 +677,7 @@ const activeSubAgent = computed(() => {
 })
 
 function bindSidePanelSession(thread: ThreadItem, sessionId: string): void {
+  const draftKey = inputKey(thread)
   const previousKey = threadSidePanelKey(thread)
   const nextKey = `session:${sessionId}`
   if (!thread.sessionId) {
@@ -619,6 +689,17 @@ function bindSidePanelSession(thread: ThreadItem, sessionId: string): void {
     }
   }
   thread.sessionId = sessionId
+  if (draftKey !== inputKey(thread)) {
+    const draft = getTaskDraft(draftKey)
+    if (draft) {
+      saveTaskDraft(inputKey(thread), draft.value, draft.images, draft.files)
+      clearTaskDraft(draftKey)
+    }
+    if (thread.queuedMessages?.length) {
+      saveQueue(thread)
+      void saveInput('queue', draftKey)
+    }
+  }
 }
 
 function openSubAgent(agent: SubAgentActivity): void {
@@ -688,10 +769,12 @@ async function prepareDraftSession(thread: ThreadItem, scope: Record<string, unk
   const selection = modelSettingsFor(thread)
   const prepare = (async () => {
     const response = await window.seekclaw.daemon.request('session.new', {
-      ...scope, ...selection, networkEnabled: thread.networkEnabled ?? true
+      ...scope, ...selection, networkEnabled: thread.networkEnabled ?? true,
+      approvalMode: draftApprovalMode(thread, scope)
     })
     const sessionId = response.data
     bindSidePanelSession(thread, sessionId)
+    if (typeof response.details?.approvalMode === 'string') thread.approvalMode = response.details.approvalMode
     thread.modelRef = selection.modelRef
     thread.reasoningLevel ??= selection.reasoningLevel
     thread.sessionLoaded = true
@@ -872,32 +955,49 @@ function handleCreateProjectFromComposer(): void {
 }
 
 const activeBranch = ref('')
-let branchLookupSeq = 0
+const branchRevision = ref(0)
 
 const activeWorkspaceForBranch = computed(() =>
   activeThread.value?.executionWorkspace || activeProject.value?.path || ''
 )
 
-watch(activeWorkspaceForBranch, async (workspacePath) => {
-  const seq = ++branchLookupSeq
-  if (!workspacePath || !window.seekclaw?.project?.gitOverview) {
-    activeBranch.value = ''
-    return
-  }
+watch([activeWorkspaceForBranch, branchRevision], async ([workspacePath], _, onCleanup) => {
+  activeBranch.value = ''
+  if (!workspacePath || parseSshWorkspacePath(workspacePath) || !window.seekclaw?.project?.gitBranch) return
+  let current = true
+  onCleanup(() => { current = false })
   try {
-    const overview = await window.seekclaw.project.gitOverview(workspacePath)
-    if (seq !== branchLookupSeq) return
-    activeBranch.value = overview.isRepository && overview.branch ? overview.branch : ''
+    const branch = await window.seekclaw.project.gitBranch(workspacePath)
+    if (current) activeBranch.value = branch
   } catch {
-    if (seq === branchLookupSeq) activeBranch.value = ''
+    if (current) activeBranch.value = ''
   }
 }, { immediate: true })
+
+function refreshActiveBranch(workspacePath: string): void {
+  if (workspacePath === activeWorkspaceForBranch.value) branchRevision.value++
+}
 
 const composerCaption = computed(() => {
   if (conversationLoading.value) return '正在读取会话历史…'
   if (!activeThread.value) return '选择一个任务，或新建任务开始。'
   if (activeThread.value.archived) return '此任务已归档，恢复后可继续。'
-  const stats = activeThread.value.stats
+  return ''
+})
+const composerBranch = computed(() => !acpEnabled.value && !acpSwitching.value && !composerCaption.value
+  ? activeBranch.value : '')
+const concurrencyScope = computed(() => {
+  const thread = activeThread.value
+  if (!concurrencySupported.value || !thread?.sessionId || !daemonState.value.connected
+    || acpEnabled.value || acpSwitching.value || composerCaption.value || activeQuestion.value
+    || (thread.projectId && !activeProject.value)) return
+  return sessionScope(thread, activeProject.value)
+})
+const compactSessionTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
+const sessionSpeedFormatter = new Intl.NumberFormat('en', { maximumFractionDigits: 1, useGrouping: false })
+const composerSessionStats = computed(() => {
+  if (acpEnabled.value || acpSwitching.value || composerCaption.value || !showSessionStats.value) return undefined
+  const stats = activeThread.value?.stats
   const rounds = stats?.llmRounds ?? 0
   const steps = stats?.executionSteps ?? 0
   const inputTokens = stats?.inputTokens ?? 0
@@ -906,28 +1006,35 @@ const composerCaption = computed(() => {
   const cachedInputTokens = stats?.cachedInputTokens ?? 0
   const outputElapsedMs = stats?.outputElapsedMs ?? 0
 
-  const parts: string[] = []
-  if (activeBranch.value) parts.push(`分支 ${activeBranch.value}`)
+  // Total input already includes cached tokens. Older sessions may only have raw input.
+  const input = totalInputTokens || inputTokens
+  const total = input + outputTokens
+  if (!rounds && !steps && !total) return undefined
 
-  const hasUsage = rounds > 0 || inputTokens > 0 || outputTokens > 0
-  if (!hasUsage) {
-    parts.push('输入 @ 引用文件，/ 使用快捷命令')
-    return parts.join(' · ')
-  }
-  if (!showSessionStats.value) return ''
-
-  parts.push(steps > rounds ? `${rounds.toLocaleString()} 轮 · ${steps.toLocaleString()} 步` : `${rounds.toLocaleString()} 轮`)
-  if (totalInputTokens > 0) {
-    const cacheRate = Math.min(100, Math.round(cachedInputTokens / totalInputTokens * 100))
-    parts.push(`缓存命中 ${cacheRate}%`)
-  }
+  let activity = `${rounds.toLocaleString()} 轮`
+  if (steps > 0) activity += ` ${steps.toLocaleString()} 步`
   if (outputTokens > 0 && outputElapsedMs > 0) {
-    parts.push(`${(outputTokens / (outputElapsedMs / 1000)).toFixed(1)} tok/s`)
+    const speed = sessionSpeedFormatter.format(outputTokens * 1000 / outputElapsedMs)
+    activity += ` · ${speed} tok/s`
   }
-  if (inputTokens > 0 || outputTokens > 0) {
-    parts.push(`输入 ${inputTokens.toLocaleString()} · 输出 ${outputTokens.toLocaleString()} tok`)
+
+  const cache = totalInputTokens > 0
+    ? `缓存命中 ${Math.min(100, Math.round(cachedInputTokens / totalInputTokens * 100))}%`
+    : ''
+  const tokenDetail = [
+    `合计 ${total.toLocaleString()} tok`,
+    `输入 ${input.toLocaleString()}`,
+    `输出 ${outputTokens.toLocaleString()}`
+  ]
+  if (input !== inputTokens) tokenDetail.push(`原始输入 ${inputTokens.toLocaleString()}`)
+  if (totalInputTokens > 0 || cachedInputTokens > 0) tokenDetail.push(`缓存读取 ${cachedInputTokens.toLocaleString()}`)
+  if (cache) tokenDetail.push(cache)
+
+  return {
+    activity,
+    tokens: total > 0 ? [`${compactSessionTokens.format(total)} tok`, cache].filter(Boolean).join(' · ') : '',
+    tokenDetail: tokenDetail.join(' · ')
   }
-  return parts.join(' | ')
 })
 const settingsThread = computed(() => threads.value.find((thread) => thread.id === taskSettingsThreadId.value))
 const settingsProject = computed(() => projects.value.find((project) => project.id === settingsThread.value?.projectId))
@@ -943,6 +1050,26 @@ const runtimeConnectionLabel = computed(() => {
 })
 
 const sessionSyncContext = { daemonState, threads }
+const recovery = createTurnRecovery({
+  connected: () => daemonState.value.connected,
+  owns: thread => threads.value.includes(thread),
+  read: async (thread, clientTurnId, revision) => {
+    const project = projects.value.find(item => item.id === thread.projectId)
+    if (thread.projectId && !project) throw new Error('找不到原项目')
+    const reply = await window.seekclaw.daemon.request('agent.turnStatus', {
+      ...sessionScope(thread, project), sessionId: thread.sessionId, clientTurnId, revision
+    }, { timeoutMs: 5000 })
+    const snapshot = JSON.parse(reply.data) as TurnSnapshot
+    if (!['running', 'done', 'error', 'cancelled', 'paused', 'unknown', 'interrupted'].includes(snapshot.status))
+      throw new Error('无法确认执行状态')
+    return snapshot
+  },
+  reload: async thread => {
+    const project = projects.value.find(item => item.id === thread.projectId)
+    if (thread.projectId && !project || !await syncThreadSession(thread, sessionScope(thread, project)))
+      throw new Error('未能同步任务历史')
+  }
+})
 
 let unsubscribeEvent: (() => void) | undefined
 let unsubscribeState: (() => void) | undefined
@@ -961,11 +1088,6 @@ function loadStoredProjects(): ProjectItem[] {
   } catch {
     return []
   }
-}
-
-function daemonErrorDetail(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  return message.replace(/^Error invoking remote method 'daemon:request': (?:Error: )?/, '')
 }
 
 async function saveProject(project: ProjectItem, name = project.name): Promise<ProjectItem> {
@@ -1168,7 +1290,8 @@ function scheduleConversationViewportMeasure(): void {
 }
 
 const userTurns = computed<ConversationTurn[]>(() => {
-  return extractConversationTurns(activeThread.value?.messages ?? [])
+  const thread = activeThread.value
+  return extractConversationTurns(thread?.messages, thread?.earlierTurns)
 })
 
 const activeTurnId = ref<string>('')
@@ -1192,7 +1315,7 @@ function updateActiveTurn(): void {
   }
 
   const triggerY = container.getBoundingClientRect().top + 160
-  let currentId = turns[0]?.id ?? ''
+  let currentId = activeThread.value?.earlierTurns?.at(-1)?.id ?? turns[0]?.id ?? ''
   for (const item of virtualWindow.value.items) {
     const user = item.user?.message
     if (!user || isInternalUserMessage(user)) continue
@@ -1224,12 +1347,24 @@ function triggerMessagePulse(el: HTMLElement): void {
 
 async function handleTimelineNavigate(turn: ConversationTurn): Promise<void> {
   const container = scrollArea.value
-  if (!container) return
+  const thread = activeThread.value
+  if (!container || !thread || conversationLoading.value) return
 
   const jump: TimelineJump = { threadId: activeThreadId.value }
   timelineJump = jump
   activeTurnId.value = turn.id
   autoFollowConversation.value = false
+
+  // A preview can precede the loaded transcript. Only fetch as far as the chosen turn.
+  while (thread.earlierTurns?.some(item => item.id === turn.id)) {
+    const loaded = await loadOlderMessages(thread)
+    if (timelineJump !== jump || scrollArea.value !== container || thread !== activeThread.value) return
+    if (!loaded) {
+      timelineJump = null
+      handleConversationScroll()
+      return
+    }
+  }
 
   const targetId = 'message-' + turn.id
   let target = document.getElementById(targetId)
@@ -1270,14 +1405,19 @@ async function handleTimelineNavigate(turn: ConversationTurn): Promise<void> {
 function handleConversationScroll(): void {
   const container = scrollArea.value
   if (!container) return
+  const previousTop = conversationScrollTop.value
   conversationScrollTop.value = container.scrollTop
-  if (!atTimelineJump(container)) autoFollowConversation.value = isNearConversationBottom(container)
+  if (!atTimelineJump(container)) {
+    autoFollowConversation.value = isNearConversationBottom(container)
+    if (approachingHistoryStart(container.scrollTop, previousTop)) requestOlderMessages()
+  }
   void nextTick(updateActiveTurn)
 }
 
 const conversationScroller = createConversationScroller({
   element: () => scrollArea.value,
   shouldFollow: () => autoFollowConversation.value,
+  onPosition: (top) => { conversationScrollTop.value = top },
   afterRender: nextTick,
   requestFrame: (callback) => requestAnimationFrame(callback),
   cancelFrame: (handle) => cancelAnimationFrame(handle)
@@ -1285,6 +1425,7 @@ const conversationScroller = createConversationScroller({
 const scrollToBottom = conversationScroller.scrollToBottom
 
 function jumpToLatest(): void {
+  timelineJump = null
   autoFollowConversation.value = true
   void scrollToBottom(false, true)
 }
@@ -1353,14 +1494,19 @@ async function loadRuntimeState(): Promise<void> {
   const selectionRevision = modelSelectionRevision
   try {
     await migrateStoredProjects()
-    const [projectResponse, modelResponse, workspaceResponse, modeResponse, catalogResponse, configStatusResponse] = await Promise.all([
+    const [projectResponse, modelResponse, workspaceResponse, catalogResponse, configStatusResponse, protocol] = await Promise.all([
       window.seekclaw.daemon.request('project.list'),
       window.seekclaw.daemon.request('model.list'),
       window.seekclaw.daemon.request('workspace.get'),
-      window.seekclaw.daemon.request('agent.mode.get'),
       window.seekclaw.daemon.request('model.catalog'),
-      window.seekclaw.daemon.request('config.status').catch(() => null)
+      window.seekclaw.daemon.request('config.status').catch(() => null),
+      window.seekclaw.daemon.request('protocol.info').catch(() => null)
     ])
+    let info: { capabilities?: string[]; methods?: string[] } | undefined
+    try { if (protocol) info = JSON.parse(protocol.data) } catch { /* Old runtimes omit capabilities. */ }
+    turnRecoverySupported.value = info?.capabilities?.includes('turn-recovery') === true
+    steerReceiptsSupported.value = info?.capabilities?.includes('agent.steer-receipts') === true
+    concurrencySupported.value = info?.methods?.includes('subagent.concurrency.get') === true
     if (configStatusResponse) {
       try {
         const status = JSON.parse(configStatusResponse.data) as {
@@ -1400,14 +1546,13 @@ async function loadRuntimeState(): Promise<void> {
         ?? catalog.find((model) => model.active)?.ref
         ?? (available.includes(previousDefaultModel) ? previousDefaultModel : available[0] ?? '')
     }
-    mode.value = modeResponse.data
     await loadSshConnections()
     await refreshAllProjectSessions()
     await migrateImplicitDocumentsProject()
 
     // 清理可能由于先前未加锁保存残留的无消息未启动草稿
     threads.value = threads.value.filter((thread) =>
-      thread.sessionId || thread.messages.length > 0 || thread.running
+      thread.sessionId || thread.messages.length > 0 || thread.running || getTaskDraft(inputKey(thread)) || thread.queuedMessages?.length
     )
 
     if (!activeThread.value) {
@@ -1419,8 +1564,15 @@ async function loadRuntimeState(): Promise<void> {
         selectedProjectId.value = recent.projectId ?? ''
         await selectThread(recent.id)
       }
-    } else if (activeThread.value && !activeThread.value.sessionLoaded) {
+    } else if (activeThread.value && (!activeThread.value.sessionLoaded || conversationLoadError.value)) {
       await selectThread(activeThread.value.id)
+    }
+    for (const thread of threads.value) {
+      restoreQueue(thread)
+      if (turnRecoverySupported.value) recovery.reconcile(thread)
+      for (const item of thread.queuedMessages ?? []) {
+        if (item.pendingSteer) void confirmQueuedSteer(thread, item)
+      }
     }
   } catch {
     models.value = []
@@ -1443,7 +1595,14 @@ async function handleRebuildConfig(): Promise<void> {
 
 function handleDaemonState(state: DaemonState): void {
   daemonState.value = state
-  if (!state.connected) threads.value.forEach((thread) => { thread.titleGenerating = false })
+  if (!state.connected) {
+    recovery.stop()
+    threads.value.forEach((thread) => {
+      thread.titleGenerating = false
+      holdQueue(thread)
+      if (thread.recoveringTurn) thread.recoveryNotice = '连接已中断'
+    })
+  }
   if (state.connected) {
     return
   }
@@ -1469,7 +1628,7 @@ async function runReconnectCycle(): Promise<boolean> {
       await loadRuntimeState()
       return true
     }
-    await window.seekclaw.exitApp()
+    conversationLoadError.value = '未连接到 SeekClaw Runtime，请重试连接。'
     return false
   })().finally(() => {
     reconnecting.value = false
@@ -1558,9 +1717,16 @@ function newTask(projectId?: string): void {
   // 1. 如果当前已经在未开启的空会话中，不重复新建，直接复用当前会话页面并更新作用域
   const current = activeThread.value
   if (current && !current.sessionId && current.messages.length === 0 && !current.running) {
+    const previousKey = inputKey(current)
     current.projectId = project?.id
     const projSsh = project ? parseSshWorkspacePath(project.path)?.connectionId : undefined
     current.sshConnectionId = projSsh ?? (project ? undefined : (selectedSshConnectionId.value ?? undefined))
+    if (inputKey(current) !== previousKey) {
+      current.queuedMessages = undefined
+      current.queueHeld = false
+      current.recoveryNotice = undefined
+    }
+    restoreQueue(current)
     if (project) selectedSshConnectionId.value = projSsh ?? null
     selectedProjectId.value = project?.id ?? ''
     isGlobalExplicit.value = !project
@@ -1596,6 +1762,7 @@ function newTask(projectId?: string): void {
       outputElapsedMs: 0
     }
   }
+  restoreQueue(thread)
   threads.value.unshift(thread)
   isGlobalExplicit.value = !project
   selectedProjectId.value = project?.id ?? ''
@@ -1610,6 +1777,11 @@ function newTask(projectId?: string): void {
 async function branchFromMessage(message: ChatMessage): Promise<void> {
   const currentThread = activeThread.value
   if (!currentThread) return
+  const selectedAtStart = conversationSelectionToken.value
+  if (currentThread.sessionId && !daemonState.value.connected) {
+    void window.seekclaw.notify?.('无法分叉会话', '请重新连接运行时后重试。')
+    return
+  }
   const messageIndex = currentThread.messages.findIndex((m) => m.id === message.id)
   if (messageIndex < 0) return
 
@@ -1620,6 +1792,7 @@ async function branchFromMessage(message: ChatMessage): Promise<void> {
     : `${currentThread.title} (分支)`
 
   let newSessionId: string | undefined
+  let approvalMode: string | undefined
   if (currentThread.sessionId && daemonState.value.connected) {
     try {
       const index = currentThread.messages[messageIndex]!.transcriptIndex
@@ -1630,17 +1803,21 @@ async function branchFromMessage(message: ChatMessage): Promise<void> {
         keepCount,
         title: branchTitle
       })
-      const data = JSON.parse(response.data) as { id: string }
+      const data = JSON.parse(response.data) as { id: string; approvalMode?: string }
       newSessionId = data.id
+      approvalMode = data.approvalMode
     } catch (err) {
       console.error('Failed to fork session on daemon:', err)
+      return
     }
   }
 
-  const clonedMessages: ChatMessage[] = slicedMessages.map((m) => ({
+  // Persisted forks have their own message references and history cursors.
+  const clonedMessages: ChatMessage[] = newSessionId ? [] : slicedMessages.map((m) => ({
     ...m,
-    id: newSessionId && m.transcriptIndex !== undefined ? `${newSessionId}:${m.transcriptIndex}` : makeId(),
-    transcriptIndex: newSessionId ? m.transcriptIndex : undefined,
+    id: makeId(),
+    transcriptIndex: undefined,
+    historyMessageId: undefined,
     tools: m.tools?.map((t) => ({ ...t })),
     images: m.images ? [...m.images] : undefined,
     files: m.files ? [...m.files] : undefined
@@ -1657,7 +1834,8 @@ async function branchFromMessage(message: ChatMessage): Promise<void> {
     updatedAt: Date.now(),
     messages: clonedMessages,
     sessionId: newSessionId,
-    sessionLoaded: true,
+    sessionLoaded: !newSessionId,
+    approvalMode,
     modelRef: currentThread.modelRef,
     hasStarted: currentThread.hasStarted ?? clonedMessages.some(message => message.role === 'user'),
     reasoningLevel: currentThread.reasoningLevel ?? ReasoningLevel.Auto,
@@ -1675,6 +1853,7 @@ async function branchFromMessage(message: ChatMessage): Promise<void> {
   }
 
   threads.value.unshift(newThread)
+  if (conversationSelectionToken.value !== selectedAtStart || activeThread.value !== currentThread) return
   await selectThread(newThread.id)
   void nextTick(() => composer.value?.focus())
 }
@@ -1684,13 +1863,14 @@ const editMessageModifiedFiles = ref<string[]>([])
 const editMessagePatches = ref<Array<{ filePath: string; diff: string }>>([])
 const editMessageDialogOpen = ref(false)
 
-function onEditUserMessage(message: ChatMessage): void {
+async function onEditUserMessage(message: ChatMessage): Promise<void> {
   if (acpEnabled.value || acpSwitching.value) {
     acpNotice.value = 'ACP 模式下无法编辑已发送的消息。'
     return
   }
   const thread = activeThread.value
   if (!thread || thread.archived) return
+  if (thread.queuedMessages?.some(item => item.pendingSteer?.steerId === message.id)) return
   if (thread.running || thread.queueDraining || pendingManualCompaction(thread.id)) {
     void window.seekclaw?.notify?.('无法编辑', '当前回合正在执行，请先等待或停止生成后再进行编辑。')
     return
@@ -1699,47 +1879,49 @@ function onEditUserMessage(message: ChatMessage): void {
   const promptIndex = thread.messages.findIndex((item) => item.id === message.id)
   if (promptIndex < 0) return
 
-  // Collect subsequent file patches & modified files
-  const patches: Array<{ filePath: string; diff: string }> = []
-  const filesSet = new Set<string>()
-
-  for (let i = promptIndex + 1; i < thread.messages.length; i++) {
-    const msg = thread.messages[i]
-    if (!msg) continue
-    for (const tool of msg.tools ?? []) {
-      if (tool.filePath && tool.diff) {
-        patches.push({ filePath: tool.filePath, diff: tool.diff })
-        filesSet.add(tool.filePath)
-      }
-    }
+  try {
+    const [patches, images] = await Promise.all([
+      loadThreadHistoryDiffs(thread, message), loadMessageHistoryImages(message)
+    ])
+    if (thread !== activeThread.value || thread.running || thread.messages[promptIndex]?.id !== message.id) return
+    editingUserMessage.value = { ...message, images }
+    editMessageModifiedFiles.value = [...new Set(patches.map(patch => patch.filePath))]
+    editMessagePatches.value = patches
+    editMessageDialogOpen.value = true
+  } catch {
+    void window.seekclaw.notify?.('无法编辑', '未能读取原始附件或文件变更，请重新加载会话后重试。')
   }
-
-  editingUserMessage.value = message
-  editMessageModifiedFiles.value = Array.from(filesSet)
-  editMessagePatches.value = patches
-  editMessageDialogOpen.value = true
 }
 
 async function truncateConversation(thread: ThreadItem, messageId: string): Promise<boolean> {
-  if (thread.running || thread.queueDraining || thread.archived || pendingManualCompaction(thread.id)
+  if (thread.running || thread.recoveringTurn || thread.queueDraining || thread.archived || pendingManualCompaction(thread.id)
     || sessionTruncations.has(thread.id)) return false
+  if (thread.queuedMessages?.some(item => item.pendingSteer?.steerId === messageId)) return false
   const promptIndex = thread.messages.findIndex((message) => message.id === messageId)
   if (promptIndex < 0) return false
+  const target = thread.messages[promptIndex]!
+  const persisted = target.transcriptIndex !== undefined
+  if (!persisted && thread.messages.slice(promptIndex).some(item => item.transcriptIndex !== undefined)) return false
   const project = projects.value.find((item) => item.id === thread.projectId)
+  if (thread.projectId && !project) return false
   const sessionId = thread.sessionId
   sessionTruncations.add(thread.id)
   try {
-    if (sessionId) {
-      const keepCount = thread.messages[promptIndex]!.transcriptIndex ?? promptIndex
-      await window.seekclaw.daemon.request('session.truncate', { ...sessionScope(thread, project), id: sessionId, keepCount })
+    if (sessionId && persisted) {
+      await window.seekclaw.daemon.request('session.truncate', {
+        ...sessionScope(thread, project), id: sessionId, keepCount: target.transcriptIndex,
+        ...(target.historyMessageId ? { messageId: target.historyMessageId } : {})
+      })
       if (thread.sessionId !== sessionId) return false
+      invalidateThreadHistory(thread, target.transcriptIndex)
       thread.contextUsage = undefined
       thread.turnUsage = undefined
     }
+    if (!persisted && thread.queuedMessages?.some(item => item.id === target.id)) removeQueuedMessage(thread, target.id)
     thread.messages = thread.messages.slice(0, promptIndex)
     thread.phase = undefined
     thread.assistantId = undefined
-    if (sessionId) {
+    if (sessionId && persisted) {
       // Start after removing the old tail and snapshots. The reload guard
       // rejects responses superseded by a new turn, model, or session.
       void reloadThreadSession(thread, project)
@@ -1748,6 +1930,7 @@ async function truncateConversation(thread: ThreadItem, messageId: string): Prom
     return true
   } catch (error) {
     console.error('Failed to truncate session:', error)
+    void window.seekclaw.notify?.('无法更新会话', '请重新加载会话后重试。')
     return false
   } finally {
     sessionTruncations.delete(thread.id)
@@ -1794,7 +1977,7 @@ async function handleEditConfirm(revertFiles: boolean): Promise<void> {
 
   if (!await truncateConversation(thread, message.id)) return
   if (thread !== activeThread.value) {
-    saveTaskDraft(thread.id, message.content || '', message.images ?? [], message.files ?? [])
+    saveTaskDraft(inputKey(thread), message.content || '', message.images ?? [], message.files ?? [])
     return
   }
 
@@ -1828,11 +2011,62 @@ async function ensureRuntimeProject(project: ProjectItem): Promise<void> {
   }
   lastOpenedProjectPath = path
   runtimeWorkspacePath.value = opened.path
-  mode.value = opened.mode
 }
 
 async function reloadThreadSession(thread: ThreadItem, project?: ProjectItem): Promise<void> {
   await reloadThreadSessionFromStore(sessionSyncContext, thread, project)
+}
+
+const loadingOlder = shallowReactive(new Map<ThreadItem, Promise<boolean>>())
+const historyInput = historyStartInput(requestOlderMessages)
+
+function requestOlderMessages(): void {
+  const thread = activeThread.value
+  if (!thread?.historyHasOlder || !conversationContent.value || conversationLoading.value
+    || sessionTruncations.has(thread.id) || !daemonState.value.connected) return
+  void loadOlderMessages(thread)
+}
+
+async function loadOlderMessages(thread: ThreadItem): Promise<boolean> {
+  if (thread.running || !thread.historyHasOlder) return false
+  const pending = loadingOlder.get(thread)
+  if (pending) return pending
+  const project = projects.value.find(item => item.id === thread.projectId)
+  if (thread.projectId && !project) return false
+  const page = prependOlderMessages(thread, project)
+  loadingOlder.set(thread, page)
+  try {
+    return await page
+  } finally {
+    loadingOlder.delete(thread)
+  }
+}
+
+async function prependOlderMessages(thread: ThreadItem, project?: ProjectItem): Promise<boolean> {
+  const area = scrollArea.value
+  const selection = conversationSelectionToken.value
+  const current = () => area === scrollArea.value && thread === activeThread.value && selection === conversationSelectionToken.value
+  let position: ReturnType<typeof captureHistoryPosition> | undefined
+  try {
+    const loaded = await loadOlderThreadHistory(thread, sessionScope(thread, project), () => {
+      // The user can keep scrolling while the page is in flight.
+      if (area && current()) position = captureHistoryPosition(area)
+    })
+    await nextTick()
+    if (loaded && area && current() && position) {
+      area.scrollTop = area.scrollHeight - position.distanceFromEnd
+      conversationScrollTop.value = area.scrollTop
+      await nextTick()
+      if (!current()) return loaded
+      position.alignMessage()
+      conversationScrollTop.value = area.scrollTop
+      handleConversationScroll()
+    }
+    return loaded
+  } catch {
+    if (current()) void window.seekclaw.notify?.('无法加载更早的消息', '请检查运行时连接后重试。')
+    return false
+  }
 }
 
 function loadSubAgentHistory(agent: SubAgentActivity): void {
@@ -1869,17 +2103,14 @@ async function selectThread(id: string): Promise<void> {
     if (project) await ensureRuntimeProject(project)
     const scope = sessionScope(thread, project)
     if (thread.sessionId && !thread.running) {
-      const applySavedSession = beginThreadSessionReload(thread, scope)
-      const response = await window.seekclaw.daemon.request('session.get', {
-        id: thread.sessionId,
-        ...scope
-      })
-      if (selectionToken !== conversationSelectionToken.value) return
-      // 让出事件循环，确保骨架屏平滑渲染、侧栏点击与拖拽无卡顿
       await new Promise((resolve) => setTimeout(resolve, 0))
       if (selectionToken !== conversationSelectionToken.value) return
-
-      applySavedSession(JSON.parse(response.data) as RuntimeSession)
+      await syncThreadSession(thread, scope)
+      if (!thread.approvalMode && thread.sessionId && selectionToken === conversationSelectionToken.value) {
+        const sessionId = thread.sessionId
+        const fallback = await window.seekclaw.daemon.request('agent.mode.get', { ...scope, sessionId }).catch(() => null)
+        if (fallback && sessionId === thread.sessionId && !thread.approvalMode) applySessionMode(thread, fallback.data)
+      }
     }
   } catch (error) {
     thread.sessionLoaded = false
@@ -1942,7 +2173,9 @@ const canSearchConversation = computed(() => Boolean(activeThread.value && (
 )))
 const searchResults = computed(() => {
   if (!searchOverlayOpen.value) return []
-  if (searchScope.value === 'global') return searchTasks(threads.value, projects.value, searchQuery.value)
+  if (searchScope.value === 'global') {
+    return searchTasks(threads.value, projects.value, searchQuery.value, taskSearchFilter.value, searchPinnedIds.value)
+  }
   if (conversationLoading.value || conversationLoadError.value) return []
   return searchMessages(conversationTurns.value, searchQuery.value)
 })
@@ -1960,6 +2193,14 @@ function openSearch(scope: SearchScope, trigger?: HTMLElement): void {
   searchSelection = null
   searchQuery.value = scope === 'conversation' ? conversationQuery.value : ''
   searchScope.value = scope
+  taskSearchFilter.value = 'active'
+  searchRestoreError.value = ''
+  try {
+    const pinned: unknown = JSON.parse(localStorage.getItem('seekclaw-pinned-threads') ?? '[]')
+    searchPinnedIds.value = new Set(Array.isArray(pinned) ? pinned.filter((id): id is string => typeof id === 'string') : [])
+  } catch {
+    searchPinnedIds.value = new Set()
+  }
   searchOverlayOpen.value = true
   searchOpen.value = true
 }
@@ -1980,10 +2221,38 @@ function closeSearch(): void {
   searchOpen.value = false
 }
 
+watch([searchOpen, searchScope, () => Boolean(searchQuery.value.trim())], async ([open, scope, hasQuery]) => {
+  if (!open || scope !== 'conversation' || !hasQuery) return
+  const thread = activeThread.value
+  while (thread && thread === activeThread.value && searchOpen.value && searchScope.value === 'conversation'
+    && searchQuery.value.trim() && thread.historyHasOlder) {
+    if (!await loadOlderMessages(thread)) break
+  }
+})
+
 function selectSearchResult(id: string): void {
   if (!searchOpen.value) return
   searchSelection = { scope: searchScope.value, id, query: searchQuery.value.trim(), threadId: activeThreadId.value }
   closeSearch()
+}
+
+async function restoreSearchResult(id: string): Promise<void> {
+  if (!searchOpen.value || searchScope.value !== 'global' || searchRestorePending.value) return
+  const thread = threads.value.find(item => item.id === id && item.archived)
+  if (!thread?.sessionId || thread.running) return
+  searchRestorePending.value = id
+  searchRestoreError.value = ''
+  try {
+    await restoreTask(thread)
+    await nextTick()
+    if (searchOpen.value && (!document.activeElement || document.activeElement === document.body || document.activeElement.matches('[data-search-dialog]'))) {
+      searchDialog.value?.focusInput()
+    }
+  } catch (error) {
+    searchRestoreError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    searchRestorePending.value = ''
+  }
 }
 
 function restoreSearchFocus(): void {
@@ -2051,6 +2320,7 @@ function clearConversationSearch(): void {
 }
 
 watch(activeThreadId, () => {
+  timelineJump = null
   clearConversationSearch()
   if (searchOpen.value && searchScope.value === 'conversation') closeSearch()
 })
@@ -2130,22 +2400,27 @@ async function regenerateMessage(message: ChatMessage): Promise<void> {
   const thread = activeThread.value
   if (!thread || thread.running || thread.archived || pendingManualCompaction(thread.id)
     || (!thread.sessionId && !message.errorMessage)) return
-  const index = thread.messages.findIndex((item) => item.id === message.id)
-  if (index < 0) return
-  // Locate the originating user prompt so retrying replaces only its response cleanly without duplicating the prompt.
-  let promptIndex = -1
-  for (let i = index; i >= 0; i--) {
-    const candidate = thread.messages[i]
-    if (candidate?.role === 'user' && !isInternalUserMessage(candidate)) {
-      promptIndex = i
-      break
-    }
+  // A page boundary can fall between the original prompt and its final reply.
+  let promptIndex: number
+  for (;;) {
+    const index = thread.messages.findIndex((item) => item.id === message.id)
+    if (index < 0) return
+    promptIndex = thread.messages.slice(0, index + 1).findLastIndex(
+      candidate => candidate.role === 'user' && !isInternalUserMessage(candidate))
+    if (promptIndex >= 0) break
+    if (!thread.historyHasOlder || !await loadOlderMessages(thread) || thread !== activeThread.value) return
   }
-  if (promptIndex < 0) return
   const promptMessage = thread.messages[promptIndex]!
+  let images: ImageAttachment[]
+  try { images = await loadMessageHistoryImages(promptMessage) }
+  catch {
+    void window.seekclaw.notify?.('无法重新生成', '未能读取原始附件，请重新加载会话后重试。')
+    return
+  }
+  if (thread !== activeThread.value || thread.messages[promptIndex]?.id !== promptMessage.id) return
   if (!await truncateConversation(thread, promptMessage.id)) return
-  composer.value?.clearDraft(thread.id)
-  await runMessageTurn(thread, promptMessage.content, promptMessage.images ?? [], promptMessage.files)
+  composer.value?.clearDraft(inputKey(thread))
+  await runMessageTurn(thread, promptMessage.content, images, promptMessage.files)
 }
 
 interface AcpTurnOptions extends AcpHistoryConsent {
@@ -2356,12 +2631,14 @@ async function sendMessage(content: string, images: ImageAttachment[], files?: F
     await runMessageTurn(thread, content, images, files, false, { ...prepared, draft })
     return
   }
-  if (thread.running || thread.queueDraining) {
+  if (thread.running || thread.queueDraining || thread.queueHeld || thread.recoveringTurn) {
     thread.queuedMessages ??= []
     thread.queuedMessages.push({ id: makeId(), content, images, files, createdAt: Date.now() })
+    if (thread.recoveringTurn) holdQueue(thread)
+    saveQueue(thread)
     return
   }
-  composer.value?.clearDraft(thread.id)
+  composer.value?.clearDraft(inputKey(thread))
   await runMessageTurn(thread, content, images, files)
 }
 
@@ -2378,15 +2655,14 @@ function isFinishedRequest(thread: ThreadItem, requestId: number): boolean {
   return thread.finishedRequestIds?.includes(requestId) === true
 }
 
-interface PendingUserQuestion extends UserQuestion {
-  draft: string
-  submitting: boolean
-  submitted: boolean
-  error: string
-}
-
 const pendingQuestions = ref<PendingUserQuestion[]>([])
-const activeQuestion = computed(() => pendingQuestions.value.find((item) => item.sessionId === activeThread.value?.sessionId))
+const activeQuestion = computed(() => daemonState.value.connected
+  ? pendingQuestions.value.find((item) => item.sessionId === activeThread.value?.sessionId)
+  : undefined)
+const composerStatusContext = computed(() => {
+  if (activeQuestion.value) return undefined
+  return acpEnabled.value ? acpContextWindow.value : composerContextWindow.value
+})
 
 async function submitQuestionAnswer(question: PendingUserQuestion | undefined, answer: string): Promise<void> {
   if (!question || question !== activeQuestion.value || question.submitting || question.submitted || !answer.trim()) return
@@ -2401,6 +2677,14 @@ async function submitQuestionAnswer(question: PendingUserQuestion | undefined, a
   } finally {
     question.submitting = false
   }
+}
+
+async function cancelPendingQuestion(): Promise<void> {
+  const question = activeQuestion.value
+  if (!question) return
+  try {
+    await window.seekclaw.daemon.request('agent.cancel', { requestId: question.turnId })
+  } catch { /* The turn may have settled before cancellation. */ }
 }
 
 const pendingApprovals = ref<PendingToolApproval[]>([])
@@ -2530,6 +2814,7 @@ async function handleApprovalRequest(event: DaemonMessage): Promise<void> {
 }
 
 function scheduleQueuedDrain(thread: ThreadItem): void {
+  if (thread.queueHeld || thread.recoveringTurn || !daemonState.value.connected || approvalModeChanges.has(thread.id)) return
   if (acpEnabled.value || acpSwitching.value) return
   if (!thread.running && !thread.queueDraining && !thread.archived && !pendingModelChanges.has(thread.id)
     && !sessionTruncations.has(thread.id) && !pendingManualCompaction(thread.id) && thread.queuedMessages?.length)
@@ -2537,6 +2822,8 @@ function scheduleQueuedDrain(thread: ThreadItem): void {
 }
 
 async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
+  if (thread.queuedMessages?.some(item => item.pendingSteer)) return
+  if (thread.queueHeld || thread.recoveringTurn || !daemonState.value.connected || approvalModeChanges.has(thread.id)) return
   if (acpEnabled.value || acpSwitching.value) return
   if (thread.running || thread.queueDraining || thread.archived || pendingModelChanges.has(thread.id)
     || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
@@ -2544,8 +2831,9 @@ async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
   if (!next) return
   thread.queueDraining = true
   try {
-    await runMessageTurn(thread, next.content, next.images, next.files)
+    await runMessageTurn(thread, next.content, next.images, next.files, false, undefined, next.id)
   } finally {
+    saveQueue(thread)
     thread.queueDraining = false
     scheduleQueuedDrain(thread)
     reloadBackgroundThreadIfIdle(thread)
@@ -2553,8 +2841,18 @@ async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
 }
 
 function removeQueuedMessage(thread: ThreadItem, id: string): void {
-  if (!thread.queuedMessages) return
+  if (!thread.queuedMessages || thread.queuedMessages.some(item => item.id === id && item.pendingSteer)) return
   thread.queuedMessages = thread.queuedMessages.filter((item) => item.id !== id)
+  if (!thread.queuedMessages.length) thread.queueHeld = false
+  saveQueue(thread)
+}
+
+function resumeQueuedMessages(thread: ThreadItem): void {
+  if (!daemonState.value.connected || thread.recoveringTurn || acpEnabled.value) return
+  if (thread.queuedMessages?.some(item => item.pendingSteer)) return
+  thread.queueHeld = false
+  thread.recoveryNotice = undefined
+  scheduleQueuedDrain(thread)
 }
 
 function moveQueuedMessage(thread: ThreadItem, id: string, delta: -1 | 1): void {
@@ -2565,51 +2863,129 @@ function moveQueuedMessage(thread: ThreadItem, id: string, delta: -1 | 1): void 
   if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return
   const [moved] = list.splice(idx, 1)
   if (moved) list.splice(targetIdx, 0, moved)
+  saveQueue(thread)
 }
 
 function editQueuedMessage(thread: ThreadItem, queued: QueuedMessage): void {
+  if (queued.pendingSteer) return
   removeQueuedMessage(thread, queued.id)
   composer.value?.populate(queued.content, queued.images, queued.files)
 }
 
+function applySteerReceipt(thread: ThreadItem, steerId: string, data: string): void {
+  const status = parseSteerStatus(data)
+  if (!settleSteer(thread, steerId, status)) return
+  if (status === 'notAccepted') {
+    thread.recoveryNotice = '引导未接收，已放回待发队列'
+  }
+  saveQueue(thread)
+  scheduleQueuedDrain(thread)
+}
+
+function discardPendingSteer(thread: ThreadItem, queued: QueuedMessage): void {
+  const steerId = queued.pendingSteer?.steerId
+  if (!steerId || steerRequests.has(steerId) || !settleSteer(thread, steerId, 'discarded')) return
+  saveQueue(thread)
+  scheduleQueuedDrain(thread)
+}
+
+async function confirmQueuedSteer(thread: ThreadItem, queued: QueuedMessage): Promise<void> {
+  const pending = queued.pendingSteer
+  if (!pending || !steerReceiptsSupported.value || !daemonState.value.connected || steerRequests.has(pending.steerId)) return
+  if (!thread.sessionId) return
+  steerRequests.add(pending.steerId)
+  try {
+    const reply = await window.seekclaw.daemon.request(
+      'agent.steer', steerConfirmationParams(thread.sessionId, pending), { timeoutMs: 5000 }
+    )
+    if (threads.value.includes(thread)) applySteerReceipt(thread, pending.steerId, reply.data)
+  } catch {
+    // The item stays available for confirmation on reconnect or manual refresh.
+  } finally {
+    steerRequests.delete(pending.steerId)
+  }
+}
+
 async function steerQueuedMessage(thread: ThreadItem, queued: QueuedMessage): Promise<void> {
-  if (!thread.running || !thread.sessionId || !daemonState.value.connected
+  if (queued.pendingSteer || !thread.running || !thread.sessionId || !daemonState.value.connected
     || pendingQuestions.value.some((question) => question.sessionId === thread.sessionId)) return
   const index = thread.queuedMessages?.findIndex((item) => item.id === queued.id) ?? -1
   if (index < 0) return
   const project = projects.value.find((item) => item.id === thread.projectId)
   if (thread.projectId && !project) return
+  const turnId = thread.recoveringTurn ?? thread.activeTurnToken
+  const scope = sessionScope(thread, project)
+  const pending = steerReceiptsSupported.value && turnId ? { turnId, steerId: makeId(), scope } : undefined
+  if (steerReceiptsSupported.value && !pending) return
+  const params = {
+    ...scope,
+    message: formatPromptWithFiles(queued.content, queued.files),
+    images: plainImages(queued.images),
+    sessionId: thread.sessionId,
+    requestId: thread.requestId,
+    ...(pending ? { clientTurnId: pending.turnId, steerId: pending.steerId }
+      : thread.recoveringTurn ? { clientTurnId: thread.recoveringTurn } : {})
+  }
   const guidanceMessage: ChatMessage = {
-    id: makeId(),
+    id: pending?.steerId ?? makeId(),
     role: 'user',
     content: queued.content,
     images: queued.images,
     files: queued.files,
     createdAt: Date.now()
   }
-  // Reflect the steer immediately. The daemon request is still awaited below so
-  // a rejection can put the item back into the normal queue without losing it.
-  thread.queuedMessages?.splice(index, 1)
+  if (pending) {
+    steerRequests.add(pending.steerId)
+    queued.pendingSteer = pending
+    try {
+      await saveInput('queue', inputKey(thread), thread.queuedMessages?.map(copyQueuedMessage), appInfo.value.runtimeMode !== 'web')
+    } catch {
+      steerRequests.delete(pending.steerId)
+      delete queued.pendingSteer
+      holdQueue(thread)
+      thread.recoveryNotice = '无法保存引导确认状态，消息仍在待发队列'
+      saveQueue(thread)
+      return
+    }
+    if (!threads.value.includes(thread) || thread.sessionId !== params.sessionId
+      || !thread.running || !daemonState.value.connected || !steerReceiptsSupported.value
+      || pending.turnId !== (thread.recoveringTurn ?? thread.activeTurnToken)
+      || pendingQuestions.value.some(question => question.sessionId === thread.sessionId)) {
+      steerRequests.delete(pending.steerId)
+      if (threads.value.includes(thread) && thread.sessionId === params.sessionId)
+        applySteerReceipt(thread, pending.steerId, 'notAccepted')
+      return
+    }
+  } else {
+    thread.queuedMessages?.splice(index, 1)
+  }
   thread.messages.push(guidanceMessage)
   thread.updatedAt = Date.now()
   thread.pendingGuidance = (thread.pendingGuidance ?? 0) + 1
   if (thread.id === activeThreadId.value) void scrollToBottom(false, true)
   try {
-    await window.seekclaw.daemon.request('agent.steer', {
-      message: formatPromptWithFiles(queued.content, queued.files),
-      images: plainImages(queued.images),
-      sessionId: thread.sessionId,
-      requestId: thread.requestId,
-      ...sessionScope(thread, project)
-    }, { timeoutMs: CHAT_FIRST_EVENT_TIMEOUT_MS })
+    const reply = await window.seekclaw.daemon.request('agent.steer', params, {
+      timeoutMs: pending ? 5000 : CHAT_FIRST_EVENT_TIMEOUT_MS
+    })
+    if (pending && threads.value.includes(thread)) applySteerReceipt(thread, pending.steerId, reply.data)
   } catch {
-    // Keep the message queued when the active turn has just finished or the Runtime rejects it.
+    if (pending) return
     const messageIndex = thread.messages.findIndex((item) => item.id === guidanceMessage.id)
     if (messageIndex >= 0) thread.messages.splice(messageIndex, 1)
     thread.queuedMessages ??= []
     if (!thread.queuedMessages.some((item) => item.id === queued.id))
       thread.queuedMessages.splice(Math.min(index, thread.queuedMessages.length), 0, queued)
     thread.pendingGuidance = Math.max(0, (thread.pendingGuidance ?? 1) - 1)
+    if (!daemonState.value.connected) holdQueue(thread)
+  } finally {
+    if (pending) {
+      steerRequests.delete(pending.steerId)
+      if (threads.value.includes(thread) && queued.pendingSteer?.steerId === pending.steerId
+        && thread.queuedMessages?.some(item => item.pendingSteer?.steerId === pending.steerId))
+        void confirmQueuedSteer(thread, queued)
+    } else {
+      saveQueue(thread)
+    }
   }
 }
 
@@ -2619,7 +2995,8 @@ async function runMessageTurn(
   images: ImageAttachment[],
   files?: FileAttachment[],
   resumeGoal = false,
-  acpTurn?: PreparedAcpTurn & { draft: ComposerDraft }
+  acpTurn?: PreparedAcpTurn & { draft: ComposerDraft },
+  queuedId?: string
 ): Promise<void> {
   const acpOptions = acpTurn?.options
   // A browser/worktree preparation can begin as a pending model change resolves.
@@ -2628,9 +3005,22 @@ async function runMessageTurn(
   while ((pending = preparingSessions.get(thread.id) ?? pendingModelChangeFor(thread))) {
     await pending.catch(() => undefined)
   }
+  const savingMode = approvalModeChanges.get(thread.id)
+  if (savingMode) {
+    try { await savingMode }
+    catch {
+      if (!resumeGoal) {
+        thread.queuedMessages ??= []
+        thread.queuedMessages.unshift({ id: queuedId ?? makeId(), content, images, files, createdAt: Date.now() })
+        holdQueue(thread)
+        saveQueue(thread)
+      }
+      return
+    }
+  }
 
   const project = projects.value.find((item) => item.id === thread.projectId)
-  if ((thread.projectId && !project) || thread.archived || thread.running
+  if ((thread.projectId && !project) || thread.archived || thread.running || thread.recoveringTurn
     || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || (resumeGoal && !thread.sessionId)) return
   if (acpSwitching.value || acpEnabled.value !== Boolean(acpOptions)) {
     if (!resumeGoal && thread.id === activeThreadId.value) {
@@ -2641,7 +3031,7 @@ async function runMessageTurn(
   }
   if (acpTurn) {
     if (!acpTurn.isCurrent()) return
-    composer.value?.clearSubmittedDraft(thread.id)
+    composer.value?.clearSubmittedDraft(inputKey(thread))
     acpHistoryRetry.delete(thread.id)
   }
   const previousUpdatedAt = thread.updatedAt
@@ -2657,6 +3047,10 @@ async function runMessageTurn(
     if (!thread.sessionId) thread.modelRef = modelRef
   }
   const turnToken = makeId()
+  const tracked = !acpOptions && turnRecoverySupported.value
+  let submitted = false
+  let uncertain = false
+  thread.recoveryNotice = undefined
   const turnStartIndex = thread.messages.length
 
   const userMessage: ChatMessage = {
@@ -2702,9 +3096,11 @@ async function runMessageTurn(
       const sessionResponse = await window.seekclaw.daemon.request('session.new', {
         ...scope,
         ...(acpOptions ? {} : { modelRef, reasoningLevel }),
-        networkEnabled: thread.networkEnabled ?? true
+        networkEnabled: thread.networkEnabled ?? true,
+        approvalMode: acpOptions ? undefined : draftApprovalMode(thread, scope)
       })
       bindSidePanelSession(thread, sessionResponse.data)
+      if (typeof sessionResponse.details?.approvalMode === 'string') thread.approvalMode = sessionResponse.details.approvalMode
       if (!acpOptions) thread.modelRef = modelRef
       thread.sessionLoaded = true
       thread.hasStarted = false
@@ -2720,7 +3116,16 @@ async function runMessageTurn(
       })
     }
     const daemonPrompt = formatPromptWithFiles(content, files)
+    if (tracked) {
+      await saveInput('pending', inputKey(thread), {
+        clientTurnId: turnToken,
+        message: resumeGoal ? undefined : copyQueuedMessage({ id: queuedId ?? userMessage.id, content, images, files, createdAt: userMessage.createdAt })
+      })
+      if (queuedId) saveQueue(thread)
+    }
+    submitted = true
     const response = await window.seekclaw.daemon.request('chat', {
+      ...(tracked ? { clientTurnId: turnToken, keepRunning: keepRunning.value && appInfo.value.runtimeMode !== 'web' } : {}),
       message: daemonPrompt,
       images: plainImages(images),
       sessionId: thread.sessionId,
@@ -2752,6 +3157,19 @@ async function runMessageTurn(
   } catch (error) {
     thread.titleGenerating = false
     const detail = daemonErrorDetail(error)
+    uncertain = tracked && submitted && (!daemonState.value.connected || /daemon (?:disconnected|connection|request timed out)|socket closed|connection (?:lost|closed)|ECONNRESET|EPIPE|already accepted|请求超时：Runtime/i.test(detail))
+    if (uncertain) {
+      thread.recoveringTurn = turnToken
+      thread.recoveryNotice = '等待确认上次提交'
+      holdQueue(thread)
+      return
+    }
+    if (!submitted && !resumeGoal && !acpTurn) {
+      thread.queuedMessages ??= []
+      thread.queuedMessages.unshift({ id: queuedId ?? userMessage.id, content, images, files, createdAt: Date.now() })
+      holdQueue(thread)
+      saveQueue(thread)
+    }
     backendMismatch = localAcp && detail.includes('The selected conversation backend is ')
     if (acpOptions) acpNotice.value = `Antigravity ACP 未完成本轮。${detail}`
     const requestId = error instanceof Error
@@ -2771,6 +3189,17 @@ async function runMessageTurn(
     // A terminal event may already have started the next queued turn. Do not let
     // this older request clear that newer turn's state.
     if (thread.activeTurnToken !== turnToken) return
+    if (tracked && submitted && !uncertain) void saveInput('pending', inputKey(thread))
+    if (uncertain) {
+      thread.activeTurnToken = undefined
+      thread.requestId = undefined
+      thread.activeTurnStartId = undefined
+      thread.assistantId = undefined
+      thread.running = false
+      thread.phase = undefined
+      recovery.reconcile(thread)
+      return
+    }
     if (acpHistoryRejected) {
       // The worker rejected this request before storing the user message or prompting.
       thread.messages.splice(turnStartIndex)
@@ -2808,20 +3237,30 @@ async function runMessageTurn(
     thread.phase = undefined
     if (acpTurn && acpHistoryRejected) {
       const targetComposer = thread.id === activeThreadId.value ? composer.value : undefined
-      const newer = targetComposer?.getDraft() ?? getTaskDraft(thread.id)
+      const newer = targetComposer?.getDraft() ?? getTaskDraft(inputKey(thread))
       const restored = restoreAcpHistoryDraft(acpTurn.draft, newer)
       if (targetComposer) targetComposer.populate(restored.value, restored.images, restored.files)
-      else saveTaskDraft(thread.id, restored.value, restored.images, restored.files)
+      else saveTaskDraft(inputKey(thread), restored.value, restored.images, restored.files)
       acpHistoryRetry.add(thread.id)
       return
     }
-    if (thread.sessionId && terminalAssistant.state !== 'error') {
+    if (thread.sessionId && terminalAssistant.state === 'error' && submitted && !acpTurn && !backendMismatch) {
+      const localTurn = thread.messages.slice(turnStartIndex)
+      const previousIndex = thread.messages[turnStartIndex - 1]?.transcriptIndex ?? -1
+      try {
+        if (await syncThreadSession(thread, sessionScope(thread, project))) {
+          const tail = thread.messages.at(-1)
+          if ((tail?.transcriptIndex ?? -1) <= previousIndex) thread.messages.push(...localTurn)
+          else if (tail?.state !== 'error') thread.messages.push(terminalAssistant)
+        }
+      } catch { /* Keep the local error and its prompt if the session cannot be read. */ }
+    } else if (thread.sessionId && terminalAssistant.state !== 'error') {
       await reloadThreadSession(thread, project).catch(() => undefined)
     } else if (thread.sessionId && !thread.hasStarted) {
       // The server records first acceptance before invoking the model. Keep any local error bubble.
       try {
         const response = await window.seekclaw.daemon.request('session.get', {
-          ...sessionScope(thread, project), id: thread.sessionId
+          ...sessionScope(thread, project), id: thread.sessionId, history: { limit: 1 }
         })
         const saved = JSON.parse(response.data) as RuntimeSession
         thread.hasStarted ||= saved.hasStarted
@@ -2879,12 +3318,8 @@ async function copyTask(thread: ThreadItem, format: 'text' | 'id'): Promise<void
     const project = projects.value.find((item) => item.id === thread.projectId)
     if (thread.projectId && !project) return
     let messages = thread.messages
-    if (thread.sessionId && !thread.sessionLoaded) {
-      const response = await window.seekclaw.daemon.request('session.get', {
-        id: thread.sessionId, ...sessionScope(thread, project)
-      })
-      messages = hydrateMessages(JSON.parse(response.data) as RuntimeSession)
-    }
+    if (thread.sessionId && (thread.running || !thread.sessionLoaded || thread.historyHasOlder))
+      messages = await readAllThreadHistory(thread, sessionScope(thread, project))
     await navigator.clipboard.writeText(messages.filter((message) => !isHiddenSystemUserMessage(message) && message.content.trim())
       .map((message) => `${message.role === 'user' ? '用户' : 'SeekClaw'}\n${message.content}`).join('\n\n'))
   })
@@ -2892,6 +3327,7 @@ async function copyTask(thread: ThreadItem, format: 'text' | 'id'): Promise<void
 
 async function forkTask(thread: ThreadItem): Promise<void> {
   if (!thread.sessionId || thread.running) return
+  const selectedAtStart = conversationSelectionToken.value
   await runSidebarAction(async () => {
     const project = projects.value.find((item) => item.id === thread.projectId)
     if (thread.projectId && !project) return
@@ -2903,7 +3339,7 @@ async function forkTask(thread: ThreadItem): Promise<void> {
     if (project) await refreshProjectSessions(project)
     else await refreshGlobalSessions()
     const fork = threads.value.find((item) => item.sessionId === saved.id && item.projectId === thread.projectId)
-    if (fork) await selectThread(fork.id)
+    if (fork && selectedAtStart === conversationSelectionToken.value) await selectThread(fork.id)
   })
 }
 
@@ -2977,6 +3413,7 @@ const {
   restoreTask,
   archiveProjectTasks,
   archiveGlobalTasks,
+  archiveDeletion,
   deleteTask,
   deleteArchivedTasks,
   deleteProject
@@ -3063,7 +3500,8 @@ async function pauseActiveGoal(): Promise<void> {
 
 async function resumeActiveGoal(): Promise<void> {
   const thread = activeThread.value
-  if (!thread?.sessionId || !activeGoal.value || goalActionPending.value || thread.running || conversationLoading.value) return
+  if (!thread?.sessionId || !activeGoal.value || goalActionPending.value || thread.running || thread.recoveringTurn
+    || conversationLoading.value || approvalModeChanges.has(thread.id)) return
   await runMessageTurn(thread, '', [], undefined, true)
 }
 
@@ -3112,15 +3550,9 @@ function handleDaemonMessage(event: DaemonMessage): void {
     return
   }
   if (event.event === 'question_request') {
-    const question = parseQuestionRequest(event)
-    if (!question || !daemonState.value.connected) return
-    const thread = threads.value.find((item) => item.sessionId === question.sessionId)
-    if (!thread?.running || isFinishedRequest(thread, question.turnId)
-      || (thread.requestId !== undefined && thread.requestId !== question.turnId)) return
-    thread.requestId = question.turnId
-    if (!pendingQuestions.value.some((item) => item.sessionId === question.sessionId && item.questionId === question.questionId)) {
-      pendingQuestions.value.push({ ...question, draft: '', submitting: false, submitted: false, error: '' })
-    }
+    receivePendingUserQuestion(pendingQuestions.value, event,
+      threads.value.find((item) => item.sessionId === event.sessionId),
+      daemonState.value.connected, appInfo.value.runtimeMode !== 'web')
     return
   }
   if (event.event === 'question_resolved') {
@@ -3156,7 +3588,9 @@ function stopComposerWork(): void {
 async function stopTurn(): Promise<void> {
   const thread = activeThread.value
   if (!thread?.running) return
-  const params = thread.requestId
+  const params = thread.recoveringTurn
+    ? { ...sessionScope(thread, activeProject.value), sessionId: thread.sessionId, clientTurnId: thread.recoveringTurn }
+    : thread.requestId
     ? { requestId: thread.requestId }
     : thread.sessionId
       ? { sessionId: thread.sessionId }
@@ -3253,11 +3687,40 @@ function changeModel(model: string): Promise<void> {
 }
 
 async function changeMode(nextMode: string): Promise<void> {
-  if (nextMode === mode.value) return
+  const thread = activeThread.value
+  if (!thread || thread.running || thread.archived || conversationLoading.value || acpEnabled.value
+    || acpSwitching.value || !daemonState.value.connected || approvalModeChanges.has(thread.id) || nextMode === mode.value) return
+  const project = projects.value.find(item => item.id === thread.projectId)
+  if (thread.projectId && !project) return
+  const scope = sessionScope(thread, project)
+  const prepare = preparingSessions.get(thread.id)
+  if (!thread.sessionId && !prepare) {
+    draftApprovalModes.set(thread, { scope: JSON.stringify(scope), mode: nextMode })
+    return
+  }
+  const save = (async () => {
+    if (prepare) await prepare
+    if (!thread.sessionId || thread.running || thread.archived
+      || JSON.stringify(sessionScope(thread, projects.value.find(item => item.id === thread.projectId))) !== JSON.stringify(scope)) return
+    const response = await window.seekclaw.daemon.request('agent.mode.switch', { ...scope, sessionId: thread.sessionId, mode: nextMode })
+    applySessionMode(thread, response.data)
+  })()
+  approvalModeChanges.set(thread.id, save)
   try {
-    const response = await window.seekclaw.daemon.request('agent.mode.switch', { mode: nextMode })
-    mode.value = response.data
-  } catch { /* Keep showing the active Runtime mode. */ }
+    await save
+  } catch (error) {
+    holdQueue(thread)
+    if (thread.sessionId) {
+      try {
+        const current = await window.seekclaw.daemon.request('agent.mode.get', { ...scope, sessionId: thread.sessionId })
+        applySessionMode(thread, current.data)
+      } catch { applySessionMode(thread, undefined) }
+    }
+    await window.seekclaw.notify('保存会话权限失败', daemonErrorDetail(error))
+  } finally {
+    approvalModeChanges.delete(thread.id)
+    scheduleQueuedDrain(thread)
+  }
 }
 
 async function saveNextTurnReasoning(thread: ThreadItem, project?: ProjectItem): Promise<void> {
@@ -3732,6 +4195,7 @@ onMounted(async () => {
   applyMonoFontFamily(monoFontFamily.value)
   applyZoomFactor(zoomFactor.value)
   appInfo.value = await window.seekclaw.getAppInfo()
+  if (appInfo.value.runtimeMode !== 'web') await openLocalInputs()
   document.documentElement.dataset.platform = appInfo.value.platform
   document.documentElement.dataset.material = appInfo.value.supportsMica ? 'mica' : 'solid'
   document.documentElement.dataset.runtimeMode = appInfo.value.runtimeMode || 'desktop'
@@ -3771,6 +4235,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  recovery.stop()
   settleHistoryReview(false)
   document.removeEventListener('keydown', handleSearchShortcut)
   appReadyForRecovery = false
@@ -3927,7 +4392,8 @@ watch(theme, applyTheme)
             @select-turn="handleTimelineNavigate"
           />
 
-          <section ref="scrollArea" class="conversation-scroll" :class="{ following: autoFollowConversation, virtualized: virtualWindow.active }" @scroll="handleConversationScroll">
+          <section ref="scrollArea" class="conversation-scroll" :class="{ following: autoFollowConversation, virtualized: virtualWindow.active }"
+            v-on="historyInput" @scroll="handleConversationScroll">
             <div v-if="conversationLoading" class="conversation-content conversation-skeleton" role="status" aria-label="正在加载会话">
               <div class="skeleton-bubble user" style="width: 130px;" />
               <div class="skeleton-bubble assistant" style="width: 240px;" />
@@ -3942,7 +4408,8 @@ watch(theme, applyTheme)
                 <button class="secondary-button empty-state-action" @click="selectThread(activeThreadId)">重新加载</button>
               </div>
             </div>
-            <div v-else-if="activeThread && activeThread.messages.length > 0" ref="conversationContent" class="conversation-content">
+            <div v-else-if="activeThread && (activeThread.messages.length > 0 || activeThread.historyHasOlder)"
+              ref="conversationContent" class="conversation-content" :aria-busy="loadingOlder.has(activeThread)">
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.topPad}px` }" />
               <div v-for="turn in virtualWindow.items" :key="turnViewKey(turn.id)" v-measure="turnViewKey(turn.id)" class="virtual-message">
                 <template v-if="turn.id === conversationTurns[0]?.id">
@@ -4020,6 +4487,20 @@ watch(theme, applyTheme)
               <ArrowDown :size="16" aria-hidden="true" />
             </button>
             <div class="sr-only" role="status">{{ activeQuestion ? '有问题等待回答' : '' }}</div>
+            <div v-if="activeThread && (activeThread.recoveryNotice || activeThread.queueHeld || !daemonState.connected)"
+              class="turn-recovery composer-frame" role="status">
+              <span>{{ !daemonState.connected ? '运行时已断开' : activeThread.recoveryNotice || '待发消息已暂停' }}</span>
+              <button v-if="!daemonState.connected" class="icon-button" type="button" :disabled="reconnecting"
+                title="重新连接" aria-label="重新连接" @click="reconnectDaemon"><RefreshCw :size="14" /></button>
+              <button v-else-if="activeThread.recoveringTurn" class="icon-button" type="button"
+                title="刷新执行状态" aria-label="刷新执行状态" @click="recovery.reconcile(activeThread)"><RefreshCw :size="14" /></button>
+              <button v-else-if="activeThread.queueHeld && activeThread.queuedMessages?.length" class="icon-button" type="button"
+                title="继续发送队列" aria-label="继续发送队列"
+                :disabled="acpEnabled || activeThread.archived || activeThread.queuedMessages.some(item => item.pendingSteer)"
+                @click="resumeQueuedMessages(activeThread)"><Play :size="14" /></button>
+              <button v-else class="icon-button" type="button" title="关闭提示" aria-label="关闭提示"
+                @click="activeThread.recoveryNotice = undefined"><X :size="14" /></button>
+            </div>
             <InlineApprovalCard
               :approval="activePendingApproval"
               :queue-count="activeThreadApprovals.length"
@@ -4041,7 +4522,17 @@ watch(theme, applyTheme)
                     :alt="queued.images[0]?.name || '图片'">
                   <span class="pending-message-text">{{ queuedMessagePreview(queued) }}</span>
                 </div>
-                <div class="pending-message-actions">
+                <div v-if="queued.pendingSteer" class="pending-message-actions">
+                  <button type="button" class="pending-message-action" :disabled="!daemonState.connected || !steerReceiptsSupported"
+                    title="查询引导接收状态" @click="confirmQueuedSteer(activeThread, queued)">
+                    <RefreshCw :size="14" /> 待确认
+                  </button>
+                  <button type="button" class="pending-message-action icon-only"
+                    title="移除本地待确认项" aria-label="移除本地待确认项" @click="discardPendingSteer(activeThread, queued)">
+                    <Trash2 :size="14" />
+                  </button>
+                </div>
+                <div v-else class="pending-message-actions">
                   <button
                     v-if="(activeThread.queuedMessages?.length ?? 0) > 1"
                     type="button"
@@ -4087,7 +4578,8 @@ watch(theme, applyTheme)
             </TransitionGroup>
 
             <ConversationGoal v-if="activeGoal && !acpEnabled" :key="activeGoal.id" :goal="activeGoal" :running="busy"
-              :disabled="goalActionPending || conversationLoading || !daemonState.connected || activeThread?.archived"
+              :disabled="goalActionPending || conversationLoading || !daemonState.connected || activeThread?.archived
+                || Boolean(activeThread?.recoveringTurn) || Boolean(activeThread && approvalModeChanges.has(activeThread.id))"
               @pause="pauseActiveGoal" @resume="resumeActiveGoal" />
             <TaskStepList :steps="fallbackTurnPlan" :running="activeThread?.running"
               :phase="activeThread?.phase" />
@@ -4101,7 +4593,7 @@ watch(theme, applyTheme)
               :submitted="activeQuestion.submitted"
               :error="activeQuestion.error"
               @answer="submitQuestionAnswer(activeQuestion, $event)"
-              @cancel="stopTurn"
+              @cancel="cancelPendingQuestion"
             />
             <Composer ref="composer" :busy="busy" :obscured="Boolean(activeQuestion)"
               :acp="acpEnabled" :acp-send-blocked="acpPreflight || acpSwitching"
@@ -4115,8 +4607,13 @@ watch(theme, applyTheme)
               :workspace-path="activeThread?.executionWorkspace || activeProject?.path"
               :has-active-session="Boolean(activeThread?.sessionId)"
               :compaction-stop="composerCompactionStop"
-              :model="activeModel" :context-window="acpEnabled ? acpContextWindow : composerContextWindow"
-              :models="composerModels" :model-labels="composerModelLabels" :mode="mode" :task-id="activeThread?.id" :supports-images="acpEnabled ? activeAcpCapabilities?.supportsImages !== false : activeModelSupportsImages"
+              :model="activeModel"
+              :models="composerModels" :model-labels="composerModelLabels" :mode="mode" :task-id="activeThread && inputKey(activeThread)"
+              :offline="!daemonState.connected"
+              :recovering="Boolean(activeThread?.recoveringTurn)"
+              :queue-held="activeThread?.queueHeld"
+              :approval-pending="Boolean(activeThread && approvalModeChanges.has(activeThread.id))"
+              :supports-images="acpEnabled ? activeAcpCapabilities?.supportsImages !== false : activeModelSupportsImages"
               :reasoning-level="activeReasoningLevel" :reasoning-levels="activeModelReasoningLevels"
               :default-reasoning-level="activeDefaultReasoningLevel"
               :network-enabled="activeThread?.networkEnabled ?? true"
@@ -4144,6 +4641,27 @@ watch(theme, applyTheme)
               {{ acpSwitching ? '正在切换对话后端…' : acpPreflight ? '正在确认发送内容…' : acpNotice || (activeThread && acpHistoryRetry.has(activeThread.id) ? acpHistoryRetryNotice : acpDiscoveryError) || 'Antigravity ACP · 原生审批模式、目标、提示词优化和 /compact 不可用' }}
             </p>
             <p v-else-if="composerCaption" class="composer-caption">{{ composerCaption }}</p>
+            <div v-if="composerBranch || composerSessionStats || composerStatusContext || concurrencyScope" class="composer-status-row">
+              <span v-if="composerBranch" class="composer-status-group composer-status-branch" :title="`分支 ${composerBranch}`">
+                <GitBranch :size="14" :stroke-width="1.65" aria-hidden="true" />
+                <span class="sr-only">分支 </span>
+                <span class="composer-status-branch-name">{{ composerBranch }}</span>
+              </span>
+              <span v-if="composerSessionStats" class="composer-status-group composer-status-activity">
+                <Gauge :size="14" :stroke-width="1.65" aria-hidden="true" />
+                <span>{{ composerSessionStats.activity }}</span>
+              </span>
+              <span v-if="composerSessionStats?.tokens" class="composer-status-group composer-status-tokens"
+                :title="composerSessionStats.tokenDetail">
+                <Database :size="14" :stroke-width="1.65" aria-hidden="true" />
+                <span aria-hidden="true">{{ composerSessionStats.tokens }}</span>
+                <span class="sr-only">{{ composerSessionStats.tokenDetail }}</span>
+              </span>
+              <SubAgentConcurrencyControl v-if="concurrencyScope && activeThread?.sessionId" :session-id="activeThread.sessionId"
+                :scope="concurrencyScope" :ultra="activeReasoningLevel === ReasoningLevel.Ultra" />
+              <ContextWindowPopover v-if="composerStatusContext" :acp="acpEnabled" :context="composerStatusContext"
+                :context-key="activeThread?.id" :disabled="acpEnabled && (acpPreflight || acpSwitching)" />
+            </div>
           </footer>
         </main>
 
@@ -4212,7 +4730,7 @@ watch(theme, applyTheme)
         <GitWorkspacePanel v-if="activePage === 'main' && gitPanel && (gitPanel.diff || gitPanelProject)" :key="sidePanelKey"
           :open="true" :project="gitPanelProject" :initial-tab="gitPanel.tab" :diff-override="gitPanel.diff"
           :width="effectiveRightPanelWidth" @close="dismissGitPanel" @select-tab="selectGitPanelTab"
-          @resize="panelResize.git" @open-terminal="openProjectTerminal" />
+          :on-branch-change="refreshActiveBranch" @resize="panelResize.git" @open-terminal="openProjectTerminal" />
       </div>
     </div>
 
@@ -4224,11 +4742,13 @@ watch(theme, applyTheme)
       :mono-font-family="monoFontFamily"
       :zoom-factor="zoomFactor"
       :show-session-stats="showSessionStats" :hide-session-stats-toggle="acpEnabled"
+      :keep-running="turnRecoverySupported && appInfo.runtimeMode !== 'web' ? keepRunning : undefined"
+      @change-keep-running="changeKeepRunning" @factory-reset="resetLocalInputs"
       :acp-status="acpStatus" @acp-changed="applyAcpSettingsStatus"
       :daemon-connected="daemonState.connected"
       :active-section="settingsSection"
       :workspace-path="currentWorkspacePath"
-      :projects="projects" :threads="threads"
+      :projects="projects" :threads="threads" :archive-deletion="archiveDeletion"
       @close="closePage"
       @select-section="settingsSection = $event"
       @select-thread="selectArchivedThread" @restore-task="restoreTask" @delete-task="deleteTask"
@@ -4246,9 +4766,10 @@ watch(theme, applyTheme)
       </div>
     </div>
 
-    <WorkspaceSearchDialog :open="searchOpen" v-model:scope="searchScope" v-model:query="searchQuery"
+    <WorkspaceSearchDialog :open="searchOpen" v-model:scope="searchScope" v-model:query="searchQuery" v-model:task-filter="taskSearchFilter"
       :results="searchResults" :can-search-conversation="canSearchConversation" :conversation-loading="conversationLoading"
-      :selected-hit-id="selectedSearchHitId" @close="closeSearch" @closed="finishSearchClose" @select="selectSearchResult" />
+      :selected-hit-id="selectedSearchHitId" :restore-pending="searchRestorePending" :restore-error="searchRestoreError"
+      @close="closeSearch" @closed="finishSearchClose" @select="selectSearchResult" @restore="restoreSearchResult" />
 
     <AboutDialog :open="aboutOpen" :app-info="appInfo" @close="aboutOpen = false" />
 

@@ -39,6 +39,9 @@ internal sealed class ExecCommandTool(IPromptProvider prompts, CommandSessionMan
             var result = await sessions.ExecAsync(context.SessionId, command, directory,
                 GetInt(args, "timeout_seconds") ?? 1_800, tty, GetInt(args, "yield_time_ms") ?? 10_000, ct, context.MaxOutputChars)
                 .ConfigureAwait(false);
+            if (context.Ultra is { } ultra && !tty && !GetBool(args, "leave_running")
+                && result["status"]?.GetValue<string>() == "running" && result["sessionId"]?.GetValue<string>() is { } id)
+                ultra.TrackCommand(id, sessions.Completion(context.SessionId, id));
             return CommandSessionTool.FormatResult(result,
                 mutated: tty || !BashTool.IsReadOnlyCommand(command));
         }

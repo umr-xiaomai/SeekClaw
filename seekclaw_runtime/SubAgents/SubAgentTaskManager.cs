@@ -11,11 +11,8 @@ namespace SeekClaw.Runtime.SubAgents;
 public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus? events = null,
     ExecutionBackendGate? backendGate = null) : IAsyncDisposable
 {
-    internal const int MaxConcurrentRuns = 8;
-    internal const int MaxConcurrentRunsPerParent = 3;
-    internal const int MaxConcurrentRunsPerProvider = 4;
-    internal const int MaxUltraConcurrentRunsPerParent = 6;
-    internal const int MaxUltraConcurrentRunsPerProvider = 6;
+    internal const int DefaultConcurrentRunsPerParent = 3;
+    internal const int MaxConcurrentRunsPerParent = 100;
 
     private readonly ConcurrentDictionary<string, RunningTask> _running = new(StringComparer.Ordinal);
     private readonly SessionTurnCoordinator _operations = new(records.LockDirectory);
@@ -23,10 +20,108 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _state = new();
     private readonly Dictionary<string, int> _parentRuns = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> _providerRuns = new(StringComparer.OrdinalIgnoreCase);
-    private int _activeRuns;
+    private readonly Dictionary<string, int> _startingRuns = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _sessionLimits = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SubAgentTurnBudget> _turnBudgets = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _approvalTransitions = new(StringComparer.Ordinal);
     private readonly string _instance = Guid.NewGuid().ToString("N");
     private bool _disposed;
+
+    internal SubAgentConcurrencySnapshot GetConcurrency(string parent)
+    {
+        lock (_state) return Concurrency(parent);
+    }
+
+    internal SubAgentConcurrencySnapshot SetConcurrency(string parent, int? limit)
+    {
+        if (limit is < 1 or > MaxConcurrentRunsPerParent)
+            throw new ArgumentOutOfRangeException(nameof(limit));
+        lock (_state)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (limit is { } cap) _sessionLimits[parent] = cap;
+            else _sessionLimits.Remove(parent);
+            PublishConcurrencyChanged(parent);
+            return Concurrency(parent);
+        }
+    }
+
+    internal int GetParentLimit(string parent)
+    {
+        lock (_state) return _sessionLimits.GetValueOrDefault(parent, DefaultConcurrentRunsPerParent);
+    }
+
+    /// <summary>Checks active child permissions and holds off child admissions until the setting is saved.</summary>
+    public IDisposable BeginApprovalModeChange(string parent, AgentMode target)
+    {
+        lock (_state)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_approvalTransitions.Add(parent))
+                throw new InvalidOperationException("Another approval-mode change is in progress for this conversation.");
+            try
+            {
+                if (_startingRuns.GetValueOrDefault(parent) > 0)
+                    throw new InvalidOperationException("Wait for sub-agent startup to finish before changing this conversation's approval mode.");
+                foreach (var record in records.List("subagent", parent))
+                {
+                    if (record["status"]?.GetValue<string>() != "running" || !ProcessIdentity.IsAlive(record)) continue;
+                    if (!CanRunInMode(record, target))
+                        throw new InvalidOperationException("A sub-agent has broader permissions. Stop it before lowering this conversation's approval mode.");
+                }
+            }
+            catch
+            {
+                _approvalTransitions.Remove(parent);
+                throw;
+            }
+        }
+        return new ApprovalTransition(this, parent);
+    }
+
+    internal static AgentMode Restrict(AgentMode ceiling, AgentMode requested) =>
+        ceiling.IsReadOnly() ? ceiling : requested.IsReadOnly() ? requested
+            : ceiling == AgentMode.Manual || requested == AgentMode.Manual ? AgentMode.Manual
+            : ceiling == AgentMode.Guardrail || requested == AgentMode.Guardrail ? AgentMode.Guardrail
+            : ceiling == AgentMode.Edit || requested == AgentMode.Edit ? AgentMode.Edit
+            : ceiling == AgentMode.Auto || requested == AgentMode.Auto ? AgentMode.Auto : requested;
+
+    private static bool CanRunInMode(JsonObject record, AgentMode target)
+    {
+        var stored = (record["runMode"] ?? record["mode"])?.GetValue<string>();
+        var active = AgentModeExtensions.TryParse(stored, out var parsed) ? parsed : AgentMode.Full;
+        if (target.RequiresProcessIsolation() && !active.RequiresProcessIsolation()) return false;
+        if (active == AgentMode.Auto && target == AgentMode.Edit) return true;
+        return Restrict(active, target) == active;
+    }
+
+    private sealed class ApprovalTransition(SubAgentTaskManager owner, string parent) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._state) owner._approvalTransitions.Remove(parent);
+        }
+    }
+
+    private SubAgentConcurrencySnapshot Concurrency(string parent)
+    {
+        var starting = _startingRuns.GetValueOrDefault(parent);
+        var budget = _turnBudgets.GetValueOrDefault(parent);
+        return new(_sessionLimits.TryGetValue(parent, out var cap) ? cap : null,
+            _parentRuns.GetValueOrDefault(parent) - starting, starting, budget?.Started, budget?.Waiting ?? 0);
+    }
+
+    internal void ForgetTurnBudget(string parent, SubAgentTurnBudget budget)
+    {
+        lock (_state)
+        {
+            if (!ReferenceEquals(_turnBudgets.GetValueOrDefault(parent), budget)) return;
+            _turnBudgets.Remove(parent);
+            PublishConcurrencyChanged(parent);
+        }
+    }
+
+    private void PublishConcurrencyChanged(string parent) => events?.Publish(new SubAgentConcurrencyChangedEvent(parent));
 
     public JsonObject Get(string parent, string id)
     {
@@ -74,21 +169,14 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
 
     public Task<JsonObject> StartAsync(string parent, JsonObject record,
         Func<AgentSteeringQueue, CancellationToken, Task<AgentTurnResult>> run, CancellationToken ct) =>
-        StartAsync(parent, providerId: null, _ => Task.FromResult(new StartPlan(record, run)), ct);
+        StartAsync(parent, _ => Task.FromResult(new StartPlan(record, run)), ct);
 
     internal sealed record StartPlan(JsonObject Record, Func<AgentSteeringQueue, CancellationToken, Task<AgentTurnResult>> Run);
 
-    // Use the validated admission route for the run's lifetime. Downstream
-    // failover still belongs to the provider pipeline. The public callback-only
-    // overloads retain their daemon-wide limit for unrouted work.
-    internal Task<JsonObject> StartAsync(string parent, string? providerId,
-        Func<CancellationToken, Task<StartPlan>> prepare, CancellationToken ct) =>
-        StartAsync(parent, providerId, ultra: false, prepare, ct);
-
-    internal async Task<JsonObject> StartAsync(string parent, string? providerId, bool ultra,
-        Func<CancellationToken, Task<StartPlan>> prepare, CancellationToken ct)
+    internal async Task<JsonObject> StartAsync(string parent,
+        Func<CancellationToken, Task<StartPlan>> prepare, CancellationToken ct, SubAgentTurnBudget? turnBudget = null)
     {
-        var shutdown = Reserve(parent, providerId, ultra, ct);
+        var shutdown = Reserve(parent, ct, turnBudget);
         ExecutionBackendLease? backendLease = null;
         var started = false;
         try
@@ -100,7 +188,7 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
             var plan = await prepare(startup.Token).ConfigureAwait(false);
             var id = plan.Record["id"]!.GetValue<string>();
             using var operation = await _operations.AcquireAsync(id, startup.Token).ConfigureAwait(false);
-            var snapshot = StartAdmitted(parent, providerId, plan, id, backendLease, startup.Token);
+            var snapshot = StartAdmitted(parent, plan, id, backendLease, startup.Token, turnBudget);
             started = true; // The detached run now owns the slot and backend lease.
             return snapshot;
         }
@@ -109,59 +197,60 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
             if (!started)
             {
                 try { backendLease?.Dispose(); }
-                finally { lock (_state) Release(parent, providerId); }
+                finally
+                {
+                    lock (_state)
+                    {
+                        turnBudget?.ReleaseReservation();
+                        Decrement(_startingRuns, parent);
+                        Release(parent);
+                    }
+                }
             }
         }
     }
 
-    private CancellationToken Reserve(string parent, string? providerId, bool ultra, CancellationToken ct)
+    private CancellationToken Reserve(string parent, CancellationToken ct, SubAgentTurnBudget? turnBudget)
     {
         lock (_state)
         {
             ct.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_activeRuns >= MaxConcurrentRuns)
-                throw new SubAgentBusyException($"Sub-agent daemon is busy ({MaxConcurrentRuns} concurrent runs). Wait for a run to finish and retry.");
-            // Each request uses its mode's limits against the same active run counts.
-            var parentLimit = ultra ? MaxUltraConcurrentRunsPerParent : MaxConcurrentRunsPerParent;
-            var providerLimit = ultra ? MaxUltraConcurrentRunsPerProvider : MaxConcurrentRunsPerProvider;
-            var parentRuns = providerId is null ? 0 : _parentRuns.GetValueOrDefault(parent);
+            if (_approvalTransitions.Contains(parent))
+                throw new InvalidOperationException("Wait for the conversation's approval-mode change to finish before starting a sub-agent.");
+            var parentLimit = _sessionLimits.GetValueOrDefault(parent, DefaultConcurrentRunsPerParent);
+            var parentRuns = _parentRuns.GetValueOrDefault(parent);
             if (parentRuns >= parentLimit)
                 throw new SubAgentBusyException($"This parent session is busy ({parentLimit} concurrent sub-agent runs). Wait for one to finish and retry.");
-            var providerRuns = providerId is null ? 0 : _providerRuns.GetValueOrDefault(providerId);
-            if (providerRuns >= providerLimit)
-                throw new SubAgentBusyException($"Sub-agent provider '{providerId}' is busy ({providerLimit} concurrent runs). Wait for a run to finish and retry.");
 
-            _activeRuns++;
-            if (providerId is not null)
+            if (turnBudget is not null)
             {
-                _parentRuns[parent] = parentRuns + 1;
-                _providerRuns[providerId] = providerRuns + 1;
+                turnBudget.Reserve(this, parent, parentLimit);
+                _turnBudgets[parent] = turnBudget;
             }
+            _parentRuns[parent] = parentRuns + 1;
+            _startingRuns[parent] = _startingRuns.GetValueOrDefault(parent) + 1;
+            PublishConcurrencyChanged(parent);
             return _lifetime.Token;
         }
     }
 
     // Called under _state, either by failed startup or by the run after handoff.
-    private void Release(string parent, string? providerId)
+    private void Release(string parent)
     {
-        _activeRuns--;
-        if (providerId is not null)
-        {
-            Decrement(_parentRuns, parent);
-            Decrement(_providerRuns, providerId);
-        }
-
-        static void Decrement(Dictionary<string, int> runs, string key)
-        {
-            var remaining = runs[key] - 1;
-            if (remaining == 0) runs.Remove(key);
-            else runs[key] = remaining;
-        }
+        Decrement(_parentRuns, parent);
+        PublishConcurrencyChanged(parent);
     }
 
-    private JsonObject StartAdmitted(string parent, string? providerId, StartPlan plan, string id,
-        ExecutionBackendLease backendLease, CancellationToken ct)
+    private static void Decrement(Dictionary<string, int> runs, string key)
+    {
+        var remaining = runs[key] - 1;
+        if (remaining == 0) runs.Remove(key);
+        else runs[key] = remaining;
+    }
+
+    private JsonObject StartAdmitted(string parent, StartPlan plan, string id,
+        ExecutionBackendLease backendLease, CancellationToken ct, SubAgentTurnBudget? turnBudget)
     {
         lock (_state)
         {
@@ -204,6 +293,9 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
                 throw;
             }
             _running[id] = running;
+            Decrement(_startingRuns, parent);
+            turnBudget?.CommitStart();
+            PublishConcurrencyChanged(parent);
             // Schedule after registration so status/cancel always observe a complete handle.
             running.Task = Task.Run(async () =>
             {
@@ -232,7 +324,7 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
                         }
                         finally
                         {
-                            Release(parent, providerId);
+                            Release(parent);
                             if (_running.TryRemove(KeyValuePair.Create(id, running)))
                                 cancellation.Dispose();
                         }
@@ -256,17 +348,25 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
     /// model/tool request. If completion already closed the queue, wait for the old
     /// turn to release its session before the caller starts a follow-up turn.
     /// </summary>
-    public async Task<JsonObject?> TrySteerAsync(string parent, string id, string instruction, CancellationToken ct)
+    public Task<JsonObject?> TrySteerAsync(string parent, string id, string instruction, CancellationToken ct) =>
+        TrySteerAsync(parent, id, instruction, null, ct);
+
+    internal async Task<JsonObject?> TrySteerAsync(string parent, string id, string instruction, AgentMode? mode, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(instruction);
         if (instruction.Length > 32_000) throw new ArgumentException("Sub-agent guidance is limited to 32000 characters.");
         using var lease = await _operations.AcquireAsync(id, ct).ConfigureAwait(false);
-        var record = Get(parent, id);
         Task? finishing = null;
         lock (_state)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             ct.ThrowIfCancellationRequested();
+            var record = Get(parent, id);
+            if (_approvalTransitions.Contains(parent))
+                throw new InvalidOperationException("Wait for the conversation's approval-mode change to finish before sending guidance.");
+            if (mode is { } targetMode && record["status"]?.GetValue<string>() == "running"
+                && ProcessIdentity.IsAlive(record) && !CanRunInMode(record, targetMode))
+                throw new InvalidOperationException("This running sub-agent has broader permissions. Stop it before sending guidance in the current approval mode.");
             if (_running.TryGetValue(id, out var active) && !active.Task.IsCompleted)
             {
                 if (active.Cancellation.IsCancellationRequested)
@@ -286,6 +386,22 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
         }
         if (finishing is not null) await finishing.WaitAsync(ct).ConfigureAwait(false);
         return null;
+    }
+
+    // Bind the parent to this specific run. A follow-up can reuse the task ID after it exits.
+    internal (Task Completion, Action? Stop) ObserveRun(string parent, string id, string runId)
+    {
+        lock (_state)
+        {
+            if (!_running.TryGetValue(id, out var run) || Get(parent, id)["runId"]?.GetValue<string>() != runId)
+                return (Task.CompletedTask, null);
+            return (run.Task, () =>
+            {
+                lock (_state)
+                    if (_running.TryGetValue(id, out var current) && ReferenceEquals(current, run))
+                        run.Cancellation.Cancel();
+            });
+        }
     }
 
     internal async Task WaitForCurrentRunAsync(string parent, string id, CancellationToken ct)
@@ -337,6 +453,8 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
         {
             if (_disposed) return;
             _disposed = true; _lifetime.Cancel();
+            _sessionLimits.Clear();
+            _turnBudgets.Clear();
             tasks = _running.Values.ToArray();
         }
         try { await Task.WhenAll(tasks.Select(x => x.Task)).ConfigureAwait(false); }
@@ -353,5 +471,12 @@ public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus?
         public Task Task { get; set; } = Task.CompletedTask;
     }
 }
+
+internal sealed record SubAgentConcurrencySnapshot(int? SessionLimit, int Running, int Starting, int? TurnStarted, int Waiting = 0)
+{
+    internal int Limit => SessionLimit ?? SubAgentTaskManager.DefaultConcurrentRunsPerParent;
+}
+
+internal sealed record SubAgentConcurrencyChangedEvent(string ParentSessionId) : RuntimeEvent;
 
 internal sealed class SubAgentBusyException(string message) : InvalidOperationException(message);

@@ -7,6 +7,7 @@ using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Coordination;
 using SeekClaw.Runtime.Daemon;
 using SeekClaw.Runtime.Data;
+using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Goals;
 using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Providers;
@@ -451,6 +452,247 @@ public sealed class ContextCompactionTests
             (message.Role, message.Text, message.ToolCallId, string.Join(",", message.ToolCalls?.Select(call => call.Id) ?? []));
     }
 
+    [Theory]
+    [InlineData("text")]
+    [InlineData("overflow")]
+    [InlineData("vision-overflow")]
+    [InlineData("vision-pinned-overflow")]
+    [InlineData("vision-pinned")]
+    [InlineData("vision")]
+    [InlineData("vision-after-rate-limit")]
+    [InlineData("vision-body-limit")]
+    [InlineData("input-budget")]
+    public async Task AgentTurn_SteeringDuringCompactionRebuildsTheNextMainRequest(string scenario)
+    {
+        var directory = Directory.CreateTempSubdirectory("seekclaw-compaction-steering-");
+        var dir = directory.FullName;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = cancellation.Token;
+        var summaryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSummary = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var overflow = scenario is "overflow" or "vision-overflow" or "vision-pinned-overflow";
+        var pinned = scenario is "vision-pinned" or "vision-pinned-overflow";
+        var image = scenario switch
+        {
+            "vision" or "vision-after-rate-limit" or "vision-overflow" or "vision-pinned" or "vision-pinned-overflow" =>
+                new ChatImageAttachment("late", "late.png", "image/png", "AQID", 3),
+            "vision-body-limit" => new ChatImageAttachment("late", "late.png", "image/png", new string('A', 16_384), 12_288),
+            _ => null,
+        };
+        const string original = "Review the latest index.";
+        const string first = "Use the release ledger.";
+        var second = scenario == "input-budget" ? new string('x', 180_000) : "Report the discrepancy.";
+        var mainRequests = 0;
+        var capture = new SequenceClientFactory
+        {
+            RespondAsync = async (request, token) =>
+            {
+                if (request.Purpose == "compaction")
+                {
+                    summaryStarted.TrySetResult();
+                    await releaseSummary.Task.WaitAsync(token);
+                    if (scenario == "vision-after-rate-limit" && request.Provider.Id == "text")
+                        throw new LlmException("Server busy.", 429) { RetryAfter = TimeSpan.FromSeconds(90) };
+                    return new LlmCompletion { Text = "Earlier release work was reviewed.", FinishReason = "stop" };
+                }
+                if (++mainRequests == 1 && overflow)
+                    throw new LlmException("Provider input rejected", 400, retryable: false) { ErrorCode = "context_length_exceeded" };
+                return new LlmCompletion { Text = "Audit complete.", FinishReason = "stop" };
+            },
+        };
+        try
+        {
+            var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
+            store.Config.Providers =
+            [
+                Provider("text", supportsImages: false),
+                Provider("other-text", supportsImages: false),
+                Provider("vision", supportsImages: true),
+            ];
+            if (scenario == "vision-body-limit") store.Config.Providers[2].MaxVisionRequestBytes = 8_192;
+            store.Config.Provider = "text";
+            store.Config.Model = "small";
+            store.Config.Routing.Fallback = ["other-text/small", "vision/small"];
+            store.Config.Agent.EnableContextCompaction = !overflow;
+            var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+            await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+            {
+                services.AddSingleton<IConfigStore>(store);
+                services.AddSingleton(new SeekClawDatabase(Path.Combine(dir, "state.db")));
+                services.AddSingleton<ILlmClientFactory>(capture);
+            });
+            using var subscription = runtime.Events.Subscribe();
+            var session = runtime.Sessions.Create(workspace);
+            if (pinned)
+            {
+                runtime.Sessions.UpdateMetadata(workspace, session.Header.Id, modelRef: "text/small");
+                session = runtime.Sessions.Load(workspace, session.Header.Id)!;
+            }
+            for (var i = 0; i < 30; i++)
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Old turn {i}: " + new string('x', 4_000),
+                    images: null, startsTurn: true));
+                runtime.Sessions.Append(session, ChatMessage.Assistant($"Old answer {i}"));
+            }
+
+            var steering = new AgentSteeringQueue();
+            var pending = runtime.Agent.RunTurnAsync(session, workspace, original, ct, steering: steering,
+                captureCrossSessionMemory: false, pinSessionModel: pinned);
+            try
+            {
+                await summaryStarted.Task.WaitAsync(ct);
+                Assert.True(steering.TryEnqueue(ChatMessage.User(first)));
+                Assert.True(steering.TryEnqueue(ChatMessage.User(second, image is null ? null : [image])));
+            }
+            finally
+            {
+                releaseSummary.TrySetResult();
+            }
+
+            var result = await pending;
+            var summaries = capture.Requests.Where(request => request.Purpose == "compaction").ToArray();
+            Assert.NotEmpty(summaries);
+            Assert.DoesNotContain(capture.Requests, request => request.Provider.Id == "other-text");
+            Assert.All(summaries, request =>
+            {
+                Assert.DoesNotContain(request.Messages, message => message.Text == first || message.Text == second);
+            });
+            if (scenario == "vision-after-rate-limit")
+            {
+                Assert.Single(summaries, request => request.Provider.Id == "text");
+                Assert.Contains(summaries, request => request.Provider.Id == "vision");
+            }
+            else Assert.All(summaries, request => Assert.Equal("text", request.Provider.Id));
+            var requests = capture.Requests.Where(request => request.Purpose != "compaction").ToArray();
+            if (pinned || scenario is "input-budget" or "vision-body-limit")
+            {
+                if (overflow) Assert.Equal("text", Assert.Single(requests).Provider.Id);
+                else Assert.Empty(requests);
+                Assert.Contains(scenario switch
+                {
+                    "input-budget" => "安全输入预算",
+                    "vision-body-limit" => "请求体限制",
+                    _ => "无法发送追加的图片",
+                }, result.Error);
+            }
+            else
+            {
+                Assert.Null(result.Error);
+                Assert.Equal(overflow ? 2 : 1, requests.Length);
+                var request = requests[^1];
+                Assert.Equal(overflow, request.SingleSend);
+                Assert.Equal(image is null ? "text" : "vision", request.Provider.Id);
+                Assert.True(request.Messages[0].IsContextSummary);
+                Assert.Equal(new[] { original, first, second }, request.Messages.TakeLast(3).Select(message => message.Text));
+                Assert.Single(request.Messages, message => message.Text == first);
+                Assert.Single(request.Messages, message => message.Text == second);
+                Assert.False(ContextRequestBudget.Estimate(request).ExceedsSafeBudget);
+                if (image is not null) Assert.Equal(image, Assert.Single(request.Messages[^1].Images!));
+            }
+
+            var saved = runtime.Sessions.Load(workspace, session.Header.Id)!;
+            Assert.NotNull(saved.ContextCheckpoint);
+            Assert.Equal(new[] { first, second }, saved.Messages.Where(message => message.Text == first || message.Text == second)
+                .Select(message => message.Text));
+            var steerEvents = new List<string>();
+            while (subscription.Reader.TryRead(out var evt))
+                if (evt is UserSteerEvent guidance) steerEvents.Add(guidance.Instruction);
+            Assert.Equal(new[] { first, second }, steerEvents);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            directory.Delete(recursive: true);
+        }
+
+        static ProviderConfig Provider(string id, bool supportsImages) => new()
+        {
+            Id = id,
+            Kind = "openai",
+            BaseUrl = "https://test.invalid/v1",
+            Models = [new ModelConfig { Id = "small", ContextWindow = 32_000, MaxOutput = 256,
+                Capabilities = new ModelCapabilities { ToolCalling = true, ImageInputSupported = supportsImages } }],
+        };
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AgentTurn_PersistsAcceptedSteeringAfterInterruptedCompaction(bool cancelled)
+    {
+        var directory = Directory.CreateTempSubdirectory("seekclaw-interrupted-compaction-");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = cancellation.Token;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var capture = new SequenceClientFactory
+        {
+            RespondAsync = async (request, token) =>
+            {
+                if (request.Purpose != "compaction")
+                    return new LlmCompletion { Text = "Continued.", FinishReason = "stop" };
+                started.TrySetResult();
+                await release.Task.WaitAsync(token);
+                throw new LlmException("Summary rate limited", 429) { RetryAfter = TimeSpan.FromMinutes(2) };
+            },
+        };
+        var dir = directory.FullName;
+        var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
+        store.Config.Providers = [new ProviderConfig
+        {
+            Id = "test", Kind = "openai", BaseUrl = "https://test.invalid/v1",
+            Models = [new ModelConfig { Id = "small", ContextWindow = 32_000, MaxOutput = 256,
+                Capabilities = new ModelCapabilities { ImageInputSupported = true } }],
+        }];
+        store.Config.Provider = "test";
+        store.Config.Model = "small";
+        store.Config.Agent.EnableContextCompaction = true;
+        var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+        try
+        {
+            await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+            {
+                services.AddSingleton<IConfigStore>(store);
+                services.AddSingleton(new SeekClawDatabase(Path.Combine(dir, "state.db")));
+                services.AddSingleton<ILlmClientFactory>(capture);
+            });
+            using var subscription = runtime.Events.Subscribe();
+            var session = runtime.Sessions.Create(workspace);
+            for (var i = 0; i < 30; i++)
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Old turn {i}: " + new string('x', 4_000),
+                    images: null, startsTurn: true));
+                runtime.Sessions.Append(session, ChatMessage.Assistant($"Old answer {i}"));
+            }
+            var steering = new AgentSteeringQueue();
+            var pending = runtime.Agent.RunTurnAsync(session, workspace, "Inspect the index.", ct, steering: steering,
+                captureCrossSessionMemory: false);
+            await started.Task.WaitAsync(ct);
+            var image = new ChatImageAttachment("interrupted", "interrupted.png", "image/png", "AQID", 3);
+            const string guidance = "Read the notes in the screenshot.";
+            Assert.True(steering.TryEnqueue(ChatMessage.User(guidance, [image])));
+            if (cancelled) await cancellation.CancelAsync();
+            else release.TrySetResult();
+
+            var result = await pending;
+            Assert.Equal(cancelled, result.Cancelled);
+            if (!cancelled) Assert.Contains("Summary rate limited", result.Error);
+            Assert.False(steering.TryEnqueue(ChatMessage.User("too late")));
+            var saved = runtime.Sessions.Load(workspace, session.Header.Id)!;
+            var message = Assert.Single(saved.Messages, message => message.Text == guidance);
+            Assert.Equal(image, Assert.Single(message.Images!));
+            var published = new List<UserSteerEvent>();
+            while (subscription.Reader.TryRead(out var evt))
+                if (evt is UserSteerEvent steer) published.Add(steer);
+            Assert.Equal(guidance, Assert.Single(published).Instruction);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task AgentTurn_RejectsOversizedCurrentToolResultWithoutSummarizingIt()
     {
@@ -852,6 +1094,7 @@ public sealed class ContextCompactionTests
     {
         public List<LlmRequest> Requests { get; } = [];
         public Func<LlmRequest, LlmCompletion?>? Respond { get; init; }
+        public Func<LlmRequest, CancellationToken, Task<LlmCompletion>>? RespondAsync { get; init; }
         private readonly Queue<LlmCompletion> _completions = new(completions);
 
         public ILlmClient GetClient(string kind) => new SequenceClient(this);
@@ -865,9 +1108,11 @@ public sealed class ContextCompactionTests
             {
                 owner.Requests.Add(request);
                 await Task.Yield();
-                var next = owner.Respond?.Invoke(request) ?? (owner._completions.Count > 0
-                    ? owner._completions.Dequeue()
-                    : new LlmCompletion { Text = "done", FinishReason = "stop" });
+                var next = owner.RespondAsync is { } respondAsync
+                    ? await respondAsync(request, ct)
+                    : owner.Respond?.Invoke(request) ?? (owner._completions.Count > 0
+                        ? owner._completions.Dequeue()
+                        : new LlmCompletion { Text = "done", FinishReason = "stop" });
                 yield return new LlmCompleted(next);
             }
         }

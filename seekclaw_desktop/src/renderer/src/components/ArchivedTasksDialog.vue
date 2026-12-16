@@ -10,6 +10,7 @@ import {
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ProjectItem, ThreadItem } from '../types'
+import type { ArchiveDeletion } from '../thread-actions'
 import SelectMenu from './SelectMenu.vue'
 import TwoPaneLayout from './TwoPaneLayout.vue'
 
@@ -20,6 +21,7 @@ const props = withDefaults(defineProps<{
   backLabel?: string
   projects: ProjectItem[]
   threads: ThreadItem[]
+  archiveDeletion: ArchiveDeletion
 }>(), { active: true })
 
 const emit = defineEmits<{
@@ -83,6 +85,11 @@ const archiveGroups = computed(() => {
 })
 
 const archivedCount = computed(() => props.threads.filter((thread) => thread.archived).length)
+const deletionPending = computed(() => props.archiveDeletion.phase !== 'idle')
+const deletionFailures = computed(() => props.threads.flatMap(thread => {
+  const reason = thread.archived && props.archiveDeletion.failures.get(thread.id)
+  return reason ? [reason] : []
+}))
 const globalArchivedCount = computed(() => props.threads.filter((thread) => thread.archived && !thread.projectId).length)
 
 const projectGroupsWithCount = computed(() => {
@@ -216,8 +223,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
           <div class="archived-nav-footer">
             <button
               class="archived-delete-all-btn"
-              :disabled="archivedCount === 0"
-              title="全部永久删除"
+              :disabled="archivedCount === 0 || deletionPending"
+              title="强制删除全部归档任务及关联工作树"
               @click="emit('deleteAll')"
             >
               <Trash2 :size="15" />
@@ -245,8 +252,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
             <Search :size="15" />
             <input v-model="query" type="search" placeholder="搜索已归档..." aria-label="搜索已归档" />
           </div>
-          <button type="button" class="archived-delete-all-btn" :disabled="archivedCount === 0"
-            title="全部永久删除" @click="emit('deleteAll')">
+          <button type="button" class="archived-delete-all-btn" :disabled="archivedCount === 0 || deletionPending"
+            title="强制删除全部归档任务及关联工作树" @click="emit('deleteAll')">
             <Trash2 :size="15" />
             <span>全部删除</span>
           </button>
@@ -254,6 +261,10 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
       </template>
 
       <div class="archived-main">
+        <div v-if="archiveDeletion.phase === 'deleting'" class="archive-status" role="status">正在删除归档任务…</div>
+        <div v-else-if="deletionFailures.length" class="archive-status" role="alert">
+          {{ deletionFailures.length }} 个任务未删除。{{ deletionFailures.length === 1 ? deletionFailures[0] : '' }}
+        </div>
         <div class="archived-list-scroll">
           <div v-if="archiveGroups.length === 0" class="archived-empty">
             <Archive :size="32" />
@@ -281,13 +292,16 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
                 <button class="archive-task-main" :title="thread.title" @click="emit('selectThread', thread.id)">
                   <strong>{{ thread.title }}</strong>
                   <time>{{ formatDate(thread.updatedAt) }}</time>
+                  <span v-if="deletionFailures.length > 1 && archiveDeletion.failures.has(thread.id)" class="archive-row-error">
+                    {{ archiveDeletion.failures.get(thread.id) }}
+                  </span>
                 </button>
                 <div class="archive-task-actions">
-                  <button class="icon-button compact archive-row-delete" :title="`永久删除 ${thread.title}`" :aria-label="`永久删除 ${thread.title}`"
-                    @click.stop="emit('deleteTask', thread)">
+                  <button class="icon-button compact archive-row-delete" :title="`强制删除任务“${thread.title}”及关联工作树`" :aria-label="`强制删除任务“${thread.title}”及关联工作树`"
+                    :disabled="deletionPending" @click.stop="emit('deleteTask', thread)">
                     <Trash2 :size="16" />
                   </button>
-                  <button class="archive-restore-button" @click.stop="emit('restoreTask', thread)">
+                  <button class="archive-restore-button" :disabled="deletionPending" @click.stop="emit('restoreTask', thread)">
                     <RotateCcw :size="15" />恢复任务
                   </button>
                 </div>
@@ -512,7 +526,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
-.archived-delete-all-btn:disabled {
+.archived-delete-all-btn:disabled,
+.archive-task-actions button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -525,6 +540,24 @@ onBeforeUnmount(() => document.removeEventListener('keydown', closeOnEscape))
   min-height: 0;
   overflow: hidden;
   background: var(--surface);
+}
+
+.archive-status {
+  margin: 0 var(--workspace-inset, 28px) 8px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.archive-status[role="alert"],
+.archive-row-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.archive-row-error {
+  font-size: 12px;
 }
 
 .archived-content-header {

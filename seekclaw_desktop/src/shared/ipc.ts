@@ -51,6 +51,7 @@ export type DaemonEventName =
   | 'schedule.updated'
   | 'schedule.changed'
   | 'subagent.updated'
+  | 'subagent.concurrency.changed'
   | 'schedule.upcoming'
   | 'mcp.updated'
 
@@ -203,6 +204,7 @@ export interface DesktopApi {
   }
   project: {
     openTerminal(path: string): Promise<void>
+    gitBranch(path: string): Promise<string>
     gitOverview(path: string): Promise<GitOverview>
     gitHistory(path: string): Promise<GitHistory>
     gitBranches(path: string): Promise<GitBranchInfo[]>

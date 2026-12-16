@@ -26,7 +26,7 @@ import {
 } from './desktop-update-ipc.js'
 import { readUsageDashboard } from './usage-dashboard.js'
 import { PendingApprovalCache } from './pending-approval-cache.js'
-import { checkoutGitBranch, createGitBranch, getGitBranches, getGitCommitDiff, getGitHistory, getGitOverview, listWorkspaceFiles, openProjectTerminal, revertFileDiffs } from './project-tools.js'
+import { checkoutGitBranch, createGitBranch, getGitBranch, getGitBranches, getGitCommitDiff, getGitHistory, getGitOverview, listWorkspaceFiles, openProjectTerminal, revertFileDiffs } from './project-tools.js'
 import { createServerDirectory, listServerDirectory, listServerRoots, readServerImages, saveUploadedFile } from './web-fs.js'
 import { isMutatingDaemonMethod, LanWebServer } from './web-server.js'
 import type { ServerFilePickerKind, WebServerConfig } from '../shared/web-server.js'
@@ -738,6 +738,7 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('project:open-terminal', (_event, path: string) => openProjectTerminal(path))
+  ipcMain.handle('project:git-branch', (_event, path: string) => getGitBranch(path))
   ipcMain.handle('project:git-overview', (_event, path: string) => getGitOverview(path))
   ipcMain.handle('project:git-history', (_event, path: string) => getGitHistory(path))
   ipcMain.handle('project:git-branches', (_event, path: string) => getGitBranches(path))
@@ -820,6 +821,8 @@ function registerIpc(): void {
       // for its full approval timeout even though the user can see the turn.
       for (const message of pendingApprovals.snapshot())
         mainWindow?.webContents.send('daemon:event', message)
+      for (const message of daemon.desktopPendingQuestions())
+        mainWindow?.webContents.send('daemon:event', message)
     }
     return state
   })
@@ -887,7 +890,7 @@ function registerIpc(): void {
     showScheduleNativeNotification(message)
     // Keep the old renderer on its original backend until the restart.
     if (message.event !== 'acp.changed' || !acpRestartState?.())
-      mainWindow?.webContents.send('daemon:event', message)
+      mainWindow?.webContents.send('daemon:event', daemon.desktopQuestionEvent(message) ?? message)
     lanWebServer.broadcastDaemonEvent(message)
   })
   daemon.on('state', (state) => {
@@ -899,7 +902,6 @@ function registerIpc(): void {
       conversationBrowser?.publishConversationActivity(changedSessions)
       conversationBrowser?.cancelAgentRequests()
     }
-    // Auto-recovery in the renderer may quit on repeated failed reconnects.
     // Keep a planned handoff disconnect internal while Desktop owns recovery.
     if (state.connected || (!desktopUpdateHandoff.isActive() && !runtimeRecovery)) publishRuntimeState(state)
   })

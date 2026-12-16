@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Goals;
@@ -17,9 +18,52 @@ public sealed class AgentSession
     public required string FilePath { get; init; }
     internal string Scope { get; init; } = "";
     internal List<long> MessageIds { get; } = [];
+    internal string? PendingTurnReceipt { get; set; }
     internal SessionContextCheckpoint? ContextCheckpoint { get; set; }
     internal SessionModelContext ModelContext { get; set; } = SessionModelContext.Empty;
     internal SessionTurnUsage? LatestTurnUsage { get; set; }
+    private TurnApprovalOverride? _approvalOverride;
+
+    /// <summary>Sets an approval mode for the next turn. Dispose after that turn.</summary>
+    public IDisposable OverrideApprovalModeForTurn(AgentMode mode)
+    {
+        lock (this)
+        {
+            if (_approvalOverride is not null)
+                throw new InvalidOperationException("An approval mode override is already in use for this conversation.");
+            return _approvalOverride = new TurnApprovalOverride(this, mode.ToModeString());
+        }
+    }
+
+    internal void ApplyTurnApprovalModeOverride()
+    {
+        lock (this) _approvalOverride?.Apply();
+    }
+
+    private sealed class TurnApprovalOverride(AgentSession session, string mode) : IDisposable
+    {
+        private string? _original;
+        private bool _applied;
+
+        public void Apply()
+        {
+            if (_applied) return;
+            _original = session.Header.ApprovalMode;
+            session.Header.ApprovalMode = mode;
+            _applied = true;
+        }
+
+        public void Dispose()
+        {
+            lock (session)
+            {
+                if (!ReferenceEquals(session._approvalOverride, this)) return;
+                if (_applied && session.Header.ApprovalMode == mode)
+                    session.Header.ApprovalMode = _original;
+                session._approvalOverride = null;
+            }
+        }
+    }
 }
 
 internal sealed record SessionContextCheckpoint(int CoveredMessageCount, string Summary);
@@ -31,13 +75,15 @@ public interface ISessionStore
         ReasoningLevel reasoningLevel = ReasoningLevel.High,
         bool networkEnabled = true,
         string? parentSessionId = null,
-        string? modelRef = null);
+        string? modelRef = null,
+        string? approvalMode = null);
     AgentSession Fork(
         WorkspaceInfo workspace,
         string sourceSessionId,
         int keepMessageCount = 0,
         string? title = null);
     AgentSession? Load(WorkspaceInfo workspace, string sessionId);
+    SessionHeader? GetHeader(WorkspaceInfo workspace, string sessionId) => Load(workspace, sessionId)?.Header;
     AgentSession? LoadLatest(WorkspaceInfo workspace);
     IReadOnlySet<string> ObservedModelRefs();
     IReadOnlyList<SessionHeader> List(WorkspaceInfo workspace, bool includeArchived = false);
@@ -66,7 +112,8 @@ public interface ISessionStore
         bool clearModelRef = false,
         bool setModelRefIfMissing = false,
         bool markStarted = false,
-        bool setReasoningLevelOnlyWhenBinding = false);
+        bool setReasoningLevelOnlyWhenBinding = false,
+        string? approvalMode = null);
     SessionHeader RecordUsage(WorkspaceInfo workspace, string sessionId, SessionUsage usage);
     /// <summary>Sets an automatic title only while the session has not been manually named.</summary>
     SessionHeader? TrySetGeneratedTitle(WorkspaceInfo workspace, string sessionId, string title);
@@ -78,7 +125,9 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
 {
     private static readonly GateTable SessionGates = new();
     private static readonly GateTable MigrationGates = new();
+    private const string LegacyGlobalModePrefix = "legacy-approval-mode|";
     private readonly SeekClawDatabase _database;
+    private readonly IConfigStore? _configStore;
 
     public SessionStore() : this(new SeekClawDatabase()) { }
 
@@ -86,12 +135,85 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
 
     public SessionStore(SeekClawDatabase database) => _database = database;
 
+    public SessionStore(SeekClawDatabase database, IConfigStore configStore, IWorkspaceManager workspaces) : this(database)
+    {
+        _configStore = configStore;
+        MigrateApprovalModes(workspaces);
+    }
+
+    private string ApprovalModeFor(WorkspaceInfo workspace, string? mode = null) =>
+        AgentModeExtensions.ResolveApprovalMode(mode, workspace.Config?.Mode, _configStore?.Config.Agent.Mode).ToModeString();
+
+    private void MigrateApprovalModes(IWorkspaceManager workspaces)
+    {
+        using var connection = _database.OpenConnection();
+        using var select = connection.CreateCommand();
+        select.CommandText = "SELECT DISTINCT scope FROM sessions WHERE approval_mode IS NULL;";
+        var scopes = new List<string>();
+        using (var reader = select.ExecuteReader())
+            while (reader.Read()) scopes.Add(reader.GetString(0));
+        if (scopes.Count == 0) return;
+
+        var stateRoot = workspaces.CreateGlobal().Root;
+        var globalDefault = _configStore?.Config.Agent.Mode;
+        using var transaction = connection.BeginTransaction(deferred: false);
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = "UPDATE sessions SET approval_mode = $mode WHERE scope = $scope AND approval_mode IS NULL;";
+        var mode = update.Parameters.Add("$mode", SqliteType.Text);
+        var scope = update.Parameters.Add("$scope", SqliteType.Text);
+        foreach (var key in scopes)
+        {
+            string? workspaceMode = null;
+            const string prefix = "workspace|";
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                var configFile = Path.Combine(WorkspaceManager.GetStateDirectory(stateRoot, key[prefix.Length..]), "config.json");
+                try
+                {
+                    if (File.Exists(configFile))
+                        workspaceMode = JsonSerializer.Deserialize(File.ReadAllText(configFile),
+                            SeekClawJsonContext.Default.WorkspaceConfig)?.Mode;
+                }
+                catch (JsonException) { workspaceMode = "readonly"; }
+                catch (IOException) { workspaceMode = "readonly"; }
+                catch (UnauthorizedAccessException) { workspaceMode = "readonly"; }
+            }
+            scope.Value = key;
+            mode.Value = AgentModeExtensions.ResolveApprovalMode(null, workspaceMode, globalDefault).ToModeString();
+            update.ExecuteNonQuery();
+        }
+        transaction.Commit();
+    }
+
+    internal void PreserveLegacyApprovalModes(WorkspaceInfo workspace, bool changingGlobalDefault, bool changingWorkspaceDefault)
+    {
+        if (changingWorkspaceDefault) EnsureLegacyImported(workspace);
+        if (!changingGlobalDefault) return;
+
+        // Keep the first pre-change default for JSONL scopes that are still on disk.
+        using var connection = _database.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO migrations(scope, source_dir, imported_at)
+            SELECT $scope, $source, $now
+            WHERE NOT EXISTS (SELECT 1 FROM migrations WHERE scope GLOB $pattern);
+            """;
+        var globalMode = AgentModeExtensions.ResolveApprovalMode(null, null, _configStore?.Config.Agent.Mode);
+        command.Parameters.AddWithValue("$scope", LegacyGlobalModePrefix + globalMode.ToModeString());
+        command.Parameters.AddWithValue("$source", workspace.SessionsDir);
+        command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue("$pattern", LegacyGlobalModePrefix + "*");
+        command.ExecuteNonQuery();
+    }
+
     public AgentSession Create(
         WorkspaceInfo workspace,
         ReasoningLevel reasoningLevel = ReasoningLevel.High,
         bool networkEnabled = true,
         string? parentSessionId = null,
-        string? modelRef = null)
+        string? modelRef = null,
+        string? approvalMode = null)
     {
         EnsureLegacyImported(workspace);
         var id = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..6];
@@ -104,6 +226,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             ModelRef = modelRef,
             ReasoningLevel = reasoningLevel.NormalizeUserSelection(),
             NetworkEnabled = networkEnabled,
+            ApprovalMode = ApprovalModeFor(workspace, approvalMode),
             CreatedAt = now,
             UpdatedAt = now,
         };
@@ -149,6 +272,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
                 HasStarted = sourceHeader.HasStarted,
                 ReasoningLevel = sourceHeader.ReasoningLevel,
                 NetworkEnabled = sourceHeader.NetworkEnabled,
+                ApprovalMode = ApprovalModeFor(workspace, sourceHeader.ApprovalMode),
                 CreatedAt = now,
                 UpdatedAt = now,
             };
@@ -218,6 +342,14 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         return latest is null ? null : Load(workspace, latest.Id);
     }
 
+    public SessionHeader? GetHeader(WorkspaceInfo workspace, string sessionId)
+    {
+        ValidateSessionId(sessionId);
+        EnsureLegacyImported(workspace);
+        using var connection = _database.OpenConnection();
+        return ReadHeader(connection, SeekClawDatabase.ScopeKey(workspace), sessionId);
+    }
+
     public IReadOnlySet<string> ObservedModelRefs()
     {
         using var connection = _database.OpenConnection();
@@ -246,7 +378,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             SELECT id, title, workspace, archived, reasoning_level, network_enabled,
                    llm_rounds, execution_steps, input_tokens, total_input_tokens,
                    cached_input_tokens, output_tokens, output_elapsed_ms,
-                   created_at, updated_at, parent_session_id, title_source, model_ref, has_started
+                   created_at, updated_at, parent_session_id, title_source, model_ref, has_started, approval_mode
             FROM sessions
             WHERE scope = $scope {(includeArchived ? "" : "AND archived = 0")}
               AND parent_session_id IS NULL
@@ -300,6 +432,22 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             beforeInsert?.Invoke(connection, transaction);
             var messageId = InsertMessage(connection, transaction, session, record, payload);
             afterInsert?.Invoke(connection, transaction, messageId);
+            // A client may disconnect before the turn acquires its lock. Confirm
+            // delivery only in the transaction that saves the originating input.
+            var receipt = message.StartsTurn && message.Role == ChatRole.User ? session.PendingTurnReceipt : null;
+            if (receipt is not null)
+            {
+                using var delivered = connection.CreateCommand();
+                delivered.Transaction = transaction;
+                delivered.CommandText = """
+                    UPDATE turn_receipts SET input_stored = 1
+                    WHERE scope = $scope AND session_id = $session AND client_turn_id = $turn
+                    """;
+                delivered.Parameters.AddWithValue("$scope", session.Scope);
+                delivered.Parameters.AddWithValue("$session", session.Header.Id);
+                delivered.Parameters.AddWithValue("$turn", receipt);
+                if (delivered.ExecuteNonQuery() != 1) throw new InvalidOperationException("Missing turn receipt.");
+            }
             if (saveUsage)
                 WriteTurnUsage(connection, transaction, session, session.MessageIds[turnStartIndex], messageId, usage!);
             using (var update = connection.CreateCommand())
@@ -324,6 +472,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
                     throw new FileNotFoundException($"Session not found: {session.Header.Id}", _database.FilePath);
             }
             transaction.Commit();
+            if (receipt is not null) session.PendingTurnReceipt = null;
             session.Messages.Add(message);
             if (record.Role == "user") session.Header.HasStarted = true;
             session.MessageIds.Add(messageId);
@@ -336,7 +485,10 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         }
     }
 
-    public void Truncate(WorkspaceInfo workspace, string sessionId, int keepMessageCount)
+    public void Truncate(WorkspaceInfo workspace, string sessionId, int keepMessageCount) =>
+        Truncate(workspace, sessionId, keepMessageCount, null);
+
+    internal void Truncate(WorkspaceInfo workspace, string sessionId, int keepMessageCount, string? expectedMessageId)
     {
         ValidateSessionId(sessionId);
         EnsureLegacyImported(workspace);
@@ -346,6 +498,13 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         {
             using var connection = _database.OpenConnection();
             using var transaction = connection.BeginTransaction(deferred: false);
+            if (expectedMessageId is not null)
+            {
+                var header = ReadHeader(connection, scope, sessionId, transaction);
+                if (header is null || !DesktopTokens(NewSession(header, scope)).TryRead("message", expectedMessageId, out var target)
+                    || ReadMessageIdAt(connection, transaction, scope, sessionId, keepMessageCount) != target.Row)
+                    throw new InvalidOperationException("Session history has changed. Reload the conversation and try again.");
+            }
             var keepId = keepMessageCount <= 0
                 ? 0
                 : ReadMessageIdAt(connection, transaction, scope, sessionId, keepMessageCount - 1);
@@ -452,7 +611,8 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         bool clearModelRef = false,
         bool setModelRefIfMissing = false,
         bool markStarted = false,
-        bool setReasoningLevelOnlyWhenBinding = false)
+        bool setReasoningLevelOnlyWhenBinding = false,
+        string? approvalMode = null)
     {
         ValidateSessionId(sessionId);
         EnsureLegacyImported(workspace);
@@ -488,6 +648,11 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             {
                 assignments.Add("network_enabled = $networkEnabled");
                 command.Parameters.AddWithValue("$networkEnabled", networkEnabled.Value ? 1 : 0);
+            }
+            if (approvalMode is not null)
+            {
+                assignments.Add("approval_mode = $approvalMode");
+                command.Parameters.AddWithValue("$approvalMode", ApprovalModeFor(workspace, approvalMode));
             }
             if (modelRef is not null || clearModelRef)
             {
@@ -569,7 +734,28 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         }
     }
 
-    public void Delete(WorkspaceInfo workspace, string sessionId)
+    public void Delete(WorkspaceInfo workspace, string sessionId) =>
+        Delete(workspace, sessionId, requireArchived: false, removedWorktreeIds: []);
+
+    internal IReadOnlySet<string> ArchivedTaskChildren(WorkspaceInfo workspace, string sessionId)
+    {
+        var header = GetHeader(workspace, sessionId)
+            ?? throw new FileNotFoundException($"Session not found: {sessionId}", _database.FilePath);
+        if (!header.Archived) throw new InvalidOperationException("该任务已恢复，已跳过删除。");
+
+        using var connection = _database.OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id FROM sessions WHERE scope = $scope AND parent_session_id = $sessionId;";
+        command.Parameters.AddWithValue("$scope", SeekClawDatabase.ScopeKey(workspace));
+        command.Parameters.AddWithValue("$sessionId", sessionId);
+        using var reader = command.ExecuteReader();
+        var children = new HashSet<string>(StringComparer.Ordinal);
+        while (reader.Read()) children.Add(reader.GetString(0));
+        return children;
+    }
+
+    internal void Delete(WorkspaceInfo workspace, string sessionId, bool requireArchived,
+        IReadOnlyList<string> removedWorktreeIds)
     {
         ValidateSessionId(sessionId);
         EnsureLegacyImported(workspace);
@@ -579,6 +765,21 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         {
             using var connection = _database.OpenConnection();
             using var transaction = connection.BeginTransaction(deferred: false);
+            // A different client may have restored the task since the archive list was read.
+            if (requireArchived && ReadHeader(connection, scope, sessionId, transaction) is { Archived: false })
+                throw new InvalidOperationException("该任务已恢复，已跳过删除。");
+            if (removedWorktreeIds.Count > 0)
+            {
+                using var remove = connection.CreateCommand();
+                remove.Transaction = transaction;
+                remove.CommandText = "DELETE FROM execution_records WHERE kind = 'worktree' AND id = $id;";
+                var id = remove.Parameters.Add("$id", SqliteType.Text);
+                foreach (var worktreeId in removedWorktreeIds)
+                {
+                    id.Value = worktreeId;
+                    remove.ExecuteNonQuery();
+                }
+            }
             using (var deleteRecords = connection.CreateCommand())
             {
                 deleteRecords.Transaction = transaction;
@@ -785,8 +986,14 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             using var transaction = connection.BeginTransaction(deferred: false);
             if (Directory.Exists(workspace.SessionsDir))
             {
+                using var snapshot = connection.CreateCommand();
+                snapshot.Transaction = transaction;
+                snapshot.CommandText = "SELECT scope FROM migrations WHERE scope GLOB $pattern;";
+                snapshot.Parameters.AddWithValue("$pattern", LegacyGlobalModePrefix + "*");
+                var globalMode = snapshot.ExecuteScalar() is string marker
+                    ? marker[LegacyGlobalModePrefix.Length..] : _configStore?.Config.Agent.Mode;
                 foreach (var file in Directory.EnumerateFiles(workspace.SessionsDir, "*.jsonl"))
-                    ImportLegacyFile(connection, transaction, workspace, scope, file);
+                    ImportLegacyFile(connection, transaction, workspace, scope, file, globalMode);
             }
             using (var mark = connection.CreateCommand())
             {
@@ -804,12 +1011,13 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         }
     }
 
-    private static void ImportLegacyFile(
+    private void ImportLegacyFile(
         SqliteConnection connection,
         SqliteTransaction transaction,
         WorkspaceInfo workspace,
         string scope,
-        string file)
+        string file,
+        string? globalMode)
     {
         try
         {
@@ -817,7 +1025,8 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             if (!lines.MoveNext()) return;
             var header = JsonSerializer.Deserialize(lines.Current, SeekClawJsonContext.Compact.SessionHeader);
             if (header is null || string.IsNullOrWhiteSpace(header.Id)) return;
-            header.Workspace = workspace.IsGlobal ? null : Path.GetFullPath(workspace.Root);
+            header.Workspace = workspace.IsGlobal ? null : workspace.IsSsh ? workspace.Root : Path.GetFullPath(workspace.Root);
+            header.ApprovalMode = AgentModeExtensions.ResolveApprovalMode(header.ApprovalMode, workspace.Config?.Mode, globalMode).ToModeString();
             header.UpdatedAt = File.GetLastWriteTimeUtc(file);
 
             var records = new List<SessionMessage>();
@@ -873,10 +1082,10 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             INSERT {(ignoreConflict ? "OR IGNORE" : "")} INTO sessions(
                 scope, id, workspace, title, archived, reasoning_level, network_enabled,
                 llm_rounds, execution_steps, input_tokens, total_input_tokens,
-                cached_input_tokens, output_tokens, output_elapsed_ms, created_at, updated_at, parent_session_id, title_source, model_ref, has_started)
+                cached_input_tokens, output_tokens, output_elapsed_ms, created_at, updated_at, parent_session_id, title_source, model_ref, has_started, approval_mode)
             VALUES($scope, $id, $workspace, $title, $archived, $reasoningLevel, $networkEnabled,
                    $llmRounds, $executionSteps, $inputTokens, $totalInputTokens,
-                   $cachedInputTokens, $outputTokens, $outputElapsedMs, $createdAt, $updatedAt, $parentSessionId, $titleSource, $modelRef, $hasStarted);
+                   $cachedInputTokens, $outputTokens, $outputElapsedMs, $createdAt, $updatedAt, $parentSessionId, $titleSource, $modelRef, $hasStarted, $approvalMode);
             """;
         command.Parameters.AddWithValue("$scope", scope);
         command.Parameters.AddWithValue("$id", header.Id);
@@ -884,6 +1093,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         command.Parameters.AddWithValue("$parentSessionId", (object?)header.ParentSessionId ?? DBNull.Value);
         command.Parameters.AddWithValue("$title", (object?)header.Title ?? DBNull.Value);
         command.Parameters.AddWithValue("$modelRef", (object?)header.ModelRef ?? DBNull.Value);
+        command.Parameters.AddWithValue("$approvalMode", (object?)header.ApprovalMode ?? DBNull.Value);
         command.Parameters.AddWithValue("$titleSource", header.Title is not null && header.TitleSource == "pending" ? "manual" : header.TitleSource);
         command.Parameters.AddWithValue("$archived", header.Archived ? 1 : 0);
         command.Parameters.AddWithValue("$reasoningLevel", (int)header.ReasoningLevel);
@@ -909,7 +1119,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             SELECT id, title, workspace, archived, reasoning_level, network_enabled,
                    llm_rounds, execution_steps, input_tokens, total_input_tokens,
                    cached_input_tokens, output_tokens, output_elapsed_ms,
-                   created_at, updated_at, parent_session_id, title_source, model_ref, has_started
+                   created_at, updated_at, parent_session_id, title_source, model_ref, has_started, approval_mode
             FROM sessions WHERE scope = $scope AND id = $sessionId;
             """;
         command.Parameters.AddWithValue("$scope", scope);
@@ -939,6 +1149,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
         TitleSource = reader.GetString(16),
         ModelRef = reader.IsDBNull(17) ? null : reader.GetString(17),
         HasStarted = reader.GetInt64(18) != 0,
+        ApprovalMode = reader.IsDBNull(19) ? null : AgentModeExtensions.ResolveApprovalMode(reader.GetString(19), null, null).ToModeString(),
     };
 
     private static string TitleFrom(string text) =>
@@ -1023,7 +1234,7 @@ public sealed partial class SessionStore : ISessionStore, ISessionHistoryReader
             SizeBytes = image.SizeBytes,
         }).ToList(),
         Thinking = message.Thinking,
-        ThinkingSignature = message.ThinkingSignature,
+        ThinkingSignature = message.StoredThinkingSignature,
         ModelRef = message.ModelRef,
         FinishReason = message.FinishReason,
         ErrorMessage = message.ErrorMessage,

@@ -69,6 +69,8 @@ public sealed class SessionGoalTests : IDisposable
             goalId = initial.Goals.Create(initial.Workspace, sessionId, "Check parser", "Verify accepted input")!.Id;
             var pausedTurn = await initial.Agent.RunTurnAsync(session, initial.Workspace, "Review current parser", CancellationToken.None);
             Assert.Null(pausedTurn.Error);
+            Assert.True(pausedTurn.Paused);
+            Assert.Equal("goal_paused", pausedTurn.StopReason);
             Assert.Equal(SessionGoal.Paused, initial.Goals.Get(initial.Workspace, sessionId)?.Status);
         }
 
@@ -83,7 +85,9 @@ public sealed class SessionGoalTests : IDisposable
         Assert.Equal("Need input format", before?.PauseReason);
         Assert.Equal("Inspected src/parser.cs", before?.Progress);
 
-        await runtime.Agent.RunTurnAsync(restored, workspace, "The input format is JSON.", CancellationToken.None);
+        var ordinaryTurn = await runtime.Agent.RunTurnAsync(restored, workspace, "The input format is JSON.", CancellationToken.None);
+        Assert.False(ordinaryTurn.Paused);
+        Assert.Null(ordinaryTurn.StopReason);
         Assert.Equal(SessionGoal.Paused, runtime.Goals.Get(workspace, sessionId)?.Status);
         Assert.DoesNotContain("# Active conversation goal", providers.Requests[0].System);
 

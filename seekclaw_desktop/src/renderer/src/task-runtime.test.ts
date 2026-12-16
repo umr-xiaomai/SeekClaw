@@ -80,7 +80,7 @@ describe('task runtime data', () => {
     const thread: ThreadItem = { id: 'thread', sessionId: 'session', projectId: 'project', title: 'task', updatedAt: 0, messages: [] }
     const project = { id: 'project', name: 'source', path: source }
     await reloadThreadSession({ daemonState: ref({ connected: true, endpoint: 'test' }) }, thread, project)
-    expect(request).toHaveBeenCalledWith('session.get', { id: 'session', workspace: source })
+    expect(request).toHaveBeenCalledWith('session.get', { id: 'session', workspace: source, history: { limit: 64, includeTimeline: true } })
     expect(thread.executionWorkspace).toBe(checkout)
     expect(thread.worktree?.status).toBe('active')
     expect(sessionScope(thread, project)).toEqual({ workspace: source })

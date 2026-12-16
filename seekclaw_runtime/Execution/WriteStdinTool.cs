@@ -31,6 +31,8 @@ internal sealed class WriteStdinTool(IPromptProvider prompts, CommandSessionMana
             var result = chars.Length == 0
                 ? await sessions.ReadAsync(context.SessionId, id, cursor, wait, ct, context.MaxOutputChars).ConfigureAwait(false)
                 : await sessions.WriteAsync(context.SessionId, id, chars, closeInput: false, ct, cursor, wait, context.MaxOutputChars).ConfigureAwait(false);
+            if (result["status"]?.GetValue<string>() != "running" || GetBool(args, "leave_running"))
+                context.Ultra?.CollectCommand(id);
             return CommandSessionTool.FormatResult(result, mutated: chars.Length > 0);
         }
         catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or IOException or ArgumentOutOfRangeException)

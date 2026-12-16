@@ -241,10 +241,10 @@ public sealed class TaskExecutionTests : IDisposable
                 { await Task.Delay(Timeout.Infinite, ct); return new AgentTurnResult("", false, null); }, CancellationToken.None);
                 return true;
             }
-            catch (InvalidOperationException) { return false; }
+            catch (SubAgentBusyException) { return false; }
         }
         var results = await Task.WhenAll(Enumerable.Range(0, 16).Select(index => Task.Run(() => Start(index))));
-        Assert.Equal(8, results.Count(x => x));
+        Assert.Equal(3, results.Count(x => x));
         await manager.DisposeAsync();
         Assert.All(manager.List("parent").OfType<JsonObject>(), x => Assert.Equal("cancelled", x["status"]!.GetValue<string>()));
     }

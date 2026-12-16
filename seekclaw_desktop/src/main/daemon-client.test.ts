@@ -244,7 +244,7 @@ describe('DaemonClient', () => {
     expect(response.data).toBe('partial')
   })
 
-  it('answers questions on their original connection and retires them on resolution or turn completion', async () => {
+  it('replays pending Desktop questions on their original connection until answered, resolved, or cancelled', async () => {
     const suffix = `${process.pid}-${Date.now()}-questions`
     const endpoint = process.platform === 'win32'
       ? String.raw`\\.\pipe\seekclaw-test-${suffix}`
@@ -260,13 +260,17 @@ describe('DaemonClient', () => {
         const { id, method, params } = JSON.parse(line)
         if (method === 'chat') {
           turnId = id
-          for (const questionId of ['answerable', 'remaining']) {
+          for (const questionId of ['answerable', 'resolved', 'remaining']) {
             send({ id, event: 'question_request', sessionId: 'session', data: JSON.stringify({ questionId, question: 'Which one?', options: ['A', 'B'] }) })
           }
+          send({ id, event: 'question_resolved', sessionId: 'session', data: '{"questionId":"resolved"}' })
           send({ id, event: 'question_resolved', sessionId: 'other-session', data: '{"questionId":"answerable"}' })
         } else if (method === 'agent.answer') {
+          if (!params.answer.trim()) {
+            send({ id, event: 'error', data: 'Answer required' })
+            return
+          }
           answers.push(params)
-          send({ id: turnId, event: 'question_resolved', sessionId: 'session', data: '{"questionId":"answerable"}' })
           send({ id, event: 'result', data: '{}' })
         } else if (method === 'agent.cancel') {
           send({ id: turnId, event: 'cancelled', sessionId: 'session', data: '' })
@@ -280,6 +284,11 @@ describe('DaemonClient', () => {
 
     const client = new DaemonClient(endpoint)
     clients.push(client)
+    const liveDesktopEvents: DaemonMessage[] = []
+    client.on('event', (event: DaemonMessage) => {
+      const message = client.desktopQuestionEvent(event)
+      if (message) liveDesktopEvents.push(message)
+    })
     function waitForQuestions(): Promise<void> {
       return new Promise((resolve) => {
         function onEvent(event: DaemonMessage): void {
@@ -292,23 +301,48 @@ describe('DaemonClient', () => {
     }
 
     const questions = waitForQuestions()
-    const chat = client.request('chat', { sessionId: 'session', supportsUserQuestions: true })
+    const desktopChat = { sessionId: 'session', supportsUserQuestions: true, clientSurface: 'desktop' }
+    const chat = client.request('chat', desktopChat)
     await questions
+    expect(liveDesktopEvents).toHaveLength(3)
+    expect(await client.connect()).toMatchObject({ connected: true })
+    expect(connections).toBe(1)
+    expect(client.desktopPendingQuestions()).toEqual([liveDesktopEvents[0], liveDesktopEvents[2]])
+    expect(liveDesktopEvents[0]).toMatchObject({ details: { desktopPendingQuestion: true }, sessionId: 'session' })
+
     const answer = { questionId: 'answerable', answer: 'Custom answer' }
+    await expect(client.request('agent.answer', { ...answer, answer: '' })).rejects.toThrow('Answer required')
+    expect(client.desktopPendingQuestions()).toEqual([liveDesktopEvents[0], liveDesktopEvents[2]])
     await expect(client.request('agent.answer', answer)).resolves.toMatchObject({ event: 'result' })
+    expect(client.desktopPendingQuestions()).toEqual([liveDesktopEvents[2]])
     await expect(client.request('agent.answer', answer)).rejects.toThrow('此问题已不再等待回答')
     await client.request('agent.cancel')
     await expect(chat).resolves.toMatchObject({ event: 'cancelled' })
+    expect(client.desktopPendingQuestions()).toEqual([])
     await expect(client.request('agent.answer', { questionId: 'remaining', answer: 'A' })).rejects.toThrow('此问题已不再等待回答')
+
+    for (const params of [{ clientSurface: 'lan' }, { clientSurface: 'desktop', expectedBackend: 'acp' }]) {
+      const nonNativeQuestions = waitForQuestions()
+      const nonNativeChat = client.request('chat', { ...desktopChat, ...params })
+      await nonNativeQuestions
+      expect(client.desktopPendingQuestions()).toEqual([])
+      await client.request('agent.cancel')
+      await nonNativeChat
+    }
+    expect(liveDesktopEvents).toHaveLength(3)
+
     const nextQuestions = waitForQuestions()
-    const nextChat = client.request('chat', { sessionId: 'session', supportsUserQuestions: true })
+    const nextChat = client.request('chat', desktopChat)
     const disconnected = expect(nextChat).rejects.toThrow('Daemon disconnected')
     await nextQuestions
+    expect(client.desktopPendingQuestions()).toHaveLength(2)
     client.disconnect()
     await disconnected
+    expect(client.desktopPendingQuestions()).toEqual([])
     await expect(client.request('agent.answer', answer)).rejects.toThrow('此问题已不再等待回答')
     expect(connections).toBe(1)
     await client.connect()
+    expect(client.desktopPendingQuestions()).toEqual([])
     await expect(client.request('agent.answer', answer)).rejects.toThrow('此问题已不再等待回答')
     expect(answers).toEqual([answer])
   })

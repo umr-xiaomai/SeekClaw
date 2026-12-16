@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
@@ -6,6 +7,7 @@ using SeekClaw.Runtime.Agents;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Events;
+using SeekClaw.Runtime.Goals;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Tools;
@@ -124,6 +126,99 @@ public sealed class AgentContextRecoveryTests : IDisposable
         Assert.Equal(0, reset.ThinkingLength);
         Assert.Single(session.Messages);
         Assert.Null(runtime.Sessions.ReadModelContext(session).Anchor);
+    }
+
+    [Theory]
+    [InlineData("temporary", 2)]
+    [InlineData("minute-quota", 2)]
+    [InlineData("quota", 1)]
+    [InlineData("failover", 2)]
+    [InlineData("replay", 2)]
+    [InlineData("compaction", 1)]
+    [InlineData("compaction-failover", 2)]
+    public async Task TerminalRateLimit_PersistsLocalizedErrorAndUsesOnlyProviderRetryBudget(string scenario, int expectedCalls)
+    {
+        var config = Config();
+        var compacting = scenario is "compaction" or "compaction-failover";
+        var failover = scenario is "failover" or "compaction-failover";
+        config.Config.Agent.EnableContextCompaction = compacting;
+        config.Config.Routing.FailoverEnabled = failover;
+        config.Config.Routing.Retry.MaxAttempts = 2;
+        config.Config.Providers[0].Models[0].ContextWindow = 32_000;
+        var quota = scenario == "quota";
+        var retryAfter = failover || compacting || scenario == "replay"
+            ? TimeSpan.FromSeconds(90) : TimeSpan.FromMilliseconds(20);
+        var body = scenario switch
+        {
+            "quota" => """{"error":{"code":"insufficient_quota","message":"Check billing."}}""",
+            "minute-quota" => "Per-minute quota exceeded.",
+            _ => """{"error":{"code":"rate_limit_exceeded","message":"Server busy."}}""",
+        };
+        var error = LlmApiErrors.FromBody("first", 429, body, retryAfter);
+        var factory = new ScriptedClientFactory(_ => [], request =>
+        {
+            if (request.Provider.Id == "fallback") return new LlmException("Fallback unavailable.", 503, retryable: false);
+            return scenario == "replay" && !request.SingleSend ? Overflow() : error;
+        });
+        await using var runtime = CreateRuntime(config, factory);
+        using var subscription = runtime.Events.Subscribe();
+        var workspace = runtime.Workspace;
+        var session = runtime.Sessions.Create(workspace);
+        if (scenario == "replay")
+            SeedOldToolExchange(runtime, session, 40_000);
+        else if (compacting)
+        {
+            for (var i = 0; i < 30; i++)
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Old request {i}: " + new string('x', 4_000),
+                    images: null, startsTurn: true));
+                runtime.Sessions.Append(session, ChatMessage.Assistant($"Old answer {i}"));
+            }
+        }
+        runtime.Goals.Create(workspace, session.Header.Id, "Review sources", "Save verified progress");
+
+        var result = await runtime.Agent.RunTurnAsync(session, workspace, "Inspect the current index.", CancellationToken.None);
+
+        Assert.Equal(retryAfter, error.RetryAfter);
+        var retryTime = error.RetryAt!.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+        Assert.False(result.Paused);
+        Assert.Null(result.StopReason);
+        Assert.Contains(quota ? "额度已耗尽" : "暂时限流", result.Error);
+        Assert.Contains(retryTime, result.Error);
+        Assert.Contains(quota ? "Check billing." : scenario == "minute-quota" ? body : "Server busy.", result.Error);
+        Assert.Equal(expectedCalls, factory.Requests.Count);
+        if (scenario == "replay") Assert.True(factory.Requests[^1].SingleSend);
+        if (compacting)
+        {
+            var first = Assert.Single(factory.Requests, request => request.Provider.Id == "first");
+            Assert.Equal("compaction", first.Purpose);
+        }
+        if (failover) Assert.Contains("Fallback unavailable.", result.Error);
+        var saved = runtime.Sessions.Load(workspace, session.Header.Id)!;
+        Assert.Equal(result.Error, saved.Messages[^1].ErrorMessage);
+        var goal = runtime.Goals.Get(workspace, session.Header.Id)!;
+        Assert.Equal(SessionGoal.Paused, goal.Status);
+        Assert.Contains(retryTime, goal.PauseReason);
+        var events = new List<RuntimeEvent>();
+        while (subscription.Reader.TryRead(out var evt)) events.Add(evt);
+        Assert.Equal(scenario is "temporary" or "minute-quota" ? 1 : 0, events.OfType<ProviderRetryEvent>().Count());
+        Assert.Equal(result.Error, Assert.Single(events.OfType<ErrorEvent>()).Detail);
+        Assert.Equal(result.Error, Assert.Single(events.OfType<TurnCompletedEvent>()).Error);
+    }
+
+    [Fact]
+    public void GatewayRateLimit_KeepsRetryAfterWithoutTreatingMinuteQuotaAsExhausted()
+    {
+        var payload = JsonNode.Parse("""{"error":{"code":"rate_limit_exceeded","message":"Per-minute quota exceeded."}}""");
+        var retryAfter = TimeSpan.FromSeconds(12);
+        var error = LlmApiErrors.FromResponsePayload(new ProviderConfig { BaseUrl = "https://test.invalid/v1" },
+            "Stream error", payload, 200, retryable: true, new LlmRetryTiming(retryAfter, null));
+
+        Assert.Equal(retryAfter, error.RetryAfter);
+        Assert.NotNull(error.RetryAt);
+        Assert.True(error.Retryable);
+        Assert.False(LlmApiErrors.IsQuotaExhaustion(error));
+        Assert.Contains("暂时限流", LlmApiErrors.UserMessage(error));
     }
 
     [Theory]

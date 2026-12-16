@@ -19,7 +19,8 @@ internal sealed class McpToolSearchTool(McpManager manager) : ITool
     public JsonObject ParameterSchema => ToolSchema.Object(
         ("query", ToolSchema.String("Tool name, operation or description to search for"), false),
         ("server", ToolSchema.String("An enabled server name from the MCP server catalog; narrows connection and search"), false),
-        ("limit", ToolSchema.Integer("Maximum tool schemas to load, default 5, maximum 12"), false));
+        ("limit", ToolSchema.Integer("Maximum tool schemas to load, default 5, maximum 12"), false),
+        ("offset", ToolSchema.Integer("Server list offset when no query/server is given. Use nextOffset to continue."), false));
 
     public Task<ToolResult> ExecuteAsync(JsonObject arguments, ToolContext context, CancellationToken ct)
     {
@@ -34,6 +35,10 @@ internal sealed class McpToolSearchTool(McpManager manager) : ITool
         if (arguments["limit"] is { } limitNode
             && (limitNode is not JsonValue limitValue || !limitValue.TryGetValue<int>(out limit)))
             return Task.FromResult(ToolResult.Fail("limit must be an integer."));
-        return manager.SearchAsync(query, server, limit, context, ct);
+        var offset = 0;
+        if (arguments["offset"] is { } offsetNode
+            && (offsetNode is not JsonValue offsetValue || !offsetValue.TryGetValue<int>(out offset) || offset < 0))
+            return Task.FromResult(ToolResult.Fail("offset must be a non-negative integer."));
+        return manager.SearchAsync(query, server, limit, offset, context, ct);
     }
 }

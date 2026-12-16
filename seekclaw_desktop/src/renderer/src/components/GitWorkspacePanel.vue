@@ -61,6 +61,7 @@ const props = withDefaults(defineProps<{
   initialTab: PanelTab
   diffOverride?: ToolDiffPreview | null
   width?: number
+  onBranchChange?: (workspacePath: string) => void
 }>(), {
   width: DEFAULT_PANEL_WIDTH
 })
@@ -138,6 +139,7 @@ const branchSearchQuery = ref('')
 const creatingBranch = ref(false)
 const newBranchName = ref('')
 const switchingBranch = ref(false)
+let disposed = false
 
 const localBranches = computed(() => {
   const q = branchSearchQuery.value.trim().toLowerCase()
@@ -411,10 +413,13 @@ function startCreateBranch(): void {
 }
 
 async function handleCheckoutBranch(branchName: string): Promise<void> {
-  if (!props.project || switchingBranch.value) return
+  const workspacePath = props.project?.path
+  if (!workspacePath || switchingBranch.value) return
   switchingBranch.value = true
   try {
-    const res = await window.seekclaw.project.checkoutBranch(props.project.path, branchName)
+    const res = await window.seekclaw.project.checkoutBranch(workspacePath, branchName)
+    if (res.success) props.onBranchChange?.(workspacePath)
+    if (disposed || props.project?.path !== workspacePath) return
     if (res.success) {
       showToast(`已切换至分支: ${res.branch || branchName}`)
       closeBranchMenu()
@@ -431,10 +436,13 @@ async function handleCheckoutBranch(branchName: string): Promise<void> {
 
 async function handleCreateBranch(): Promise<void> {
   const name = newBranchName.value.trim()
-  if (!props.project || !name || switchingBranch.value) return
+  const workspacePath = props.project?.path
+  if (!workspacePath || !name || switchingBranch.value) return
   switchingBranch.value = true
   try {
-    const res = await window.seekclaw.project.createBranch(props.project.path, name)
+    const res = await window.seekclaw.project.createBranch(workspacePath, name)
+    if (res.success) props.onBranchChange?.(workspacePath)
+    if (disposed || props.project?.path !== workspacePath) return
     if (res.success) {
       showToast(`已创建并切换至分支: ${res.branch || name}`)
       newBranchName.value = ''
@@ -553,6 +561,7 @@ watch(() => props.open, (open) => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   stopTreeResize()
 })
 </script>

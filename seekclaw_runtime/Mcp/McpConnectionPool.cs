@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SeekClaw.Runtime.Configuration;
+using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Runtime.Mcp;
@@ -71,11 +72,9 @@ public sealed class McpConnectionPool : IAsyncDisposable
         if (retired.Count > 0) NotifyStatusChanged();
     }
 
-    internal static string Scope(WorkspaceInfo workspace)
-    {
-        var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace.ConfigurationRoot ?? workspace.Root));
-        return OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
-    }
+    internal static string Scope(WorkspaceInfo workspace) =>
+        (workspace.IsGlobal ? "global|" : "workspace|") + SeekClawDatabase.PathKey(workspace.ConfigurationRoot ?? workspace.Root)
+        + "\0" + SeekClawDatabase.PathKey(workspace.SeekClawDir);
 
     internal string Fingerprint(string name, McpServerConfig config)
     {

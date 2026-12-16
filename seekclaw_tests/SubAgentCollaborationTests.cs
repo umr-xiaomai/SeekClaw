@@ -133,6 +133,37 @@ public sealed class SubAgentCollaborationTests : IDisposable
     }
 
     [Fact]
+    public async Task RunningBroaderChildBlocksGuidanceAndParentModeDowngradeUntilStopped()
+    {
+        var entered = Signal();
+        var release = Signal();
+        var factory = new ScriptedFactory(async (_, _, ct) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return new LlmCompletion { Text = "Done", FinishReason = "stop" };
+        });
+        var config = Config();
+        config.Config.Agent.Mode = "full";
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace);
+        var task = await runtime.SubAgentRunner.StartAsync(new SubAgentTaskRequest("general", "Inspect the workspace"),
+            Context(runtime, parent), CancellationToken.None);
+        var id = task["id"]!.GetValue<string>();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        config.Config.Agent.Mode = "readonly";
+        var restricted = Context(runtime, parent);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.SubAgentRunner.SendAsync(
+            id, "Change the task", restricted, CancellationToken.None));
+        Assert.Throws<InvalidOperationException>(() => runtime.SubAgentTasks.BeginApprovalModeChange(parent.Header.Id, AgentMode.ReadOnly));
+
+        release.TrySetResult();
+        Assert.Equal("completed", (await Finished(runtime, parent.Header.Id, id))["status"]!.GetValue<string>());
+        using var transition = runtime.SubAgentTasks.BeginApprovalModeChange(parent.Header.Id, AgentMode.ReadOnly);
+    }
+
+    [Fact]
     public async Task RunningChild_QueuesGuidanceDuringToolApproval_AfterAllToolResults()
     {
         var approved = Signal();
@@ -387,6 +418,91 @@ public sealed class SubAgentCollaborationTests : IDisposable
         var task = Assert.Single(runtime.SubAgentTasks.List(parent.Header.Id))!;
         Assert.Equal("delegation", task["sourceToolId"]!.GetValue<string>());
         Assert.Equal("actual/primary", task["model"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("auto", 0, ReasoningLevel.Auto)]
+    [InlineData("auto", 0, ReasoningLevel.Ultra)]
+    [InlineData("manual", 3, ReasoningLevel.Ultra)]
+    public async Task SubAgentConcurrency_TurnUsesSessionWavesAndClearsItsBudget(string approvalMode, int expectedApprovals, ReasoningLevel level)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var entered = Enumerable.Range(0, 3).Select(_ => Signal()).ToArray();
+        var release = Enumerable.Range(0, 3).Select(_ => Signal()).ToArray();
+        var parentRequests = 0;
+        var childRequests = 0;
+        var config = Config();
+        config.Config.Agent.Mode = "auto";
+        var factory = new ScriptedFactory(async (_, request, token) =>
+        {
+            if (request.Tools.Any(tool => tool.Name == InvokeSubAgentTool.ToolName))
+            {
+                if (Interlocked.Increment(ref parentRequests) != 1)
+                    return new LlmCompletion { Text = "Parent report", FinishReason = "stop" };
+                return new LlmCompletion
+                {
+                    ToolCalls = Enumerable.Range(0, 3).Select(index => new ToolCallRequest($"child-{index}",
+                        InvokeSubAgentTool.ToolName, $$"""{"role":"researcher","task":"Check case {{index}}"}""")).ToArray(),
+                    FinishReason = "tool_calls",
+                };
+            }
+
+            var child = Interlocked.Increment(ref childRequests) - 1;
+            entered[child].SetResult();
+            await release[child].Task.WaitAsync(token);
+            return new LlmCompletion { Text = "Child report", FinishReason = "stop" };
+        });
+        await using var runtime = Runtime(config, factory);
+        var parent = runtime.Sessions.Create(runtime.Workspace, approvalMode: approvalMode);
+        var approvals = new ConcurrentQueue<ToolApprovalRequest>();
+        runtime.Approvals.SetHandler((request, _) =>
+        {
+            approvals.Enqueue(request);
+            return ValueTask.FromResult(ToolApprovalDecision.Allow);
+        });
+        runtime.SubAgentTasks.SetConcurrency(parent.Header.Id, 1);
+
+        var turn = runtime.Agent.RunTurnAsync(parent, runtime.Workspace, "Inspect three mock cases", ct, level);
+        try
+        {
+            for (var i = 0; i < entered.Length; i++)
+            {
+                if (await Task.WhenAny(entered[i].Task, turn).WaitAsync(ct) == turn)
+                {
+                    var earlyResult = await turn;
+                    var toolResults = parent.Messages.Where(message => message.Role == ChatRole.Tool)
+                        .Select(message => $"{message.ToolCallId}: {message.Text}");
+                    Assert.Fail($"Turn completed before child {i} entered. Error: {earlyResult.Error}; text: {earlyResult.Text}; "
+                        + $"tool results: {string.Join(" | ", toolResults)}");
+                }
+                var snapshot = runtime.SubAgentTasks.GetConcurrency(parent.Header.Id);
+                Assert.Equal(1, snapshot.Running);
+                Assert.Equal(level == ReasoningLevel.Ultra ? i + 1 : (int?)null, snapshot.TurnStarted);
+                Assert.Equal(level == ReasoningLevel.Ultra ? entered.Length - i - 1 : 0, snapshot.Waiting);
+                release[i].SetResult();
+            }
+        }
+        finally
+        {
+            foreach (var signal in release) signal.TrySetResult();
+            await turn.WaitAsync(ct);
+        }
+
+        var finalResult = await turn;
+        Assert.Null(finalResult.Error);
+        Assert.Equal("Parent report", finalResult.Text);
+        var results = parent.Messages.Where(message => message.ToolName == InvokeSubAgentTool.ToolName).ToArray();
+        Assert.Equal(new[] { "child-0", "child-1", "child-2" }, results.Select(message => message.ToolCallId));
+        Assert.All(results, result => Assert.True(result.ToolSuccess));
+        Assert.Equal(expectedApprovals, approvals.Count);
+        Assert.All(approvals, approval =>
+        {
+            Assert.Equal(parent.Header.Id, approval.SessionId);
+            Assert.Equal(InvokeSubAgentTool.ToolName, approval.ToolName);
+            Assert.Equal(AgentMode.Manual, approval.Mode);
+        });
+        Assert.Null(runtime.SubAgentTasks.GetConcurrency(parent.Header.Id).TurnStarted);
     }
 
     [Fact]
@@ -660,11 +776,8 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal("test/model", (string?)details["model"]);
     }
 
-    [Theory]
-    [InlineData("daemon", SubAgentTaskManager.MaxConcurrentRuns)]
-    [InlineData("parent session", SubAgentTaskManager.MaxConcurrentRunsPerParent)]
-    [InlineData("provider", SubAgentTaskManager.MaxConcurrentRunsPerProvider)]
-    public async Task Concurrency_ParallelStartsReserveBeforePreparation(string dimension, int limit)
+    [Fact]
+    public async Task Concurrency_ParallelStartsReserveBeforePreparation()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var records = new ExecutionRecordStore(new SeekClawDatabase(Path.Combine(_root, "limits.db")));
@@ -681,11 +794,9 @@ public sealed class SubAgentCollaborationTests : IDisposable
         var attempts = Enumerable.Range(0, contenders).Select(i => Task.Run(async () =>
         {
             await start.Task.WaitAsync(timeout.Token);
-            var parent = dimension == "parent session" ? "shared-session" : $"session-{i}";
-            var provider = dimension == "provider" ? (i % 2 == 0 ? "shared" : "SHARED") : $"provider-{i}";
             try
             {
-                await manager.StartAsync(parent, provider, async ct =>
+                await manager.StartAsync("shared-session", async ct =>
                 {
                     Decided();
                     await finishPreparation.Task.WaitAsync(ct);
@@ -705,13 +816,13 @@ public sealed class SubAgentCollaborationTests : IDisposable
         await everyoneDecided.Task.WaitAsync(timeout.Token);
         finishPreparation.SetResult();
         var results = await Task.WhenAll(attempts).WaitAsync(timeout.Token);
-        Assert.Equal(limit, results.Count(result => result is null));
-        Assert.All(results.OfType<string>(), reason => Assert.Contains(dimension, reason));
-        Assert.Equal(limit, records.List("subagent").Count);
+        Assert.Equal(3, results.Count(result => result is null));
+        Assert.All(results.OfType<string>(), reason => Assert.Contains("parent session", reason));
+        Assert.Equal(3, records.List("subagent").Count);
     }
 
     [Fact]
-    public async Task Concurrency_UsesValidatedProviderForSpawnAndSavedResume()
+    public async Task Concurrency_SameProviderDoesNotBlockOtherSessionsOrSavedResume()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var config = Config();
@@ -734,39 +845,31 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal("other/former", (string?)(await Finished(runtime, resumeParent.Header.Id, formerId))["model"]);
         formerTarget.SubAgentEnabled = false;
 
-        var active = new List<(string Parent, string Id)>();
-        for (var i = 0; i < SubAgentTaskManager.MaxUltraConcurrentRunsPerProvider; i++)
+        for (var i = 0; i < 9; i++)
         {
             var parent = runtime.Sessions.Create(runtime.Workspace);
-            var reasoning = i < SubAgentTaskManager.MaxConcurrentRunsPerProvider
-                ? ReasoningLevel.Auto : ReasoningLevel.Ultra;
-            var task = await runner.StartAsync(new("researcher", "Hold provider slot", i % 2 == 0 ? "TEST/ALTERNATIVE" : "test/model"),
+            var reasoning = i % 2 == 0 ? ReasoningLevel.Auto : ReasoningLevel.Ultra;
+            var task = await runner.StartAsync(new("researcher", "Hold one session slot", i % 2 == 0 ? "TEST/ALTERNATIVE" : "test/model"),
                 Context(runtime, parent, invokedModel: primary, reasoning: reasoning), timeout.Token);
-            active.Add((parent.Header.Id, task["id"]!.GetValue<string>()));
+            Assert.Equal("running", (string?)task["status"]);
         }
 
         var ultra = Context(runtime, resumeParent, invokedModel: primary, reasoning: ReasoningLevel.Ultra);
-        var rejectedSpawn = await Assert.ThrowsAsync<SubAgentBusyException>(() => runner.StartAsync(
-            new("researcher", "Ultra must fall back", "other/available"), ultra, timeout.Token));
-        Assert.Contains($"provider 'test' is busy ({SubAgentTaskManager.MaxUltraConcurrentRunsPerProvider} concurrent runs)", rejectedSpawn.Message);
-        var rejectedResume = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-            runner.SendAsync(formerId, "Use the saved route", resumeContext, timeout.Token));
-        Assert.Contains($"provider 'test' is busy ({SubAgentTaskManager.MaxConcurrentRunsPerProvider} concurrent runs)", rejectedResume.Message);
-        var unchanged = Assert.IsType<JsonObject>(Assert.Single(runtime.SubAgentTasks.List(resumeParent.Header.Id)));
-        Assert.Equal("other/former", (string?)unchanged["model"]);
-        Assert.Null(unchanged["runs"]);
-
+        var spawn = await runner.StartAsync(new("researcher", "Ultra must fall back", "other/available"), ultra, timeout.Token);
+        Assert.Equal("test/model", (string?)spawn["model"]);
+        var resumed = await runner.SendAsync(formerId, "Use the saved route", resumeContext, timeout.Token);
+        Assert.Equal("test/model", (string?)resumed["model"]);
+        Assert.Equal("other/former", (string?)Assert.Single(resumed["runs"]!.AsArray())!["model"]);
         var other = await runner.StartAsync(new("researcher", "Non-Ultra cross-provider route", "other/available"), resumeContext, timeout.Token);
         Assert.Equal("other/available", (string?)other["model"]);
-        foreach (var (parent, id) in active.Skip(SubAgentTaskManager.MaxConcurrentRunsPerProvider - 1))
-            await runtime.SubAgentTasks.CancelAsync(parent, id, timeout.Token);
-        var resumed = await runner.SendAsync(formerId, "Retry saved route", resumeContext, timeout.Token);
-        Assert.Equal("test/model", (string?)resumed["model"]);
+        var busy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
+            runner.StartAsync(new("researcher", "Fourth in same parent"), ultra, timeout.Token));
+        Assert.Contains("parent session is busy (3", busy.Message);
         blocked.SetResult();
     }
 
     [Fact]
-    public async Task Concurrency_AdmissionQuotaPreservesDownstreamProviderFailover()
+    public async Task Concurrency_BusyBackupProviderStillAllowsFailoverAndDirectRuns()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var config = Config();
@@ -775,28 +878,29 @@ public sealed class SubAgentCollaborationTests : IDisposable
         config.Config.Providers.Add(RoutingProvider("backup", new ModelConfig { Id = "model" }));
         config.Config.Routing.Fallback = ["backup/model"];
         var release = Signal();
-        var downstreamAtCapacity = Signal();
+        const int directRuns = 5;
+        var directStarted = Signal();
         var failedOver = Signal();
         var downstreamCalls = 0;
         var factory = new ScriptedFactory(async (_, request, ct) =>
         {
             if (request.Provider.Id == "test") throw new LlmException("Initial endpoint unavailable", 503);
             var count = Interlocked.Increment(ref downstreamCalls);
-            if (count == SubAgentTaskManager.MaxConcurrentRunsPerProvider) downstreamAtCapacity.SetResult();
-            if (count == SubAgentTaskManager.MaxConcurrentRunsPerProvider + 1) failedOver.SetResult();
+            if (count == directRuns) directStarted.SetResult();
+            if (count == directRuns + 1) failedOver.SetResult();
             await release.Task.WaitAsync(ct);
             return new LlmCompletion { Text = "Done", FinishReason = "stop" };
         });
         await using var runtime = Runtime(config, factory);
         var runner = runtime.SubAgentRunner;
         var primary = runtime.Models.Resolve("test/model");
-        for (var i = 0; i < SubAgentTaskManager.MaxConcurrentRunsPerProvider; i++)
+        for (var i = 0; i < directRuns; i++)
         {
             var directParent = runtime.Sessions.Create(runtime.Workspace);
             await runner.StartAsync(new("researcher", "Hold a direct backup slot", "backup/model"),
                 Context(runtime, directParent, invokedModel: primary), timeout.Token);
         }
-        await downstreamAtCapacity.Task.WaitAsync(timeout.Token);
+        await directStarted.Task.WaitAsync(timeout.Token);
 
         var parent = runtime.Sessions.Create(runtime.Workspace);
         var context = Context(runtime, parent, invokedModel: primary);
@@ -804,9 +908,8 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal("test/model", (string?)task["model"]);
         Assert.False((bool)task["pinnedModel"]!);
         await failedOver.Task.WaitAsync(timeout.Token);
-        var rejected = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-            runner.StartAsync(new("researcher", "Request a direct backup slot", "backup/model"), context, timeout.Token));
-        Assert.Contains("provider 'backup'", rejected.Message);
+        var direct = await runner.StartAsync(new("researcher", "Request a direct backup slot", "backup/model"), context, timeout.Token);
+        Assert.Equal("backup/model", (string?)direct["model"]);
 
         release.SetResult();
         var record = await Finished(runtime, parent.Header.Id, (string)task["id"]!);
@@ -835,7 +938,7 @@ public sealed class SubAgentCollaborationTests : IDisposable
         var runner = runtime.SubAgentRunner;
         var context = Context(runtime, parent);
         var first = await runner.StartAsync(new("researcher", "Original run"), context, timeout.Token);
-        for (var i = 1; i < SubAgentTaskManager.MaxConcurrentRunsPerParent; i++)
+        for (var i = 1; i < SubAgentTaskManager.DefaultConcurrentRunsPerParent; i++)
             await runner.StartAsync(new("researcher", "Hold parent slot"), context, timeout.Token);
 
         var nextTurn = Context(runtime, parent, owner: "different-turn-owner");
@@ -851,7 +954,7 @@ public sealed class SubAgentCollaborationTests : IDisposable
         }, nextTurn, timeout.Token);
         Assert.False(rejected.Success);
         Assert.Contains("parent session", rejected.Output);
-        Assert.Equal(SubAgentTaskManager.MaxConcurrentRunsPerParent, runtime.SubAgentTasks.List(parent.Header.Id).Count);
+        Assert.Equal(SubAgentTaskManager.DefaultConcurrentRunsPerParent, runtime.SubAgentTasks.List(parent.Header.Id).Count);
         Assert.Equal(childCountBefore, CountChildSessions(runtime));
         Assert.Empty(runtime.Worktrees.List());
         Assert.Equal(worktreesBefore, await WorktreeManager.GitAsync(_root, ["worktree", "list", "--porcelain"], timeout.Token));
@@ -878,7 +981,7 @@ public sealed class SubAgentCollaborationTests : IDisposable
         var parent = runtime.Sessions.Create(runtime.Workspace);
         var runner = runtime.SubAgentRunner;
         var context = Context(runtime, parent);
-        for (var i = 0; i <= SubAgentTaskManager.MaxConcurrentRunsPerParent; i++)
+        for (var i = 0; i <= SubAgentTaskManager.DefaultConcurrentRunsPerParent; i++)
             await Assert.ThrowsAsync<InvalidOperationException>(() => runner.StartAsync(
                 new("researcher", "Isolated startup outside a repository", Isolated: true), context, timeout.Token));
         Assert.Empty(runtime.SubAgentTasks.List(parent.Header.Id));
@@ -894,7 +997,7 @@ public sealed class SubAgentCollaborationTests : IDisposable
         var records = new ExecutionRecordStore(new SeekClawDatabase(Path.Combine(_root, "limits.db")));
         await using var manager = new SubAgentTaskManager(records);
         const string parent = "session";
-        const string provider = "provider";
+
         var release = Signal();
         SubAgentTaskManager.StartPlan Plan(string id) => new(new JsonObject { ["id"] = id }, async (_, ct) =>
         {
@@ -904,11 +1007,11 @@ public sealed class SubAgentCollaborationTests : IDisposable
 
         records.Put("subagent", "foreign", "other", new JsonObject { ["id"] = "foreign", ["parent"] = "other" });
         var invalid = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            manager.StartAsync(parent, provider, _ => Task.FromResult(Plan("foreign")), timeout.Token));
+            manager.StartAsync(parent, _ => Task.FromResult(Plan("foreign")), timeout.Token));
         Assert.Contains("another conversation", invalid.Message);
         using var cancelStartup = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         var enteredPreparation = Signal();
-        var pending = manager.StartAsync(parent, provider, async ct =>
+        var pending = manager.StartAsync(parent, async ct =>
         {
             enteredPreparation.SetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, ct);
@@ -919,10 +1022,10 @@ public sealed class SubAgentCollaborationTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
         Assert.Null(records.Get("subagent", "cancelled"));
 
-        for (var i = 0; i < SubAgentTaskManager.MaxConcurrentRunsPerParent; i++)
-            await manager.StartAsync(parent, provider, _ => Task.FromResult(Plan($"child-{i}")), timeout.Token);
-        await manager.StartAsync("other-session", provider, _ => Task.FromResult(Plan("last-provider-slot")), timeout.Token);
-        Assert.Equal(SubAgentTaskManager.MaxConcurrentRunsPerParent, manager.List(parent).Count);
+        for (var i = 0; i < SubAgentTaskManager.DefaultConcurrentRunsPerParent; i++)
+            await manager.StartAsync(parent, _ => Task.FromResult(Plan($"child-{i}")), timeout.Token);
+        await manager.StartAsync("other-session", _ => Task.FromResult(Plan("another-child")), timeout.Token);
+        Assert.Equal(SubAgentTaskManager.DefaultConcurrentRunsPerParent, manager.List(parent).Count);
         release.SetResult();
     }
 

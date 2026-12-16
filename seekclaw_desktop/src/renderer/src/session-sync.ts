@@ -4,7 +4,12 @@ import type { ProjectItem, ThreadItem } from './types'
 import { applySessionTitle } from './session-title'
 import { readContextUsage, readTurnUsage } from './context-window'
 import { attachSubAgentHistory } from './subagent-history'
+import { createHistoryDetails, readHistoryToolDiff } from './history-details'
+import { isInternalUserMessage } from './internal-messages'
+import type { ChatMessage } from './types'
+export { loadMessageHistoryImages } from './history-details'
 import {
+  historyMessageKey,
   hydrateMessages,
   normalizeReasoningLevel,
   sessionScope,
@@ -18,9 +23,20 @@ export interface SessionSyncContext {
   threads: Ref<ThreadItem[]>
 }
 
+let modeRevision = 0
+const modeRevisions = new WeakMap<ThreadItem, number>()
+
+// A slow list or history read must not undo a more recent permission change.
+export function applySessionMode(thread: ThreadItem, mode: string | null | undefined, revision = ++modeRevision): void {
+  if ((modeRevisions.get(thread) ?? 0) > revision) return
+  modeRevisions.set(thread, revision)
+  thread.approvalMode = mode ?? undefined
+}
+
 export async function refreshProjectSessions(context: SessionSyncContext, project: ProjectItem): Promise<void> {
   const { daemonState, threads } = context
   if (!daemonState.value.connected) return
+  const revision = ++modeRevision
   project.loaded = false
   try {
     const response = await window.seekclaw.daemon.request('session.list', {
@@ -45,6 +61,7 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
         existing.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
         existing.modelRef = saved.modelRef ?? undefined
         existing.networkEnabled = saved.networkEnabled ?? true
+        if ('approvalMode' in saved) applySessionMode(existing, saved.approvalMode, revision)
       } else {
         const thread: ThreadItem = {
           id: `${project.id}:session:${saved.id}`,
@@ -58,6 +75,7 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
           hasStarted: saved.hasStarted,
           reasoningLevel: normalizeReasoningLevel(saved.reasoningLevel),
           networkEnabled: saved.networkEnabled ?? true,
+          approvalMode: saved.approvalMode ?? undefined,
           archived: Boolean(saved.archived)
         }
         applySessionTitle(thread, saved.titleSource ? saved : { ...saved, title: saved.title || fallbackTitle })
@@ -72,6 +90,7 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
 export async function refreshGlobalSessions(context: SessionSyncContext): Promise<void> {
   const { daemonState, threads } = context
   if (!daemonState.value.connected) return
+  const revision = ++modeRevision
   const response = await window.seekclaw.daemon.request('session.list', {
     global: true,
     includeArchived: true
@@ -93,6 +112,7 @@ export async function refreshGlobalSessions(context: SessionSyncContext): Promis
       existing.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
       existing.modelRef = saved.modelRef ?? undefined
       existing.networkEnabled = saved.networkEnabled ?? true
+      if ('approvalMode' in saved) applySessionMode(existing, saved.approvalMode, revision)
     } else {
       const thread: ThreadItem = {
         id: `global:session:${saved.id}`,
@@ -105,6 +125,7 @@ export async function refreshGlobalSessions(context: SessionSyncContext): Promis
         hasStarted: saved.hasStarted,
         reasoningLevel: normalizeReasoningLevel(saved.reasoningLevel),
         networkEnabled: saved.networkEnabled ?? true,
+        approvalMode: saved.approvalMode ?? undefined,
         archived: Boolean(saved.archived)
       }
       applySessionTitle(thread, saved.titleSource ? saved : { ...saved, title: saved.title || fallbackTitle })
@@ -123,18 +144,60 @@ export async function refreshAllProjectSessions(
   ])
 }
 
-export type RuntimeSessionWithUsage = RuntimeSession & { contextUsage?: unknown; turnUsage?: unknown }
+interface HistoryPage {
+  version: string
+  before: string | null
+  after: string
+  moreAfter: boolean
+  reset: boolean
+  earlierTurns?: Array<{ historyMessageId: string; text: string; timestamp: number; hasImages?: boolean; hasFiles?: boolean }>
+}
+
+export type RuntimeSessionWithUsage = RuntimeSession & {
+  contextUsage?: unknown
+  turnUsage?: unknown
+  history?: HistoryPage
+}
+
+interface ThreadHistory {
+  sessionId: string
+  scopeKey: string
+  session: RuntimeSessionWithUsage
+  page: HistoryPage
+  details: ReturnType<typeof createHistoryDetails>
+}
 
 const sessionReloads = new WeakMap<ThreadItem, object>()
+const threadHistory = new WeakMap<ThreadItem, ThreadHistory>()
+const truncatedHistory = new WeakMap<ThreadItem, { sessionId: string; keepCount: number }>()
+const historyPageSize = 64
+
+function clearThreadHistory(thread: ThreadItem): void {
+  threadHistory.get(thread)?.details.invalidate()
+  threadHistory.delete(thread)
+  thread.historyHasOlder = false
+  thread.earlierTurns = undefined
+}
+
+export function invalidateThreadHistory(thread: ThreadItem, keepCount?: number): void {
+  sessionReloads.delete(thread)
+  clearThreadHistory(thread)
+  if (thread.sessionId && keepCount !== undefined) {
+    truncatedHistory.set(thread, { sessionId: thread.sessionId, keepCount })
+  } else {
+    truncatedHistory.delete(thread)
+  }
+}
 
 export function beginThreadSessionReload(
   thread: ThreadItem, scope?: Record<string, unknown>
-): (saved?: RuntimeSessionWithUsage) => boolean {
+): (saved?: RuntimeSessionWithUsage, history?: ThreadHistory) => boolean {
   const reload = {}
   sessionReloads.set(thread, reload)
-  const { sessionId, modelRef, reasoningLevel, stats, contextUsage, turnUsage } = thread
+  const { sessionId, modelRef, reasoningLevel, stats, contextUsage, turnUsage, approvalMode } = thread
+  const revision = ++modeRevision
   const tail = thread.messages.at(-1)?.id
-  return (saved) => {
+  return (saved, history) => {
     // Neither reloads started before this one nor responses for a superseded
     // model/session or in-flight turn may overwrite newer renderer state.
     if (sessionReloads.get(thread) !== reload || thread.running || thread.sessionId !== sessionId
@@ -158,7 +221,31 @@ export function beginThreadSessionReload(
       const metrics = readTurnUsage(saved.turnUsage)
       thread.turnUsage = metrics ? { metrics } : undefined
     } else if (!retainedUsageStillCurrent) thread.turnUsage = undefined
-    thread.messages = hydrateMessages(saved, thread.messages)
+    if (history) {
+      const previous = threadHistory.get(thread)
+      if (previous?.details !== history.details) clearThreadHistory(thread)
+      threadHistory.set(thread, history)
+      thread.historyHasOlder = Boolean(history.page.before)
+      if (!history.page.before) {
+        thread.earlierTurns = undefined
+      } else if (history.page.earlierTurns) {
+        thread.earlierTurns = history.page.earlierTurns
+          .filter(row => !isInternalUserMessage({ role: 'user', content: row.text }))
+          .map(row => ({
+            id: historyMessageKey(saved.id, row.historyMessageId),
+            userText: row.text.trim() || (row.hasImages ? '[图片]' : row.hasFiles ? '[文件]' : '新消息'),
+            timestamp: row.timestamp
+          }))
+      } else if (thread.earlierTurns?.length && previous?.page.before !== history.page.before) {
+        const loaded = new Set(saved.messages.flatMap(row => row.role === 'user' && row.historyMessageId
+          ? [historyMessageKey(saved.id, row.historyMessageId)] : []))
+        thread.earlierTurns = thread.earlierTurns.filter(turn => !loaded.has(turn.id))
+      }
+    } else {
+      clearThreadHistory(thread)
+    }
+    truncatedHistory.delete(thread)
+    thread.messages = hydrateMessages(saved, thread.messages, history?.details.factory)
     thread.sessionLoaded = true
     thread.executionWorkspace = saved.executionWorkspace
     thread.worktree = saved.worktree
@@ -168,10 +255,145 @@ export function beginThreadSessionReload(
     thread.reasoningLevel = normalizeReasoningLevel(saved.reasoningLevel)
     thread.modelRef = nextModel
     thread.networkEnabled = saved.networkEnabled ?? true
+    if ('approvalMode' in saved && thread.approvalMode === approvalMode)
+      applySessionMode(thread, saved.approvalMode, revision)
     thread.stats = nextStats
     if (scope) attachSubAgentHistory(thread, saved, scope, (method, params) => window.seekclaw.daemon.request(method, params))
     return true
   }
+}
+
+async function requestHistory(sessionId: string, scope: Record<string, unknown>, params: {
+  before?: string; after?: string; version?: string; includeTimeline?: boolean
+}): Promise<RuntimeSessionWithUsage> {
+  const response = await window.seekclaw.daemon.request('session.get', {
+    ...scope, id: sessionId, history: { limit: historyPageSize, ...params }
+  })
+  const saved = JSON.parse(response.data) as RuntimeSessionWithUsage
+  if (saved.id !== sessionId) throw new Error('返回的记录与会话不匹配。')
+  return saved
+}
+
+export async function syncThreadSession(
+  thread: ThreadItem, scope: Record<string, unknown>, options: { reset?: boolean } = {}
+): Promise<boolean> {
+  const sessionId = thread.sessionId
+  if (!sessionId || thread.running) return false
+  const scopeKey = JSON.stringify(scope)
+  const previous = threadHistory.get(thread)
+  if (options.reset || (previous && (previous.sessionId !== sessionId || previous.scopeKey !== scopeKey)))
+    invalidateThreadHistory(thread)
+  const cached = threadHistory.get(thread)
+  const apply = beginThreadSessionReload(thread, scope)
+  let saved = await requestHistory(sessionId, scope, {
+    includeTimeline: true, ...(cached && { after: cached.page.after, version: cached.page.version })
+  })
+  if (!saved.history) return apply(saved)
+
+  let reuse = cached && !saved.history.reset ? cached : undefined
+  let before = reuse ? reuse.page.before : saved.history.before
+  let messages = [...(reuse?.session.messages ?? []), ...saved.messages]
+  while (saved.history?.moreAfter) {
+    saved = await requestHistory(sessionId, scope, { after: saved.history.after, version: saved.history.version, includeTimeline: true })
+    if (!saved.history) return apply(saved)
+    if (saved.history.reset) {
+      reuse = undefined
+      before = saved.history.before
+      messages = []
+    }
+    messages.push(...saved.messages)
+  }
+  const page = { ...saved.history!, before }
+  saved = { ...saved, messages }
+  return apply(saved, { sessionId, scopeKey, session: saved, page, details: reuse?.details ?? createHistoryDetails(sessionId, scope) })
+}
+
+export async function loadOlderThreadHistory(
+  thread: ThreadItem, scope: Record<string, unknown>, beforePrepend?: () => void
+): Promise<boolean> {
+  const cached = threadHistory.get(thread)
+  if (!cached?.page.before || cached.sessionId !== thread.sessionId
+    || cached.scopeKey !== JSON.stringify(scope) || thread.running) return false
+  const apply = beginThreadSessionReload(thread, scope)
+  const saved = await requestHistory(cached.sessionId, scope, {
+    before: cached.page.before, version: cached.page.version, includeTimeline: true
+  })
+  if (!saved.history) return apply(saved)
+  if (saved.history.reset) {
+    return apply(saved, {
+      sessionId: cached.sessionId, scopeKey: cached.scopeKey, session: saved, page: saved.history,
+      details: createHistoryDetails(cached.sessionId, scope)
+    })
+  }
+  if (saved.history.before === cached.page.before) throw new Error('会话历史游标未更新。')
+  // Older pages may arrive after an external append. Keep our existing end
+  // cursor until synchronization has read every intervening message.
+  const page = { ...cached.page, before: saved.history.before, earlierTurns: undefined }
+  const session = { ...cached.session, approvalMode: saved.approvalMode ?? thread.approvalMode,
+    messages: [...saved.messages, ...cached.session.messages] }
+  beforePrepend?.()
+  return apply(session, { ...cached, session, page })
+}
+
+export async function readAllThreadHistory(thread: ThreadItem, scope: Record<string, unknown>): Promise<ChatMessage[]> {
+  const sessionId = thread.sessionId
+  if (!sessionId) return thread.messages
+  const cache = thread.running ? threadHistory.get(thread) : undefined
+  const cached = cache?.sessionId === sessionId && cache.scopeKey === JSON.stringify(scope) ? cache : undefined
+  const truncated = thread.running ? truncatedHistory.get(thread) : undefined
+  const keepCount = truncated?.sessionId === sessionId ? truncated.keepCount : undefined
+  const lastStored = thread.running ? thread.messages.findLastIndex(message => message.transcriptIndex !== undefined) : -1
+  const boundary = thread.messages[lastStored]
+  const live = thread.running ? thread.messages.slice(lastStored + 1).map(message => ({ ...message })) : []
+  if (keepCount === 0 || (keepCount === undefined && !cached && !boundary && live.length)) return live
+
+  // The daemon may already have saved part of the active turn. Complete the
+  // snapshot from before it, then append the renderer's copy of that turn.
+  let saved = cached?.session ?? await requestHistory(sessionId, scope, {})
+  const anchor = cached?.page ?? saved.history
+  let before = anchor?.before
+  const pages = [saved.messages]
+  while (before && anchor) {
+    const page = await requestHistory(sessionId, scope, { before, version: anchor.version })
+    if (page.history?.reset) throw new Error('复制时会话历史有更新，请重试。')
+    if (!page.history) {
+      saved = page
+      pages.splice(0, pages.length, page.messages)
+      break
+    }
+    pages.push(page.messages)
+    before = page.history.before
+  }
+  if (thread.sessionId !== sessionId || (cached && threadHistory.get(thread)?.details !== cached.details)
+    || (truncated && truncatedHistory.get(thread) !== truncated && truncatedHistory.has(thread)))
+    throw new Error('复制时会话历史有更新，请重试。')
+  let messages = pages.reverse().flat()
+  if (keepCount !== undefined) {
+    messages = messages.filter((item, index) => (item.transcriptIndex ?? index) < keepCount)
+  } else if (live.length && boundary && (!cached || !saved.history)) {
+    // A reload may still be pending after truncation. Use the last known row
+    // and its following tool results as the end of the saved prefix.
+    const index = messages.findIndex((item, position) => (item.transcriptIndex ?? position) === boundary.transcriptIndex)
+    if (index < 0 || (boundary.historyMessageId && messages[index]?.historyMessageId !== boundary.historyMessageId))
+      throw new Error('复制时会话历史有更新，请重试。')
+    let end = index + 1
+    while (messages[end]?.role === 'tool') end++
+    messages = messages.slice(0, end)
+  }
+  return [...hydrateMessages({ ...saved, messages }, [], cached?.details.factory), ...live]
+}
+
+export async function loadThreadHistoryDiffs(thread: ThreadItem, message: ChatMessage): Promise<Array<{ filePath: string; diff: string }>> {
+  const start = thread.messages.findIndex((item) => item.id === message.id)
+  if (start < 0) return []
+  const tools = thread.messages.slice(start + 1).flatMap((item) => item.tools ?? [])
+  const patches: Array<{ filePath: string; diff: string }> = []
+  for (const tool of tools) {
+    if (!tool.filePath) continue
+    const diff = await readHistoryToolDiff(tool)
+    if (diff) patches.push({ filePath: tool.filePath, diff })
+  }
+  return patches
 }
 
 export async function reloadThreadSession(
@@ -180,17 +402,7 @@ export async function reloadThreadSession(
   project?: ProjectItem
 ): Promise<void> {
   if (!thread.sessionId || thread.running || !context.daemonState.value.connected) return
-  const scope = sessionScope(thread, project)
-  const apply = beginThreadSessionReload(thread, scope)
   try {
-    const response = await window.seekclaw.daemon.request('session.get', {
-      id: thread.sessionId,
-      ...scope
-    })
-    // 让出事件循环，避免后台同步任务卡顿前台动画与交互
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    apply(JSON.parse(response.data) as RuntimeSessionWithUsage)
-  } catch {
-    apply()
-  }
+    await syncThreadSession(thread, sessionScope(thread, project))
+  } catch { /* An unsuccessful background refresh leaves the last loaded page visible. */ }
 }

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -12,6 +13,10 @@ namespace SeekClaw.Runtime.Providers;
 public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmClient
 {
     private const string ReplayPrefix = "openai-responses:";
+    private const string TurnReplayPrefix = ReplayPrefix + "turn:";
+
+    internal static bool IsTurnReplay(string? signature) =>
+        signature?.StartsWith(TurnReplayPrefix, StringComparison.Ordinal) == true;
 
     public string Kind => "openai-responses";
 
@@ -21,9 +26,10 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         var provider = request.Provider;
         var endpoint = OpenCodeRouting.ResolveEndpoint(provider, request.Model);
         var http = request.SingleSend ? httpFactory.GetSingleSendClient(provider) : httpFactory.GetClient(provider);
+        var body = BuildBody(request, out var persistentTurn, out var renewed);
         using var message = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
-            Content = new StringContent(BuildBody(request).ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
         };
         if (provider.ResolveApiKey() is { } key && !string.IsNullOrWhiteSpace(key))
             message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key.Trim());
@@ -70,7 +76,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
             if (!response.IsSuccessStatusCode)
                 throw OpenCodeRouting.CreateError(provider, statusCode, await ReadBodyAsync().ConfigureAwait(false), retryAfter);
 
-            var state = new Accumulator(request, endpoint);
+            var state = new Accumulator(request, endpoint, persistentTurn, renewed);
             var mediaType = response.Content.Headers.ContentType?.MediaType;
             if (LlmApiErrors.IsJson(mediaType) || (!request.StreamResponse
                 && !string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase)))
@@ -129,11 +135,50 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         }
     }
 
-    internal static JsonObject BuildBody(LlmRequest request)
+    internal static JsonObject BuildBody(LlmRequest request) => BuildBody(request, out _, out _);
+
+    // Compatible gateways may serve the same model ID without the hosted clock or timing items.
+    internal static bool UsesPersistentReasoning(LlmRequest request) =>
+        request is { ReasoningLevel: ReasoningLevel.Ultra, UltraClock: not null, Purpose: null }
+        && ModelCapabilityResolver.SupportsPersistentReasoning(request.Model)
+        && OpenCodeRouting.ResolveEndpoint(request.Provider, request.Model) == "https://api.openai.com/v1/responses"
+        && ReasoningLevelAdapter.OpenAiEffort(request) is not (null or "none");
+
+    internal static bool IsPersistentRejection(LlmRequest request, LlmException failure)
+    {
+        if (failure.StatusCode is not (400 or 422) || !UsesPersistentReasoning(request)) return false;
+        var detail = $"{failure.ErrorParameter} {failure.Message}";
+        if (!detail.Contains("reasoning.experimental", StringComparison.OrdinalIgnoreCase)
+            && !detail.Contains("persistent", StringComparison.OrdinalIgnoreCase)
+            && !detail.Contains("configuration_update", StringComparison.OrdinalIgnoreCase)
+            && !detail.Contains("clock", StringComparison.OrdinalIgnoreCase)) return false;
+        return failure.ErrorCode is "unsupported_parameter" or "unknown_parameter" or "unsupported_value"
+            || detail.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("does not support", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("not available", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("not enabled", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("unknown", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("unrecognized", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static JsonObject PersistentReasoning() => new()
+    {
+        ["experimental"] = new JsonObject { ["persistent"] = new JsonObject { ["deadline"] = "24h" } },
+    };
+
+    private static JsonObject Renewal() => new()
+    {
+        ["type"] = "configuration_update", ["reasoning"] = PersistentReasoning(),
+    };
+
+    private static JsonObject BuildBody(LlmRequest request, out string? persistentTurn, out bool renewed)
     {
         var provider = request.Provider;
         var model = request.Model;
         var modelId = OpenCodeRouting.ModelId(provider, model);
+        persistentTurn = UsesPersistentReasoning(request) ? request.UltraClock?.TurnId : null;
+        renewed = false;
         var input = new JsonArray();
         foreach (var message in request.Messages)
         {
@@ -148,8 +193,12 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
                     break;
                 case ChatRole.Assistant:
                     var interrupted = message.FinishReason is "error" or "cancelled";
-                    if (!interrupted && ReadReplay(request, message.ThinkingSignature) is { } reasoning)
-                        foreach (var item in reasoning) input.Add(item?.DeepClone());
+                    if (!interrupted && ReadReplay(request, message.ThinkingSignature, persistentTurn) is { } items)
+                    {
+                        foreach (var item in items) input.Add(item?.DeepClone());
+                        // A persistent replay already contains the original messages and function calls in order.
+                        if (IsTurnReplay(message.ThinkingSignature)) break;
+                    }
                     var text = message.AssistantHistoryText();
                     if (text.Length > 0)
                         input.Add((JsonNode)Message("assistant", JsonValue.Create(text)!));
@@ -186,7 +235,19 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
             body["max_output_tokens"] = maxTokens;
 
         var effort = ReasoningLevelAdapter.OpenAiEffort(request);
-        if (effort is not null)
+        if (persistentTurn is not null && request.UltraClock is { } clock)
+        {
+            body["reasoning"] = PersistentReasoning();
+            var lastDeadline = input.LastOrDefault(item => Text(item?["type"]) is "reasoning_deadline" or "configuration_update");
+            if (clock.Renew
+                || (DateTimeOffset.TryParse(Text(lastDeadline?["deadline"]), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out var cutoff) && cutoff - clock.Now <= TimeSpan.FromHours(12)))
+            {
+                input.Add((JsonNode)Renewal());
+                renewed = true;
+            }
+        }
+        else if (effort is not null)
         {
             var reasoning = new JsonObject { ["effort"] = effort };
             if (effort != "none") reasoning["summary"] = "auto";
@@ -199,10 +260,11 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
             && ModelCapabilityResolver.AllowsOpenAiTemperature(model, effort))
             body["temperature"] = temperature;
 
-        if (model.Capabilities.ToolCalling && request.Tools.Count > 0)
+        if (persistentTurn is not null || (model.Capabilities.ToolCalling && request.Tools.Count > 0))
         {
             var tools = new JsonArray();
-            foreach (var tool in request.Tools)
+            if (persistentTurn is not null) tools.Add((JsonNode)new JsonObject { ["type"] = "clock" });
+            foreach (var tool in model.Capabilities.ToolCalling ? request.Tools : [])
                 tools.Add((JsonNode)new JsonObject
                 {
                     ["type"] = "function", ["name"] = tool.Name, ["description"] = tool.Description,
@@ -230,12 +292,23 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         return parts;
     }
 
-    private static JsonArray? ReadReplay(LlmRequest request, string? signature)
+    internal static bool MatchesTurn(LlmRequest request, string? signature) =>
+        IsTurnReplay(signature) && UsesPersistentReasoning(request)
+        && signature!.StartsWith(TurnReplayPrefix + request.UltraClock!.Value.TurnId + ":", StringComparison.Ordinal);
+
+    private static JsonArray? ReadReplay(LlmRequest request, string? signature, string? persistentTurn)
     {
         if (signature?.StartsWith(ReplayPrefix, StringComparison.Ordinal) != true) return null;
+        var prefix = ReplayPrefix;
+        if (IsTurnReplay(signature))
+        {
+            if (persistentTurn is null) return null;
+            prefix = TurnReplayPrefix + persistentTurn + ":";
+            if (!signature.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        }
         try
         {
-            if (JsonNode.Parse(signature[ReplayPrefix.Length..]) is JsonObject replay
+            if (JsonNode.Parse(signature[prefix.Length..]) is JsonObject replay
                 && Text(replay["provider"]) == request.Provider.Id
                 && Text(replay["model"]) == OpenCodeRouting.ModelId(request.Provider, request.Model)
                 && Text(replay["endpoint"]) == EndpointKey(OpenCodeRouting.ResolveEndpoint(request.Provider, request.Model)))
@@ -248,7 +321,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
     private static string EndpointKey(string endpoint) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
 
     private static JsonObject ParsePayload(string data, LlmRequest request, string? eventName, int statusCode,
-        TimeSpan? retryAfter)
+        LlmRetryTiming retryAfter)
     {
         try
         {
@@ -264,7 +337,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
     }
 
     private static LlmException ResponseError(LlmRequest request, JsonObject? payload, int statusCode,
-        bool retryable, TimeSpan? retryAfter, string? fallback = null)
+        bool retryable, LlmRetryTiming retryAfter, string? fallback = null)
     {
         var provider = request.Provider;
         var prefix = $"{provider.Id} Responses error";
@@ -282,7 +355,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
     private static string? Text(JsonNode? value) => value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : null;
     private static long? Count(JsonNode? value) => value is JsonValue scalar && scalar.TryGetValue<long>(out var count) ? count : null;
 
-    private sealed class Accumulator(LlmRequest request, string endpoint)
+    private sealed class Accumulator(LlmRequest request, string endpoint, string? persistentTurn, bool renewed)
     {
         private readonly SortedDictionary<int, OutputItem> _items = new();
         private readonly Dictionary<string, OutputItem> _itemsById = new(StringComparer.Ordinal);
@@ -292,7 +365,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         public bool IsTerminal { get; private set; }
 
         public IEnumerable<LlmStreamEvent> Consume(JsonObject payload, string? eventName, int statusCode,
-            TimeSpan? retryAfter, bool buffered = false)
+            LlmRetryTiming retryAfter, bool buffered = false)
         {
             var type = buffered ? null : Text(payload["type"]) ?? eventName;
             var response = buffered ? payload : payload["response"] as JsonObject;
@@ -327,6 +400,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
                     {
                         "max_output_tokens" => "length",
                         "content_filter" => "content_filter",
+                        "reasoning_deadline_exceeded" when persistentTurn is not null => "reasoning_deadline_exceeded",
                         _ => "incomplete",
                     },
                 };
@@ -395,6 +469,11 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
 
         private IEnumerable<LlmStreamEvent> ApplyItem(OutputItem slot, JsonObject item, bool final = true)
         {
+            if (persistentTurn is not null)
+            {
+                if (final) slot.PersistentItem = item;
+                slot.Phase ??= Text(item["phase"]);
+            }
             switch (Text(item["type"]))
             {
                 case "function_call":
@@ -418,7 +497,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
                                 yield return evt;
                         }
                     }
-                    if (final && Text(item["type"]) == "reasoning" && Text(item["id"]) is { Length: > 0 } id
+                    if (persistentTurn is null && final && Text(item["type"]) == "reasoning" && Text(item["id"]) is { Length: > 0 } id
                         && Text(item["encrypted_content"]) is { Length: > 0 } encrypted)
                         slot.Reasoning = new JsonObject
                         {
@@ -467,19 +546,22 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         {
             var calls = new List<ToolCallRequest>();
             var replay = new JsonArray();
-            if (finish == "stop")
+            var persistentReplay = persistentTurn is not null && finish is "stop" or "reasoning_deadline_exceeded" or "length";
+            if (persistentReplay && renewed) replay.Add((JsonNode)Renewal());
+            var callIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var slot in _items.Values)
             {
-                var callIds = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var slot in _items.Values)
+                if (slot.IsFunctionCall)
                 {
-                    if (slot.Reasoning is not null) replay.Add((JsonNode)slot.Reasoning);
-                    if (!slot.IsFunctionCall) continue;
+                    if (finish != "stop") continue;
                     if (!slot.Announced || slot.Arguments.Length == 0 || slot.Status is "incomplete" or "in_progress")
                         throw new LlmException($"{ProviderId} Responses returned an unfinished function call in a completed response.", retryable: true);
                     if (!callIds.Add(slot.CallId!))
                         throw new LlmException($"{ProviderId} Responses returned a duplicate function call ID.", retryable: true);
                     calls.Add(new ToolCallRequest(slot.CallId!, slot.Name!, slot.Arguments.ToString()));
                 }
+                if (persistentReplay && slot.ReplayItem() is { } item) replay.Add(item);
+                else if (finish == "stop" && slot.Reasoning is not null) replay.Add((JsonNode)slot.Reasoning);
             }
 
             var reported = new ReportedTokenUsage(
@@ -487,15 +569,17 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
                 OutputTokens: Count(usage?["output_tokens"]),
                 CachedInputTokens: Count((usage?["input_tokens_details"] as JsonObject)?["cached_tokens"]),
                 ReasoningTokens: Count((usage?["output_tokens_details"] as JsonObject)?["reasoning_tokens"]));
+            var envelope = new JsonObject
+            {
+                ["provider"] = ProviderId, ["model"] = OpenCodeRouting.ModelId(request.Provider, request.Model),
+                ["endpoint"] = EndpointKey(endpoint), ["items"] = replay,
+            };
+            var prefix = persistentTurn is null ? ReplayPrefix : TurnReplayPrefix + persistentTurn + ":";
             return new LlmCompletion
             {
                 Text = _text.ToString(),
                 Thinking = _thinking.ToString(),
-                ThinkingSignature = replay.Count == 0 ? null : ReplayPrefix + new JsonObject
-                {
-                    ["provider"] = ProviderId, ["model"] = OpenCodeRouting.ModelId(request.Provider, request.Model),
-                    ["endpoint"] = EndpointKey(endpoint), ["items"] = replay,
-                }.ToJsonString(),
+                ThinkingSignature = replay.Count == 0 ? null : prefix + envelope.ToJsonString(),
                 ToolCalls = calls,
                 FinishReason = calls.Count > 0 ? "tool_calls" : finish,
                 Usage = new TokenUsage(reported.TotalInputTokens ?? 0, reported.OutputTokens ?? 0)
@@ -515,7 +599,29 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         public string? Name { get; set; }
         public bool Announced { get; set; }
         public JsonObject? Reasoning { get; set; }
+        public JsonObject? PersistentItem { get; set; }
+        public string? Phase { get; set; }
         public StringBuilder Arguments { get; } = new();
         public Dictionary<(string Kind, long Index), StringBuilder> Parts { get; } = new();
+
+        public JsonNode? ReplayItem()
+        {
+            // A terminal frame can omit the output snapshot after streaming individual parts.
+            if (IsFunctionCall)
+            {
+                var call = PersistentItem?.DeepClone() ?? new JsonObject { ["type"] = "function_call" };
+                call["call_id"] = CallId;
+                call["name"] = Name;
+                call["arguments"] = Arguments.ToString();
+                return call;
+            }
+            if (PersistentItem is not null) return PersistentItem.DeepClone();
+            var text = string.Concat(Parts.Where(part => part.Key.Kind is "output_text" or "refusal")
+                .OrderBy(part => part.Key.Index).Select(part => part.Value.ToString()));
+            if (text.Length == 0) return null;
+            var message = Message("assistant", JsonValue.Create(text)!);
+            if (Phase is not null) message["phase"] = Phase;
+            return message;
+        }
     }
 }

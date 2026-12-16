@@ -1104,21 +1104,36 @@ internal sealed partial class DaemonAdminApi(
 
     public string GetSession(JsonObject parameters)
     {
+        if (parameters["history"] is { } history)
+            return GetSessionHistory(parameters, history);
+
         var (workspace, session) = LoadSession(parameters);
-        var id = session.Header.Id;
         var messages = new JsonArray();
         foreach (var message in session.Messages)
-        {
+            messages.Add((JsonNode)SerializeSessionMessage(message, session.Header.CreatedAt));
+        return SessionResponse(workspace, session, messages, session.Header.ModelRef ??
+            session.Messages.LastOrDefault(message =>
+                message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.ModelRef))?.ModelRef).ToJsonString();
+    }
+
+    private static JsonObject SerializeSessionMessage(ChatMessage message, DateTimeOffset createdAt,
+        string? reference = null, int transcriptIndex = 0)
+    {
+            var deferred = reference is not null;
             var images = new JsonArray();
             foreach (var image in message.Images ?? [])
-                images.Add((JsonNode)new JsonObject
+            {
+                var attachment = new JsonObject
                 {
                     ["id"] = image.Id,
                     ["name"] = image.Name,
                     ["mediaType"] = image.MediaType,
-                    ["data"] = image.Data,
+                    ["data"] = deferred ? "" : image.Data,
                     ["sizeBytes"] = image.SizeBytes,
-                });
+                };
+                if (deferred) attachment["historyImageIndex"] = images.Count;
+                images.Add((JsonNode)attachment);
+            }
             var viewedImages = new JsonArray();
             foreach (var image in message.ViewedImages ?? [])
                 viewedImages.Add((JsonNode)new JsonObject
@@ -1129,19 +1144,39 @@ internal sealed partial class DaemonAdminApi(
             var toolCalls = new JsonArray();
             foreach (var call in message.ToolCalls ?? [])
             {
-                toolCalls.Add((JsonNode)new JsonObject
+                var lazyInput = deferred && call.ArgumentsJson.Length > ToolHistoryInlineChars;
+                string detail;
+                if (lazyInput && (call.Name.Equals("subagent", StringComparison.OrdinalIgnoreCase)
+                    || call.Name.Equals("invoke_subagent", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var summary = new JsonObject();
+                    var (arguments, _) = Tools.ToolArguments.Parse(call.ArgumentsJson);
+                    foreach (var key in new[] { "action", "id", "role", "name", "model" })
+                        if (arguments?[key] is JsonValue value && value.TryGetValue<string>(out var text))
+                            summary[key] = text;
+                    detail = summary.ToJsonString();
+                }
+                else
+                {
+                    detail = SeekClaw.Runtime.Agents.Agent.SummarizeArguments(call.ArgumentsJson);
+                }
+                var tool = new JsonObject
                 {
                     ["id"] = call.Id,
                     ["name"] = call.Name,
-                    ["detail"] = SeekClaw.Runtime.Agents.Agent.SummarizeArguments(call.ArgumentsJson),
-                    ["input"] = call.ArgumentsJson,
-                });
+                    ["detail"] = detail,
+                    ["input"] = lazyInput ? null : call.ArgumentsJson,
+                };
+                if (lazyInput) tool["historyInputIndex"] = toolCalls.Count;
+                toolCalls.Add((JsonNode)tool);
             }
+            var lazyResult = deferred && message.Role == ChatRole.Tool && HasDeferredToolResult(message);
+            var lazyDiff = deferred && message.Role == ChatRole.Tool && message.ToolDiff?.Length > ToolHistoryInlineChars;
             var payload = new JsonObject
             {
                 ["role"] = message.Role.ToString().ToLowerInvariant(),
-                ["text"] = message.Text,
-                ["timestamp"] = (message.Timestamp ?? session.Header.CreatedAt).ToUnixTimeMilliseconds(),
+                ["text"] = lazyResult ? Sessions.DesktopHistoryPage.Excerpt(message.Text) : message.Text,
+                ["timestamp"] = (message.Timestamp ?? createdAt).ToUnixTimeMilliseconds(),
                 ["images"] = images,
                 ["thinking"] = message.Thinking,
                 ["modelRef"] = message.ModelRef,
@@ -1152,19 +1187,37 @@ internal sealed partial class DaemonAdminApi(
                 ["toolCallId"] = message.ToolCallId,
                 ["toolName"] = message.ToolName,
                 ["toolSuccess"] = message.ToolSuccess,
-                ["toolDiff"] = message.ToolDiff,
+                ["toolDiff"] = lazyDiff ? null : message.ToolDiff,
                 ["toolFilePath"] = message.ToolFilePath,
-                ["toolContent"] = message.ToolContent?.DeepClone(),
-                ["toolStructuredContent"] = message.ToolStructuredContent?.DeepClone(),
-                ["toolMetadata"] = message.ToolMetadata?.DeepClone(),
+                ["toolContent"] = lazyResult ? null : message.ToolContent?.DeepClone(),
+                ["toolStructuredContent"] = lazyResult ? null : message.ToolStructuredContent?.DeepClone(),
+                ["toolMetadata"] = lazyResult ? null : message.ToolMetadata?.DeepClone(),
                 ["toolWidgets"] = message.ToolWidgets is null ? null : JsonSerializer.SerializeToNode(message.ToolWidgets,
                     SeekClawJsonContext.Compact.IReadOnlyListConversationWidget),
             };
             if (message.ContextCompacted) payload["contextCompacted"] = true;
             if (message.ToolBatchId is { } batchId) payload["toolBatchId"] = batchId;
             if (message.SubAgentRunId is { } runId) payload["subAgentRunId"] = runId;
-            messages.Add((JsonNode)payload);
-        }
+            if (deferred)
+            {
+                if (message.StartsTurn) payload["startsTurn"] = true;
+                payload["historyMessageId"] = reference;
+                payload["transcriptIndex"] = transcriptIndex;
+                if (lazyResult) payload["historyToolResult"] = true;
+                if (lazyDiff)
+                {
+                    var (added, removed) = ToolHistoryDiffStats(message.ToolDiff!);
+                    payload["historyToolDiff"] = true;
+                    payload["toolAddedLines"] = added;
+                    payload["toolRemovedLines"] = removed;
+                }
+            }
+            return payload;
+    }
+
+    private JsonObject SessionResponse(WorkspaceInfo workspace, Sessions.AgentSession session, JsonArray messages, string? modelRef)
+    {
+        var id = session.Header.Id;
         var response = new JsonObject
         {
             ["id"] = session.Header.Id,
@@ -1176,10 +1229,10 @@ internal sealed partial class DaemonAdminApi(
             ["worktree"] = runtime.Worktrees.Get(workspace.Root, id),
             ["archived"] = session.Header.Archived,
             ["hasStarted"] = session.Header.HasStarted,
-            ["modelRef"] = session.Header.ModelRef ?? session.Messages.LastOrDefault(message =>
-                message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.ModelRef))?.ModelRef,
+            ["modelRef"] = modelRef,
             ["reasoningLevel"] = session.Header.ReasoningLevel.ToWireValue(),
             ["networkEnabled"] = session.Header.NetworkEnabled,
+            ["approvalMode"] = session.Header.ApprovalMode,
             ["contextUsage"] = DaemonServer.ContextUsageJson(runtime.Sessions.ReadModelContext(session).ContextUsage),
             ["turnUsage"] = session.LatestTurnUsage is { } turnUsage
                 ? JsonSerializer.SerializeToNode(turnUsage, SeekClawJsonContext.Compact.SessionTurnUsage) : null,
@@ -1196,7 +1249,7 @@ internal sealed partial class DaemonAdminApi(
         };
         var subAgentTasks = runtime.SubAgentTasks.ListActivity(id);
         if (subAgentTasks.Count > 0) response["subAgentTasks"] = subAgentTasks;
-        return response.ToJsonString();
+        return response;
     }
 
     internal string? ParseSessionModelRef(JsonNode? node)
@@ -1334,6 +1387,13 @@ internal sealed partial class DaemonAdminApi(
         var keepCount = parameters["keepCount"]?.GetValue<int?>();
         if (keepCount is null or < 0)
             throw new DaemonRequestException("params.keepCount is required (>= 0)");
+        if (parameters["messageId"] is not null)
+        {
+            if (runtime.Sessions is not Sessions.SessionStore store)
+                throw new DaemonRequestException("History validation is unavailable.");
+            store.Truncate(workspace, id, keepCount.Value, RequiredString(parameters, "messageId"));
+            return keepCount.Value.ToString();
+        }
         runtime.Sessions.Truncate(workspace, id, keepCount.Value);
         var remaining = runtime.Sessions.Load(workspace, id)?.Messages.Count ?? 0;
         return remaining.ToString();
@@ -1358,13 +1418,18 @@ internal sealed partial class DaemonAdminApi(
         }
     }
 
-    public string ArchiveSession(JsonObject parameters)
+    private async Task<IDisposable> AcquireTaskChangeAsync(WorkspaceInfo workspace, string id, CancellationToken ct) =>
+        await runtime.Turns.TryAcquireAsync(runtime.Database.FilePath + "|" + Data.SeekClawDatabase.ScopeKey(workspace) + "|" + id, ct)
+            .ConfigureAwait(false) ?? throw new DaemonRequestException("该任务正在使用中，请稍后重试。");
+
+    public async Task<string> ArchiveSessionAsync(JsonObject parameters, CancellationToken ct)
     {
         var workspace = SessionWorkspace(parameters);
         var id = RequiredString(parameters, "id");
         var archived = parameters["archived"]?.GetValue<bool?>() ?? true;
         try
         {
+            using var lease = await AcquireTaskChangeAsync(workspace, id, ct).ConfigureAwait(false);
             var header = runtime.Sessions.UpdateMetadata(workspace, id, archived: archived);
             return JsonSerializer.Serialize(header, SeekClawJsonContext.Default.SessionHeader);
         }
@@ -1374,17 +1439,31 @@ internal sealed partial class DaemonAdminApi(
         }
     }
 
-    public string DeleteSession(JsonObject parameters)
+    public async Task<string> DeleteSessionAsync(JsonObject parameters, CancellationToken ct)
     {
-        var workspace = SessionWorkspace(parameters);
+        var requireArchived = parameters["requireArchived"]?.GetValue<bool?>() ?? false;
+        var workspace = SessionWorkspace(parameters, allowMissingDirectory: requireArchived);
         var id = RequiredString(parameters, "id");
-        EnsureTaskCanBeDeleted(workspace, id);
         try
         {
-            runtime.Sessions.Delete(workspace, id);
+            using var lease = await AcquireTaskChangeAsync(workspace, id, ct).ConfigureAwait(false);
+            if (requireArchived)
+            {
+                if (runtime.Sessions is not Sessions.SessionStore store)
+                    throw new DaemonRequestException("当前会话存储不支持校验归档状态。");
+                var children = store.ArchivedTaskChildren(workspace, id);
+                EnsureTaskIdle(id);
+                await runtime.Worktrees.DeleteForSessionAsync(workspace.Root, id, children,
+                    removed => store.Delete(workspace, id, requireArchived: true, removedWorktreeIds: removed), ct).ConfigureAwait(false);
+            }
+            else
+            {
+                EnsureTaskCanBeDeleted(workspace, id);
+                runtime.Sessions.Delete(workspace, id);
+            }
             return id;
         }
-        catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
+        catch (Exception ex) when (ex is FileNotFoundException or ArgumentException or InvalidOperationException)
         {
             throw new DaemonRequestException(ex.Message);
         }
@@ -1394,6 +1473,11 @@ internal sealed partial class DaemonAdminApi(
     {
         if (runtime.Worktrees.Get(workspace.Root, id) is { } worktree && worktree["status"]?.GetValue<string>() is not ("archived" or "error"))
             throw new DaemonRequestException("Archive this task's worktree before deleting the conversation so its files remain recoverable.");
+        EnsureTaskIdle(id);
+    }
+
+    private void EnsureTaskIdle(string id)
+    {
         if (runtime.Commands.List(id).OfType<JsonObject>().Any(x => x["status"]?.GetValue<string>() == "running")
             || runtime.SubAgentTasks.List(id).OfType<JsonObject>().Any(x => x["status"]?.GetValue<string>() == "running"))
             throw new DaemonRequestException("Stop active command sessions and sub-agents before deleting the conversation.");

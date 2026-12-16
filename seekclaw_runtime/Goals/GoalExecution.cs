@@ -7,11 +7,9 @@ namespace SeekClaw.Runtime.Goals;
 internal sealed class GoalExecution(SessionGoalStore store, WorkspaceInfo workspace, string sessionId, IEventBus events)
 {
     private const int MaxAdditionalBatches = 4;
-    private const int MaxRecoveryAttempts = 2;
     private string? _initialPausedGoalId;
     private string? _initialCompletedGoalId;
     private int _additionalBatches;
-    private int _recoveryAttempts;
     private string? _lastUnfinishedCheckpoint;
     private bool _askedToContinue;
     private (string GoalId, string Evidence)? _completion;
@@ -73,14 +71,6 @@ internal sealed class GoalExecution(SessionGoalStore store, WorkspaceInfo worksp
         _askedToContinue = true;
         _lastUnfinishedCheckpoint = ActiveGoal.Progress;
         return true;
-    }
-
-    public TimeSpan? RecoveryDelay(TimeSpan? retryAfter)
-    {
-        if (ActiveGoal is null || _recoveryAttempts >= MaxRecoveryAttempts
-            || retryAfter > TimeSpan.FromSeconds(30)) return null;
-        var delay = TimeSpan.FromSeconds(++_recoveryAttempts * 2);
-        return retryAfter > delay ? retryAfter : delay;
     }
 
     public void RequestCompletion(string goalId, string? evidence) =>

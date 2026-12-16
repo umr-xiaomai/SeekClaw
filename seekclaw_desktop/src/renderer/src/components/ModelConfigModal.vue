@@ -282,7 +282,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
                   <SelectMenu v-model="subAgentEligibility" :options="subAgentEligibility === 'unset' ? subAgentOptions : subAgentOptions.slice(1)"
                     label="作为 Ultra 备选模型" />
                 </div>
-                <small class="model-context-hint">Ultra 会直接处理简单任务。需要委派时，由模型选择最少够用的子代理，每回合最多 10 个。</small>
+                <small class="model-context-hint">Ultra 会直接处理简单任务。需要委派时，模型按当前会话的并发上限安排子代理。</small>
               </section>
             </div>
           </div>

@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using SeekClaw.Runtime.Agents;
@@ -65,14 +64,16 @@ internal static class ProjectContextUsage
         {
             Variables = variables,
             WorkspaceRoot = workspace.Root,
+            Workspace = workspace,
             WorkspaceConfig = workspace.Config,
             ProjectKinds = workspace.ProjectKinds,
+            CatalogTokenBudget = ContextPlanner.CatalogTokenBudget(model),
         };
         ct.ThrowIfCancellationRequested();
         var rules = MeasureRules(runtime.Workspaces, workspace, prompts, variables);
-        var skillRows = await MeasureSkillsAsync(skills, workspace, contributions, context, prompts, ct).ConfigureAwait(false);
+        var skillRows = MeasureSkills(skills, context);
         var mcpRows = mcpPrepared
-            ? await MeasureMcpAsync(tools, contributions, context, prompts, ct).ConfigureAwait(false)
+            ? MeasureMcp(mcp, tools, context)
             : null;
         var response = new JsonObject
         {
@@ -118,104 +119,51 @@ internal static class ProjectContextUsage
         catch (Exception ex) when (Unavailable(ex)) { return null; }
     }
 
-    private static async Task<JsonArray?> MeasureSkillsAsync(SkillManager skills, WorkspaceInfo workspace,
-        IPromptRegistry registry, PromptRenderContext context, IPromptProvider prompts, CancellationToken ct)
+    private static JsonArray? MeasureSkills(SkillManager skills, PromptRenderContext context)
     {
         try
         {
-            var text = await ResolveAsync(registry, "skills", context, ct).ConfigureAwait(false);
-            if (text is null) return [];
-            var rendered = prompts.Render(text, context.Variables);
-
-            // Attribute the actual index to individual names only when it can be split
-            // exactly. A capped index can contain partial lines at both cut points.
-            var entries = skills.Discover(workspace).Where(skill => skill.Enabled && File.Exists(skill.PromptFile)).ToArray();
-            var pieces = entries.Select(skill => new PromptPiece("skill:" + skill.Name, skill.Name,
-                "\n- " + skill.Name + ": " + (skill.Manifest.Description ?? "Reusable workflow"))).ToArray();
-            var suffix = string.Concat(pieces.Select(piece => piece.Text)).TrimEnd();
-            if (pieces.Length == 0 || !text.EndsWith(suffix, StringComparison.Ordinal))
-                return [Row("skills:index", "Skill index", ContextRequestBudget.TextTokens(rendered))];
-            pieces[^1] = pieces[^1] with { Text = pieces[^1].Text.TrimEnd() };
-            return SplitPrompt(text[..^suffix.Length], pieces, "", text, prompts, context, "skills:index", "Skill index");
+            return MeasureCatalog(skills.BuildCatalog(context), "skill:", "skills:index", "Skill index");
         }
         catch (Exception ex) when (Unavailable(ex)) { return null; }
     }
 
-    private static async Task<JsonArray?> MeasureMcpAsync(IReadOnlyList<ITool> tools, IPromptRegistry registry,
-        PromptRenderContext context, IPromptProvider prompts, CancellationToken ct)
+    private static JsonArray? MeasureMcp(McpManager mcp, IReadOnlyList<ITool> tools, PromptRenderContext context)
     {
         if (tools.OfType<McpToolSearchTool>().FirstOrDefault() is not { } search) return [];
         try
         {
             var definitionTokens = ContextRequestBudget.EstimateToolDefinition(
                 new ToolDefinition(search.Name, search.Description, search.ParameterSchema));
-            var catalog = await ResolveAsync(registry, "mcp:catalog", context, ct).ConfigureAwait(false);
-            if (catalog is null) return [Row("mcp:discovery", "tool_search", definitionTokens)];
-
-            // The real contribution serializes an ordered, capped array of server names.
-            var arrayStart = catalog.IndexOf('[');
-            if (arrayStart < 0) return null;
-            var pieces = ReadCatalogPieces(catalog[arrayStart..], out var catalogSuffix);
-            return SplitPrompt(catalog[..(arrayStart + 1)], pieces, catalogSuffix, catalog, prompts, context,
-                "mcp:discovery", "tool_search", definitionTokens);
+            return MeasureCatalog(mcp.BuildCatalog(context), "mcp:server:", "mcp:discovery", "tool_search", definitionTokens);
         }
         catch (Exception ex) when (Unavailable(ex)) { return null; }
     }
 
-    private static PromptPiece[] ReadCatalogPieces(string arrayAndSuffix, out string suffix)
+    private static JsonArray MeasureCatalog(ContextPlanner.PromptCatalog? catalog,
+        string entryIdPrefix, string sharedId, string sharedLabel, long extraTokens = 0)
     {
-        var utf8 = Encoding.UTF8.GetBytes(arrayAndSuffix);
-        var reader = new Utf8JsonReader(utf8);
-        if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray)
-            throw new JsonException("Expected an MCP server name array.");
-
-        var pieces = new List<PromptPiece>();
-        var offset = (int)reader.BytesConsumed;
-        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
-        {
-            if (reader.TokenType != JsonTokenType.String) throw new JsonException("Expected an MCP server name.");
-            var name = reader.GetString()!;
-            var end = (int)reader.BytesConsumed;
-            pieces.Add(new PromptPiece("mcp:server:" + name, name, Encoding.UTF8.GetString(utf8.AsSpan(offset, end - offset))));
-            offset = end;
-        }
-        if (reader.TokenType != JsonTokenType.EndArray) throw new JsonException("Incomplete MCP server name array.");
-        suffix = Encoding.UTF8.GetString(utf8.AsSpan(offset));
-        return [.. pieces];
-    }
-
-    private sealed record PromptPiece(string Id, string Label, string Text);
-
-    private static JsonArray SplitPrompt(string prefix, PromptPiece[] pieces, string suffix, string original,
-        IPromptProvider prompts, PromptRenderContext context, string sharedId, string sharedLabel, long extraTokens = 0)
-    {
-        string Render(string text) => prompts.Render(text, context.Variables);
-        var rendered = Render(original);
         var result = new JsonArray();
-        var reconstructed = new StringBuilder(Render(prefix));
-        var previous = ContextRequestBudget.TextTokens(reconstructed.ToString());
-        var assigned = 0L;
-        foreach (var piece in pieces)
+        if (catalog is null)
         {
-            reconstructed.Append(Render(piece.Text));
-            var next = ContextRequestBudget.TextTokens(reconstructed.ToString());
-            result.Add((JsonNode)Row(piece.Id, piece.Label, next - previous));
-            assigned += next - previous;
-            previous = next;
+            if (extraTokens > 0) result.Add((JsonNode)Row(sharedId, sharedLabel, extraTokens));
+            return result;
         }
-        var total = ContextRequestBudget.TextTokens(rendered) + extraTokens;
-        if (!string.Equals(rendered, reconstructed.Append(Render(suffix)).ToString(), StringComparison.Ordinal))
-            return [Row(sharedId, sharedLabel, total)];
-        if (total > assigned) result.Insert(0, Row(sharedId, sharedLabel, total - assigned));
-        return result;
-    }
 
-    private static async ValueTask<string?> ResolveAsync(IPromptRegistry registry, string id,
-        PromptRenderContext context, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var text = await registry.All.Single(contribution => contribution.Id == id).Resolver(context, ct).ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        var quarterTokens = ContextRequestBudget.TextQuarterTokens(catalog.Prefix);
+        var assigned = (quarterTokens + 3) / 4;
+        var prefixTokens = assigned;
+        foreach (var entry in catalog.Entries)
+        {
+            quarterTokens += ContextRequestBudget.TextQuarterTokens(entry.Text);
+            var next = (quarterTokens + 3) / 4;
+            result.Add((JsonNode)Row(entryIdPrefix + entry.Name, entry.Name, next - assigned));
+            assigned = next;
+        }
+        quarterTokens += ContextRequestBudget.TextQuarterTokens(catalog.Suffix);
+        var sharedTokens = (quarterTokens + 3) / 4 - assigned + prefixTokens + extraTokens;
+        if (sharedTokens > 0) result.Insert(0, Row(sharedId, sharedLabel, sharedTokens));
+        return result;
     }
 
     private static bool Unavailable(Exception error) =>

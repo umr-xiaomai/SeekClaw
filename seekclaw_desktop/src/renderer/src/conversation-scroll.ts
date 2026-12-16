@@ -1,11 +1,60 @@
 interface ScrollTarget {
   scrollHeight: number
+  scrollTop: number
   scrollTo(options: ScrollToOptions): void
+}
+
+export function approachingHistoryStart(top: number, previousTop: number): boolean {
+  return top <= 160 && top < previousTop
+}
+
+/** The virtual list can unmount the visible message while it measures an older page. */
+export function captureHistoryPosition(area: HTMLElement) {
+  const distanceFromEnd = area.scrollHeight - area.scrollTop
+  const viewport = area.getBoundingClientRect()
+  const message = Array.from(area.querySelectorAll<HTMLElement>('.message[id]')).find(item => {
+    const rect = item.getBoundingClientRect()
+    return rect.bottom > viewport.top && rect.top < viewport.bottom && rect.height > 0
+  })
+  const id = message?.id
+  const offset = message ? message.getBoundingClientRect().top - viewport.top : 0
+  return {
+    distanceFromEnd,
+    alignMessage() {
+      if (!id) return
+      const target = area.querySelector<HTMLElement>('#' + CSS.escape(id))
+      if (target?.getClientRects().length)
+        area.scrollTop += target.getBoundingClientRect().top - area.getBoundingClientRect().top - offset
+    }
+  }
+}
+
+// At the upper edge (including a page shorter than the viewport) there is no scroll event.
+export function historyStartInput(load: () => void) {
+  let touchY: number | undefined
+  return {
+    wheelPassive(event: WheelEvent) {
+      if (event.deltaY < 0 && !event.ctrlKey && (event.currentTarget as HTMLElement).scrollTop <= 0) load()
+    },
+    keydown(event: KeyboardEvent) {
+      if (event.target === event.currentTarget && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)
+        && (event.currentTarget as HTMLElement).scrollTop <= 0) load()
+    },
+    touchstartPassive(event: TouchEvent) {
+      touchY = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
+    },
+    touchmovePassive(event: TouchEvent) {
+      if (touchY === undefined || event.touches.length !== 1 || event.touches[0]!.clientY - touchY < 24) return
+      touchY = undefined
+      if ((event.currentTarget as HTMLElement).scrollTop <= 0) load()
+    }
+  }
 }
 
 interface ConversationScrollOptions {
   element: () => ScrollTarget | null
   shouldFollow: () => boolean
+  onPosition: (top: number) => void
   afterRender: () => Promise<unknown>
   requestFrame: (callback: FrameRequestCallback) => number
   cancelFrame: (handle: number) => void
@@ -32,7 +81,10 @@ export function createConversationScroller(options: ConversationScrollOptions) {
   function applyBottomScroll(animate: boolean, force: boolean): void {
     if (disposed || (!force && !options.shouldFollow())) return
     const element = options.element()
-    element?.scrollTo({ top: element.scrollHeight, behavior: animate ? 'smooth' : 'instant' })
+    if (!element) return
+    element.scrollTo({ top: element.scrollHeight, behavior: animate ? 'smooth' : 'instant' })
+    // A user scroll can be coalesced with the pending native scroll event.
+    if (!animate) options.onPosition(element.scrollTop)
   }
 
   function maintainBottomOnResize(): void {

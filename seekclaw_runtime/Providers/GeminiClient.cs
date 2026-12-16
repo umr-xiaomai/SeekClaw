@@ -127,7 +127,7 @@ public sealed class GeminiClient(ILlmHttpFactory httpFactory) : ILlmClient
         new($"Request to {request.Provider.Id} timed out after {timeout.TotalSeconds:0}s without activity.", 408, inner: cause);
 
     private static JsonObject ParseFrame(LlmRequest request, string data, string? eventName,
-        int httpStatus, TimeSpan? retryAfter)
+        int httpStatus, LlmRetryTiming retryAfter)
     {
         var provider = request.Provider;
         JsonNode? payload;

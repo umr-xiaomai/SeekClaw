@@ -30,8 +30,9 @@ public sealed class ChatMessage
     public string Text { get; set; } = "";
     public IReadOnlyList<ChatImageAttachment>? Images { get; init; }
     public string? Thinking { get; set; }
-    /// <summary>Anthropic extended-thinking signature required when replaying this block.</summary>
+    /// <summary>Provider-specific signature or opaque history needed to replay this response.</summary>
     public string? ThinkingSignature { get; set; }
+    internal string? StoredThinkingSignature => OpenAiResponsesClient.IsTurnReplay(ThinkingSignature) ? null : ThinkingSignature;
     /// <summary>"provider/model" that produced this assistant message (shown by clients).</summary>
     public string? ModelRef { get; set; }
     /// <summary>Terminal generation outcome, retained when an answer was interrupted.</summary>
@@ -130,6 +131,7 @@ public sealed record LlmRequest
     internal bool StreamResponse => !HasImages || ModelCapabilityResolver.CanStreamVision(this);
     internal ContextHistoryUsage? HistoryUsage { get; init; }
     internal bool SingleSend { get; init; }
+    internal UltraClock? UltraClock { get; init; }
     internal (int Step, string BoundModelRef, ContextRequestEstimate Estimate)? MainContext { get; init; }
     internal bool ExcludeFromTurnUsage { get; init; }
 }
@@ -198,9 +200,19 @@ public sealed record ReportedTokenUsage(long? TotalInputTokens = null, long? Out
 public class LlmException(string message, int? statusCode = null, bool retryable = true, Exception? inner = null)
     : Exception(message, inner)
 {
+    private readonly DateTimeOffset _observedAt = DateTimeOffset.UtcNow;
+    private DateTimeOffset? _retryAt;
+
     public int? StatusCode { get; } = statusCode;
     public bool Retryable { get; } = retryable;
     public TimeSpan? RetryAfter { get; init; }
+    public DateTimeOffset? RetryAt
+    {
+        get => _retryAt ?? (RetryAfter is { } delay && delay > TimeSpan.Zero
+            && delay <= DateTimeOffset.MaxValue - _observedAt ? _observedAt + delay : null);
+        init => _retryAt = value;
+    }
+    internal bool ContainsRateLimitFailure { get; init; }
     public string? ErrorCode { get; init; }
     public string? ErrorType { get; init; }
     public string? ErrorParameter { get; init; }
@@ -217,6 +229,7 @@ public sealed class LlmContextOverflowException : LlmException
         ErrorType = providerError.ErrorType;
         ErrorParameter = providerError.ErrorParameter;
         RetryAfter = providerError.RetryAfter;
+        RetryAt = providerError.RetryAt;
     }
 
     public ModelInfo Candidate { get; }

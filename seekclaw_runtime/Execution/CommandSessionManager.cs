@@ -115,6 +115,8 @@ public sealed class CommandSessionManager(ExecutionRecordStore? records = null) 
     public JsonArray List(string owner, int? maxOutputChars = null) => new(_sessions.Values.Where(s => s.Owner == owner)
         .Select(s => (JsonNode)s.Read(null, maxOutputChars, includeOutput: false)).ToArray());
 
+    internal Task Completion(string owner, string id) => Get(owner, id).Completion;
+
     private CommandSession Get(string owner, string id) => _sessions.TryGetValue(id, out var session)
         && session.Owner == owner ? session : throw new KeyNotFoundException("Command session not found in this conversation.");
 

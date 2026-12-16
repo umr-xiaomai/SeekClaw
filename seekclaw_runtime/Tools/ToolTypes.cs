@@ -23,6 +23,7 @@ public sealed class ToolContext
     public string SessionId { get; init; } = "";
     internal Func<string, bool>? CanReadSession { get; init; }
     internal GoalExecution? GoalExecution { get; init; }
+    internal UltraTurn? Ultra { get; init; }
     public string? TurnRequestId { get; init; }
     public Func<string, IReadOnlyList<string>, CancellationToken, Task<string>>? AskUser { get; init; }
     /// <summary>Conversation storage scope, which may differ from its worktree execution directory.</summary>
@@ -43,7 +44,8 @@ public sealed class ToolContext
     /// <summary>Approval gate inherited by nested tool executions and sub-agents.</summary>
     public IToolApprovalGate? ApprovalGate { get; init; }
     internal string? ApprovedWritePath { get; init; }
-    internal AgentMode Mode => AgentModeExtensions.Parse(Workspace.Config?.Mode ?? Agent.Mode);
+    internal AgentMode? ApprovalMode { get; init; }
+    internal AgentMode Mode => ApprovalMode ?? AgentModeExtensions.Parse(Workspace.Config?.Mode ?? Agent.Mode);
 
     public string ResolvePath(string path) => Mode == AgentMode.Full
         ? WorkspacePathGuard.ResolveUnrestricted(Workspace.WorkingDirectory, path)

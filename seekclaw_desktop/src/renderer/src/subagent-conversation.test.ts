@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DaemonMessage } from '../../shared/ipc'
 import type { RuntimeSession } from './app-helpers'
 import { createSubAgentConversationSource, emptySubAgentConversation, type SubAgentConversationState } from './subagent-conversation'
+import type { SubAgentHistorySession } from './subagent-history-pages'
 
 const saved = (id = 'child-session'): RuntimeSession => ({
   id, createdAt: '2026-11-16T00:00:00Z', updatedAt: '2026-11-16T00:00:00Z',
@@ -11,7 +12,7 @@ const saved = (id = 'child-session'): RuntimeSession => ({
 function setup() {
   let state: SubAgentConversationState = emptySubAgentConversation()
   let listener: (event: DaemonMessage) => void = () => undefined
-  let session = saved()
+  let session: SubAgentHistorySession = saved()
   let status = 'running'
   const unsubscribe = vi.fn()
   const request = vi.fn(async (method: string, parameters: Record<string, unknown>) => ({ data: JSON.stringify(method === 'subagent.status'
@@ -24,10 +25,13 @@ function setup() {
     details: { subAgentId: 'child', childSessionId: 'child-session', kind, delta }, ...overrides
   })
   return { source, request, select, event, unsubscribe, state: () => state,
-    save: (next: RuntimeSession) => { session = next }, status: (value: string) => { status = value } }
+    save: (next: SubAgentHistorySession) => { session = next }, status: (value: string) => { status = value } }
 }
 
-afterEach(() => vi.useRealTimers())
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 describe('read-only sub-agent conversation source', () => {
   it('shows boundary-delivered guidance immediately and reconciles it with persisted child history once', async () => {
@@ -61,7 +65,7 @@ describe('read-only sub-agent conversation source', () => {
     await test.select()
     expect(test.request.mock.calls).toEqual([
       ['subagent.status', { global: true, sessionId: 'parent', taskId: 'child' }],
-      ['session.get', { global: true, id: 'child-session' }]
+      ['session.get', { global: true, id: 'child-session', history: { limit: 64 } }]
     ])
     expect(test.state().messages[1]?.tools?.[0]).toMatchObject({ name: 'read_file', output: 'file contents', state: 'done' })
     expect(test.state().model).toBe('provider/model')
@@ -71,7 +75,7 @@ describe('read-only sub-agent conversation source', () => {
   it('preserves the project scope instead of interpreting a child worktree as a project', async () => {
     const test = setup()
     await test.select('child', 'E:\\Project\\SeekClaw')
-    expect(test.request.mock.calls[1]?.[1]).toEqual({ workspace: 'E:\\Project\\SeekClaw', id: 'child-session' })
+    expect(test.request.mock.calls[1]?.[1]).toEqual({ workspace: 'E:\\Project\\SeekClaw', id: 'child-session', history: { limit: 64 } })
     test.source.dispose()
   })
 
@@ -85,7 +89,7 @@ describe('read-only sub-agent conversation source', () => {
       id: 'child', parent: 'parent', sessionId: 'child-session', status: 'running', ...fields
     }) }))
     await test.select('child', 'E:\\Project\\SeekClaw')
-    expect(test.request.mock.calls[1]?.[1]).toEqual({ ...scope, id: 'child-session' })
+    expect(test.request.mock.calls[1]?.[1]).toEqual({ ...scope, id: 'child-session', history: { limit: 64 } })
     test.source.dispose()
   })
 
@@ -182,6 +186,102 @@ describe('read-only sub-agent conversation source', () => {
     await test.source.refresh()
     expect(test.state().messages.filter((message) => message.content === 'Repeated answer')).toHaveLength(2)
     expect(test.state().messages.at(-1)?.state).toBe('streaming')
+    test.source.dispose()
+  })
+
+  it('loads older rows without moving the tail cursor and reconciles new output at its absolute position', async () => {
+    const test = setup()
+    const history = { before: 'older', after: 'tail', version: 'v1', moreAfter: false, reset: false }
+    test.save({ ...saved(), history, messages: [
+      { role: 'assistant', text: 'Same answer', transcriptIndex: 100 }
+    ] })
+    await test.select()
+    expect(test.state().hasOlder).toBe(true)
+    test.event('text', 'Same answer')
+    test.save({ ...saved(), history: { ...history, before: null, after: 'older-tail', version: 'newer-version' }, messages: [
+      { role: 'assistant', text: 'Same answer', transcriptIndex: 99 }
+    ] })
+    await test.source.loadOlder()
+    expect(test.request).toHaveBeenLastCalledWith('session.get', {
+      global: true, id: 'child-session', history: { limit: 64, before: 'older', version: 'v1' }
+    })
+    expect(test.state().hasOlder).toBe(false)
+    expect(test.state().messages).toHaveLength(3)
+
+    test.save({ ...saved(), history: { ...history, after: 'new-tail', version: 'v2' }, messages: [
+      { role: 'assistant', text: 'Same answer', transcriptIndex: 101 }
+    ] })
+    await test.source.refresh()
+    expect(test.request).toHaveBeenLastCalledWith('session.get', {
+      global: true, id: 'child-session', history: { limit: 64, after: 'tail', version: 'v1' }
+    })
+    expect(test.state().messages.map(message => message.transcriptIndex)).toEqual([99, 100, 101])
+    expect(test.state().hasOlder).toBe(false)
+    test.source.dispose()
+  })
+
+  it('joins a split tool call across tail pages and defers its input and output until read', async () => {
+    const test = setup()
+    vi.stubGlobal('window', { seekclaw: { daemon: { request: test.request } } })
+    const history = { before: null, after: 'tail', version: 'v1', moreAfter: false, reset: false }
+    test.save({ ...saved(), history, messages: [{
+      role: 'assistant', text: '', transcriptIndex: 30, historyMessageId: 'call-row',
+      toolCalls: [{ name: 'read_file', id: 'read', historyInputIndex: 0 }]
+    }] })
+    await test.select()
+    test.request.mockResolvedValueOnce({ data: JSON.stringify({ id: 'child', sessionId: 'child-session', status: 'running' }) })
+      .mockResolvedValueOnce({ data: JSON.stringify({ ...saved(),
+        history: { ...history, after: 'delta', version: 'v2', moreAfter: true },
+        messages: [{ role: 'tool', text: 'excerpt', transcriptIndex: 31, historyMessageId: 'result-row',
+          toolCallId: 'read', historyToolResult: true }]
+      }) })
+      .mockResolvedValueOnce({ data: JSON.stringify({ ...saved(),
+        history: { ...history, after: 'end', version: 'v2' },
+        messages: [{ role: 'assistant', text: 'done', transcriptIndex: 32 }]
+      }) })
+    await test.source.refresh()
+    expect(test.request).toHaveBeenLastCalledWith('session.get', {
+      global: true, id: 'child-session', history: { limit: 64, after: 'delta', version: 'v2' }
+    })
+    expect(test.request).toHaveBeenCalledTimes(5)
+    const tool = test.state().messages[0]?.tools?.[0]
+    expect(tool).toMatchObject({ callId: 'read', output: 'excerpt', state: 'done' })
+    expect(tool?.historyInput).toBeDefined()
+    test.request.mockResolvedValueOnce({ data: '{"output":"full result"}' })
+    await expect(tool?.historyResult?.read()).resolves.toEqual({ output: 'full result' })
+    expect(test.request).toHaveBeenLastCalledWith('session.history.detail', {
+      global: true, id: 'child-session', messageId: 'result-row', kind: 'toolResult', index: undefined
+    })
+
+    test.save({ ...saved(), history: { ...history, after: 'replacement', version: 'v3', reset: true } })
+    await test.source.refresh()
+    expect(test.state().messages.map(message => message.content)).toEqual(['Inspect the renderer'])
+    await expect(tool?.historyResult?.read()).rejects.toThrow('会话历史已更新')
+    test.source.dispose()
+  })
+
+  it('preserves the cursor after an older page fails and ignores that page after switching children', async () => {
+    const test = setup()
+    const session = { ...saved(), history: {
+      before: 'older', after: 'tail', version: 'v1', moreAfter: false, reset: false
+    } }
+    test.save(session)
+    await test.select()
+    test.request.mockRejectedValueOnce(new Error('offline'))
+    await test.source.loadOlder()
+    expect(test.state()).toMatchObject({ hasOlder: true, olderError: true, error: 'offline' })
+    let finishOlder: (response: { data: string }) => void = () => undefined
+    test.request.mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+    const older = test.source.loadOlder()
+    expect(test.request).toHaveBeenLastCalledWith('session.get', {
+      global: true, id: 'child-session', history: { limit: 64, before: 'older', version: 'v1' }
+    })
+    test.save(saved('other-session'))
+    await test.select('other')
+    finishOlder({ data: JSON.stringify({ ...session, messages: [{ role: 'assistant', text: 'stale' }] }) })
+    await older
+    expect(test.state().session?.id).toBe('other-session')
+    expect(test.state().messages.map(message => message.content)).toEqual(['Inspect the renderer'])
     test.source.dispose()
   })
 

@@ -10,6 +10,7 @@ internal sealed partial class DaemonAdminApi
         var workspace = SessionWorkspace(parameters);
         if (action == "list") return new JsonArray(runtime.Worktrees.List(workspace.Root).Select(x => (JsonNode)x).ToArray()).ToJsonString();
         var id = RequiredString(parameters, "sessionId");
+        using var lease = action == "create" ? await AcquireTaskChangeAsync(workspace, id, ct).ConfigureAwait(false) : null;
         if (runtime.Sessions.Load(workspace, id) is null
             && (action == "create" || runtime.Worktrees.Get(workspace.Root, id) is null))
             throw new DaemonRequestException("Conversation or managed worktree not found.");

@@ -167,17 +167,15 @@ internal static class DeepSeekOptimizationPolicy
         return null;
     }
 
-    public static TimeSpan? ExtractRetryAfter(HttpResponseMessage response)
+    public static LlmRetryTiming ExtractRetryAfter(HttpResponseMessage response)
     {
         var retryAfter = response.Headers.RetryAfter;
-        if (retryAfter is null) return null;
-        if (retryAfter.Delta is { } delta) return delta > TimeSpan.Zero ? delta : null;
-        if (retryAfter.Date is { } date)
-        {
-            var wait = date - DateTimeOffset.UtcNow;
-            return wait > TimeSpan.Zero ? wait : null;
-        }
-        return null;
+        if (retryAfter is null) return default;
+        var now = DateTimeOffset.UtcNow;
+        if (retryAfter.Delta is { } delta) return new(delta, now + delta);
+        if (retryAfter.Date is not { } date) return default;
+        var wait = date - now;
+        return new(wait > TimeSpan.Zero ? wait : TimeSpan.Zero, date);
     }
 
     public static string CanonicalizeArgumentsJson(string rawJson)

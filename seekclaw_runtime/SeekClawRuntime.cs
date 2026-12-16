@@ -304,6 +304,7 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
                      new PlanTool(prompts),
                      new GoalTool(prompts, Goals),
                      new AskUserTool(prompts),
+                     new UltraWaitTool(prompts),
                      new LoadSkillTool(prompts, Skills),
                      new ScheduleTool(prompts, Schedules),
                      new SeekClaw.Runtime.Presentation.PresentArtifactTool(prompts),

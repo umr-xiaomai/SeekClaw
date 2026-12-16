@@ -1,9 +1,10 @@
 import { hydrateMessages, samePath, type RuntimeSession } from './app-helpers'
+import { createHistoryDetails } from './history-details'
+import { requestSubAgentHistoryPage, type SubAgentHistoryCursor, type SubAgentHistoryRequest, type SubAgentHistoryRow, type SubAgentHistorySession } from './subagent-history-pages'
 import { isSubAgentTool, subAgentArguments, subAgentsFromTool, subAgentStatus } from './subagent-activity'
 import type { SubAgentActivity, ThreadItem, ToolActivity } from './types'
 
 type Scope = Record<string, unknown>
-type Request = (method: string, params: Scope) => Promise<{ data: string }>
 type RecordData = Record<string, unknown>
 type SavedHistory = RuntimeSession & { subAgentTasks?: unknown }
 
@@ -89,39 +90,38 @@ function childScope(parentScope: Scope, record: RecordData): Scope | undefined {
   return workspace ? { workspace } : undefined
 }
 
-function runMessages(session: RuntimeSession, entry: Dispatch, unique: boolean): RuntimeSession['messages'] | undefined {
-  const boundaries = session.messages.flatMap((message: RuntimeSession['messages'][number]
-    & { startsTurn?: boolean; subAgentRunId?: string }, index) => {
-    if (message.role !== 'user' || (!message.startsTurn && !message.subAgentRunId)) return []
-    return [{ index, runId: message.subAgentRunId }]
-  })
-  const runId = text(entry.snapshot?.runId) ?? text(entry.result?.runId)
-  if (runId) {
-    const matches = boundaries.filter(boundary => boundary.runId === runId)
-    if (matches.length !== 1) return undefined
-    const start = matches[0]!.index
-    const next = boundaries.find(boundary => boundary.index > start)?.index
-    return session.messages.slice(start, next)
-  }
-  if (!unique || !['spawn', 'invoke'].includes(entry.action) || boundaries.length > 1
-    || boundaries.some(boundary => boundary.runId)) return undefined
-  return session.messages
+function isRunBoundary(message: SubAgentHistoryRow): boolean {
+  return message.role === 'user' && Boolean(message.startsTurn || message.subAgentRunId)
 }
 
-export function attachSubAgentHistory(thread: ThreadItem, saved: SavedHistory, scope: Scope, request: Request): void {
+function runMessages(messages: SubAgentHistoryRow[], runId?: string): SubAgentHistoryRow[] | undefined {
+  const boundaries = messages.filter(isRunBoundary)
+  if (runId) {
+    const matches = boundaries.filter(boundary => boundary.subAgentRunId === runId)
+    if (matches.length !== 1) return undefined
+    const start = messages.indexOf(matches[0]!)
+    const next = messages.findIndex((message, index) => index > start && isRunBoundary(message))
+    return messages.slice(start, next < 0 ? undefined : next)
+  }
+  if (boundaries.length > 1 || boundaries.some(boundary => boundary.subAgentRunId)) return undefined
+  return messages
+}
+
+export function attachSubAgentHistory(thread: ThreadItem, saved: SavedHistory, scope: Scope, request: SubAgentHistoryRequest): void {
   histories.delete(thread)
   const messages = thread.messages
   const current = () => thread.sessionId === saved.id && thread.messages === messages
-  const childRequests = new Map<string, Promise<RuntimeSession | undefined>>()
+  const childRequests = new Map<string, Promise<SubAgentHistorySession>>()
+  const savedRows = new Map(saved.messages.map((row, index) => [row.transcriptIndex ?? index, row]))
   const dispatches: Dispatch[] = []
   const seen = new Set<string>()
   for (const message of messages) {
+    const savedMessage = message.transcriptIndex === undefined ? undefined : savedRows.get(message.transcriptIndex)
     for (const tool of message.tools ?? []) {
       if (!isSubAgentTool(tool)) continue
       const action = tool.name.toLowerCase() === 'invoke_subagent' ? 'invoke' : text(subAgentArguments(tool)?.action)
       if (!action || !['invoke', 'spawn', 'send', 'followup'].includes(action)) continue
       const sourceToolId = tool.callId ?? tool.id
-      const savedMessage = message.transcriptIndex === undefined ? undefined : object(saved.messages[message.transcriptIndex])
       for (const fallback of subAgentsFromTool(tool)) {
         const result = dispatchResult(tool, fallback.id)
         if (result?.instructionQueued === true || (fallback.sourceToolId && fallback.sourceToolId !== sourceToolId)) continue
@@ -172,6 +172,16 @@ export function attachSubAgentHistory(thread: ThreadItem, saved: SavedHistory, s
   const records = Promise.resolve().then(() => request('subagent.list', { ...scope, sessionId: saved.id }))
     .then(response => reconcile(json(response.data))).catch(() => undefined)
 
+  function requestChild(child: Scope, childId: string, cursor?: SubAgentHistoryCursor) {
+    const key = JSON.stringify([child, childId, cursor])
+    const inFlight = childRequests.get(key)
+    if (inFlight) return inFlight
+    const pending = requestSubAgentHistoryPage(request, child, childId, saved.id, cursor)
+      .finally(() => childRequests.delete(key))
+    childRequests.set(key, pending)
+    return pending
+  }
+
   histories.set(thread, async (agent) => {
     const matches = dispatches.filter(entry => entry.agent.sourceToolId === agent.sourceToolId
       && entry.agent.id === agent.id && (!entry.agent.runId || !agent.runId || entry.agent.runId === agent.runId))
@@ -186,21 +196,32 @@ export function attachSubAgentHistory(thread: ThreadItem, saved: SavedHistory, s
       const childId = entry.agent.childSessionId
       const child = childScope(scope, record)
       if (!childId || childId === saved.id || !child) return
-      const key = JSON.stringify([child, childId])
-      let pending = childRequests.get(key)
-      if (!pending) {
-        pending = request('session.get', { ...child, id: childId })
-          .then(response => json(response.data) as RuntimeSession | undefined)
-          .finally(() => childRequests.delete(key))
-        childRequests.set(key, pending)
-      }
-      const session = await pending
-      if (!current() || entry.agent.live || !session || session.id !== childId || !Array.isArray(session.messages)
-        || (session.parentSessionId != null && session.parentSessionId !== saved.id)
-        || (session.workspace && !samePath(session.workspace, text(child.workspace)))) return
-      const messages = runMessages(session, entry, unique(entry))
+      const runId = text(entry.snapshot?.runId) ?? text(entry.result?.runId)
+      if (!runId && (!unique(entry) || !['spawn', 'invoke'].includes(entry.action))) return
+      let cursor: SubAgentHistoryCursor | undefined
+      let session: SubAgentHistorySession
+      const pages: SubAgentHistoryRow[][] = []
+      let restarted = false
+      do {
+        session = await requestChild(child, childId, cursor)
+        if (!current() || entry.agent.live
+          || (session.workspace && !samePath(session.workspace, text(child.workspace)))) return
+        if (!session.history || session.history.reset) {
+          if (cursor && restarted) return
+          restarted = Boolean(cursor)
+          pages.length = 0
+        }
+        pages.push(session.messages)
+        if (runId && session.messages.some(row => isRunBoundary(row) && row.subAgentRunId === runId)) break
+        if (!session.history?.before) break
+        const { before, version } = session.history
+        if (cursor && 'before' in cursor && before === cursor.before) return
+        cursor = { before, version }
+      } while (true)
+      const messages = runMessages(pages.reverse().flat(), runId)
       if (!messages) return
-      const hydrated = hydrateMessages({ ...session, messages })
+      const details = createHistoryDetails(childId, child)
+      const hydrated = hydrateMessages({ ...session, messages }, [], details.factory)
       const assistants = hydrated.filter(message => message.role === 'assistant')
       entry.agent.steps = assistants.flatMap(message => message.tools ?? [])
       entry.agent.model = assistants.findLast(message => message.modelRef)?.modelRef ?? entry.agent.model

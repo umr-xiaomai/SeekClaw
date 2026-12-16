@@ -14,13 +14,14 @@ public sealed partial class Agent
     // ---------------------------------------------------------------- prompt composition
 
     private async Task<string> ComposeSystemPromptAsync(
-        WorkspaceInfo workspace, ModelInfo model, IReadOnlyList<ITool> tools, bool networkEnabled, CancellationToken ct)
+        WorkspaceInfo workspace, ModelInfo model, IReadOnlyList<ITool> tools, bool networkEnabled, CancellationToken ct,
+        AgentMode? approvalMode = null)
     {
         var memory = workspaceManager.LoadMemory(workspace);
         var agentsMd = workspaceManager.LoadAgentInstructions(workspace);
         var autoVerify = ShouldVerify(workspace, configStore.Config.Agent);
         var variables = BuildSystemPromptVariables(workspace, model, tools, configStore.Config.Agent,
-            networkEnabled, autoVerify, memory);
+            networkEnabled, autoVerify, memory, approvalMode);
         if (!string.IsNullOrWhiteSpace(agentsMd))
             variables["agents_md"] = ContextPlanner.FitInjectedText(agentsMd);
         if (configStore.Config.Agent.EnableCrossSessionMemory)
@@ -37,24 +38,27 @@ public sealed partial class Agent
         {
             Variables = variables,
             WorkspaceRoot = workspace.Root,
+            Workspace = workspace,
             ProjectKinds = workspace.ProjectKinds,
             WorkspaceConfig = workspace.Config,
+            CatalogTokenBudget = ContextPlanner.CatalogTokenBudget(model),
         };
         var basePrompt = await promptComposer.ComposeAsync(context, ct).ConfigureAwait(false);
         return UiToolRouting.AppendInstructions(basePrompt, tools);
     }
 
     internal static Dictionary<string, string> BuildSystemPromptVariables(WorkspaceInfo workspace, ModelInfo model,
-        IReadOnlyList<ITool> tools, AgentConfig config, bool networkEnabled, bool autoVerify, string? memory = null)
+        IReadOnlyList<ITool> tools, AgentConfig config, bool networkEnabled, bool autoVerify, string? memory = null,
+        AgentMode? approvalMode = null)
     {
-        var mode = AgentModeExtensions.Parse(workspace.Config?.Mode ?? config.Mode);
+        var mode = approvalMode ?? AgentModeExtensions.Parse(workspace.Config?.Mode ?? config.Mode);
         var personality = workspace.Config?.Personality ?? config.Personality;
         return PromptVariables.Build(workspace, model, tools.Select(t => t.Name).ToList(),
             memory is null ? "" : ContextPlanner.FitInjectedText(memory), mode.ToModeString(), networkEnabled,
             autoVerify, string.IsNullOrWhiteSpace(personality) ? "pragmatic" : personality);
     }
 
-    private string AddUltraCommanderInstructions(string systemPrompt, ModelInfo model, IReadOnlyList<ITool> tools)
+    private string AddUltraCommanderInstructions(string systemPrompt, ModelInfo model, IReadOnlyList<ITool> tools, string sessionId)
     {
         const string instructions = """
             # Commander mode
@@ -67,10 +71,12 @@ public sealed partial class Agent
         if (!tools.Any(tool => tool.Name is InvokeSubAgentTool.ToolName or "subagent"))
             return prompt + "\nSub-agent tools are unavailable for this request. Continue directly.";
 
+        var concurrency = SubAgentConcurrencyLimit(sessionId);
         prompt += "\n" + $$"""
             Delegate only when it saves time or context or materially improves confidence. Good candidates include bulk file reading,
             code search, and independent verification. Use one child if one suffices; otherwise choose the fewest needed, up to
-            {{SubAgentTurnBudget.MaxStarts}} new sub-agents per turn. There is no minimum. Do not create overlapping tasks or fill unused slots.
+            {{SubAgentTurnBudget.MaxStarts(concurrency)}} new sub-agents per turn and {{concurrency}} at a time in this session.
+            There is no minimum. Do not create overlapping tasks or fill unused slots.
             When available, use parallel invoke_subagent calls for independent work that you need to wait for, within existing permissions
             and concurrency limits. Give each child a focused assignment and ask for concise findings. Verify and integrate the results;
             use existing results or continue directly rather than adding workers without a concrete reason.
@@ -90,14 +96,30 @@ public sealed partial class Agent
             + string.Join("\n", lines);
     }
 
-    private IReadOnlyList<ITool> ActiveTools(WorkspaceInfo workspace, ModelInfo model, bool networkEnabled, string sessionId) =>
-        FilterActiveTools(toolRegistry.All, configStore.Config.Agent, workspace, model, networkEnabled, sessionId);
+    private static string AddUltraPersistenceInstructions(string prompt, IReadOnlyList<ITool> tools, UltraClock clock)
+    {
+        prompt += "\n\n" + $"""
+            # Persistent execution
+            Keep ownership of the requested outcome through implementation, integration and verification. Work on independent
+            steps while delegated tasks run. Collect their results and resolve conflicts before reporting completion.
+            Treat progress messages as updates, not stopping points. When a check fails, diagnose it, try a different
+            approach and rerun the relevant checks. Keep any plan current. Honor changes of direction, stop requests,
+            approvals, and the user's limits. Report a concrete blocker when further work needs the user.
+            Answer simple requests directly. Finish as soon as the requested outcome is verified. Do not invent more work.
+            Rolling planning deadline {clock.Deadline:yyyy-MM-dd HH:mm} UTC. This window refreshes every 12 hours.
+            """;
+        if (tools.Any(tool => tool is Tools.Builtin.UltraWaitTool))
+            prompt += "\nFor an external condition, use ultra_wait alone between checks instead of polling in a tight loop.";
+        if (tools.Any(tool => tool is SubAgentControlTool))
+            prompt += "\nWhen you have independent work, use subagent spawn, continue in parallel and collect results with status or wait.";
+        return prompt;
+    }
 
     internal static IReadOnlyList<ITool> FilterActiveTools(IReadOnlyList<ITool> tools, AgentConfig config,
-        WorkspaceInfo workspace, ModelInfo model, bool networkEnabled, string sessionId)
+        WorkspaceInfo workspace, ModelInfo model, bool networkEnabled, string sessionId, AgentMode? approvalMode = null,
+        bool ultra = false)
     {
-        var rawMode = workspace.Config?.Mode ?? config.Mode;
-        var mode = AgentModeExtensions.Parse(rawMode);
+        var mode = approvalMode ?? AgentModeExtensions.Parse(workspace.Config?.Mode ?? config.Mode);
 
         var disabled = workspace.Config?.DisabledTools;
         var available = disabled is not { Count: > 0 }
@@ -121,6 +143,7 @@ public sealed partial class Agent
         // discovery order is not a semantic concern, so canonicalize it for cache stability.
         return available.Where(tool => tool switch
             {
+                Tools.Builtin.UltraWaitTool => ultra,
                 Browser.BrowserTool browser => !string.IsNullOrWhiteSpace(sessionId) && browser.IsAvailable,
                 Execution.ExecCommandTool or Tools.Builtin.BashTool => !mode.RequiresProcessIsolation(),
                 McpToolAdapter adapter => adapter.IsLoaded(sessionId)

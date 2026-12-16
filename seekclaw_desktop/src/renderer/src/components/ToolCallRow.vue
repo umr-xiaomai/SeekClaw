@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ArrowUpRight, Camera, Check, ChevronRight, Circle, CircleAlert, CircleDot, FileOutput, FileText, Image, ListChecks, PanelTop, Pencil, Plug, Search, ShieldAlert, SquareTerminal, Wrench } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { createToolDiffPreview, type ToolDiffPreview } from '../conversation-diffs'
+import { readHistoryTool } from '../history-details'
 import { subAgentsFromTool } from '../subagent-activity'
 import type { SubAgentActivity, ToolActivity } from '../types'
 import McpToolContent from './McpToolContent.vue'
@@ -23,9 +24,44 @@ const emit = defineEmits<{
 
 const localExpanded = ref(false)
 const isExpanded = computed(() => props.expanded ?? localExpanded.value)
-const state = computed(() => toolDisplayState(props.tool))
-const kind = computed(() => toolKind(props.tool))
-const subAgents = computed(() => subAgentsFromTool(props.tool))
+const detailedTool = shallowRef<DisplayToolActivity>()
+const tool = computed(() => detailedTool.value ?? props.tool)
+const loadingDetails = ref(false)
+const detailError = ref(false)
+let detailRequest = 0
+const hasDetails = (activity: ToolActivity) => Boolean(activity.historyInput || activity.historyResult || activity.historyDiff)
+const needsDetails = computed(() => (props.tool.fileEdits ?? props.tool.explorationAttempts ?? [props.tool]).some(hasDetails))
+
+async function loadDetails(): Promise<void> {
+  if (!isExpanded.value || !needsDetails.value || loadingDetails.value) return
+  const request = ++detailRequest
+  const source = props.tool
+  loadingDetails.value = true
+  detailError.value = false
+  try {
+    const fileEdits = source.fileEdits && await Promise.all(source.fileEdits.map(readHistoryTool))
+    const explorationAttempts = source.explorationAttempts && await Promise.all(source.explorationAttempts.map(readHistoryTool))
+    const detail = await readHistoryTool(source)
+    if (request === detailRequest) detailedTool.value = { ...detail, fileEdits, explorationAttempts }
+  } catch {
+    if (request === detailRequest) detailError.value = true
+  } finally {
+    if (request === detailRequest) loadingDetails.value = false
+  }
+}
+
+watch([isExpanded, () => props.tool], () => {
+  detailRequest++
+  detailedTool.value = undefined
+  loadingDetails.value = false
+  detailError.value = false
+  void loadDetails()
+}, { immediate: true })
+onBeforeUnmount(() => { detailRequest++ })
+
+const state = computed(() => toolDisplayState(tool.value))
+const kind = computed(() => toolKind(tool.value))
+const subAgents = computed(() => subAgentsFromTool(tool.value))
 const icons = { shell: SquareTerminal, edit: Pencil, read: FileText, search: Search, image: Image, capture: Camera, browser: PanelTop, plan: ListChecks, mcp: Plug, artifact: FileOutput, other: Wrench }
 const isWaiting = computed(() => props.awaitingApproval && state.value === 'running')
 const icon = computed(() => {
@@ -33,31 +69,31 @@ const icon = computed(() => {
   if (state.value === 'interrupted') return CircleAlert
   return icons[kind.value]
 })
-const target = computed(() => toolTarget(props.tool) || (kind.value === 'other' ? props.tool.name : ''))
+const target = computed(() => toolTarget(tool.value) || (kind.value === 'other' ? tool.value.name : ''))
 const summaryTarget = computed(() => target.value.replace(/\s+/g, ' '))
-const label = computed(() => isWaiting.value ? '等待批准' : toolLabel(props.tool, state.value))
-const input = computed(() => toolInput(props.tool))
-const explorationDetails = computed(() => (props.tool.explorationAttempts ?? []).map(attempt => ({
+const label = computed(() => isWaiting.value ? '等待批准' : toolLabel(tool.value, state.value))
+const input = computed(() => toolInput(tool.value))
+const explorationDetails = computed(() => (tool.value.explorationAttempts ?? []).map(attempt => ({
   attempt,
   range: explorationAttemptRange(attempt),
   input: toolInput(attempt)
 })))
-const plan = computed(() => toolPlan(props.tool))
+const plan = computed(() => toolPlan(tool.value))
 const planStatus = {
   pending: { icon: Circle, label: '待处理' },
   running: { icon: CircleDot, label: '进行中' },
   done: { icon: Check, label: '已完成' }
 }
-const command = computed(() => commandResult(props.tool))
-const terminalOutput = computed(() => command.value?.output ?? props.tool.output)
+const command = computed(() => commandResult(tool.value))
+const terminalOutput = computed(() => command.value?.output ?? tool.value.output)
 const highlightRunning = computed(() => kind.value === 'shell' && state.value === 'running' && !isWaiting.value)
-const diffStats = computed(() => toolDiffStats(props.tool))
+const diffStats = computed(() => toolDiffStats(tool.value))
 const hasDiffBadge = computed(() => diffStats.value.addedLines > 0 || diffStats.value.removedLines > 0)
 const hasBrowserResult = computed(() => kind.value === 'browser' && state.value !== 'running'
-  && Boolean(props.tool.output || props.tool.content?.length || props.tool.structuredContent != null))
+  && Boolean(tool.value.output || tool.value.content?.length || tool.value.structuredContent != null))
 
 const MAX_INLINE_DIFF_LINES = 60
-const patches = computed(() => (props.tool.fileEdits ?? [props.tool]).flatMap((edit) =>
+const patches = computed(() => (tool.value.fileEdits ?? [tool.value]).flatMap((edit) =>
   edit.diff?.trim() ? [{ path: edit.filePath || target.value || '变更预览', diff: edit.diff }] : []))
 const diffPreview = computed(() => isExpanded.value && patches.value.length ? createToolDiffPreview(patches.value) : null)
 const inlineDiffPreview = computed(() => {
@@ -83,10 +119,10 @@ function onToggle(event: Event): void {
 }
 
 function openFullDiff(event: MouseEvent): void {
-  if (props.tool.fileEdits && diffPreview.value && event.currentTarget instanceof HTMLButtonElement) {
+  if (tool.value.fileEdits && diffPreview.value && event.currentTarget instanceof HTMLButtonElement) {
     emit('openDiffPreview', diffPreview.value, event.currentTarget)
-  } else if (props.tool.diff) {
-    emit('openDiff', props.tool.filePath || target.value || '变更预览', props.tool.diff)
+  } else if (tool.value.diff) {
+    emit('openDiff', tool.value.filePath || target.value || '变更预览', tool.value.diff)
   }
 }
 </script>
@@ -111,7 +147,11 @@ function openFullDiff(event: MouseEvent): void {
       </span>
       <ChevronRight :size="12" class="activity-chevron" aria-hidden="true" />
     </summary>
-    <div v-if="isExpanded && tool.explorationAttempts" class="tool-call-body">
+    <div v-if="isExpanded && (loadingDetails || detailError)" class="tool-call-body">
+      <span v-if="loadingDetails" role="status">正在加载工具详情</span>
+      <button v-else type="button" class="tool-action" @click="loadDetails">重试加载工具详情</button>
+    </div>
+    <div v-else-if="isExpanded && tool.explorationAttempts" class="tool-call-body">
       <section v-for="({ attempt, range, input: attemptInput }, index) in explorationDetails" :key="attempt.id" class="tool-exploration-attempt">
         <div class="tool-call-meta">
           <span>第 {{ index + 1 }} 次 · {{ toolLabel(attempt) }}</span>

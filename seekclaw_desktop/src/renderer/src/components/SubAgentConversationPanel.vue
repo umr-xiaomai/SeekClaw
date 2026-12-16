@@ -6,6 +6,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import type { SubAgentActivity, ToolActivity } from '../types'
 import { formatModelName, formatRelativeTime } from '../app-helpers'
 import { buildConversationProjection } from '../conversation-process'
+import { approachingHistoryStart, historyStartInput } from '../conversation-scroll'
 import { conversationSubAgentEmblemIndices } from '../subagent-groups'
 import type { ToolDiffPreview } from '../conversation-diffs'
 import { subAgentName, subAgentStatusLabel, type ThreadSubAgentEntry } from '../subagent-activity'
@@ -42,6 +43,7 @@ const snapshot = shallowRef(emptySubAgentConversation())
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panelRef = computed(() => panelShell.value?.element)
 const scroller = ref<HTMLElement | null>(null)
+let previousScrollTop = 0
 const followOutput = ref(true)
 const nowTick = ref(Date.now())
 let relativeTimer: ReturnType<typeof setInterval> | undefined
@@ -117,17 +119,45 @@ const panelStyle = computed(() => ({
 }))
 
 const source = createSubAgentConversationSource(window.seekclaw.daemon, (state) => {
+  const previous = snapshot.value
+  const element = scroller.value
+  const prepended = previous.loadingOlder && !state.loadingOlder
+    && previous.messages[0]?.id !== state.messages[0]?.id
+    && state.messages.some(message => message.id === previous.messages[0]?.id)
+  const scrollTop = element?.scrollTop ?? 0
+  const scrollHeight = element?.scrollHeight ?? 0
   snapshot.value = state
-  if (followOutput.value && viewMode.value === 'detail') {
+  if (prepended && element) {
     void nextTick(() => {
-      if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
+      if (snapshot.value.session === state.session && scroller.value === element) {
+        element.scrollTop = scrollTop + element.scrollHeight - scrollHeight
+        previousScrollTop = element.scrollTop
+      }
+    })
+  } else if (followOutput.value && viewMode.value === 'detail') {
+    void nextTick(() => {
+      if (scroller.value && followOutput.value) {
+        scroller.value.scrollTop = scroller.value.scrollHeight
+        previousScrollTop = scroller.value.scrollTop
+      }
     })
   }
 })
 
+const historyInput = historyStartInput(loadOlder)
+
+function loadOlder(): void {
+  if (!snapshot.value.hasOlder || snapshot.value.loadingOlder || snapshot.value.loading) return
+  followOutput.value = false
+  void source.loadOlder()
+}
+
+watch(scroller, () => { previousScrollTop = 0 })
+
 watch(() => [props.agent.id, props.agent.runId, props.agent.requestId, props.sessionId, props.workspace] as const, () => {
   viewMode.value = 'detail'
   followOutput.value = true
+  previousScrollTop = 0
   void source.select({ agent: props.agent, parentSessionId: props.sessionId, workspace: props.workspace })
 }, { immediate: true })
 
@@ -160,7 +190,11 @@ function openNestedSubAgent(child: SubAgentActivity): void {
 
 function onScroll(): void {
   const element = scroller.value
-  if (element) followOutput.value = element.scrollHeight - element.scrollTop - element.clientHeight < 64
+  if (!element) return
+  const nearStart = approachingHistoryStart(element.scrollTop, previousScrollTop)
+  previousScrollTop = element.scrollTop
+  followOutput.value = element.scrollHeight - element.scrollTop - element.clientHeight < 64
+  if (nearStart) loadOlder()
 }
 
 const { resizing, startResize, resetPanelWidth } = useWorkspaceDockResize({
@@ -284,7 +318,8 @@ onBeforeUnmount(() => {
         <span v-if="displayModel" class="subagent-detail-model" :title="rawModel">{{ displayModel }}</span>
       </header>
 
-      <div ref="scroller" class="subagent-detail-scroll" :aria-busy="snapshot.loading" @scroll="onScroll">
+      <div ref="scroller" class="subagent-detail-scroll" :aria-busy="snapshot.loading || snapshot.loadingOlder"
+        v-on="historyInput" @scroll="onScroll">
         <div class="conversation-content subagent-conversation-content">
           <div v-if="snapshot.loading && !snapshot.messages.length" class="child-empty" role="status">
             <LoaderCircle :size="20" class="child-spin" aria-hidden="true" />
@@ -296,7 +331,7 @@ onBeforeUnmount(() => {
             <div>
               <strong>暂时无法加载对话</strong>
               <p>{{ snapshot.error }}</p>
-              <button type="button" @click="source.refresh">重试</button>
+              <button type="button" @click="snapshot.olderError ? loadOlder() : source.refresh()">重试</button>
             </div>
           </div>
 
