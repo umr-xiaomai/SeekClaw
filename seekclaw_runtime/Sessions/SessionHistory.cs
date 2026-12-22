@@ -36,8 +36,11 @@ internal static class SessionHistory
 {
     public const int PageEntries = 24;
     // Older transcripts stored these runtime messages with a user role.
+    public const string ScheduledRunPrefix = ">>> [Scheduled run:";
+
     internal static IReadOnlyList<string> InternalUserPrefixes { get; } =
     [
+        ScheduledRunPrefix,
         ">>> [System Directive:",
         ">>> [output truncated]",
         ">>> [Delegated context]",
@@ -49,6 +52,10 @@ internal static class SessionHistory
 
     public static bool IsValidId(string? id) => id is { Length: > 0 and <= 128 }
         && id.Any(char.IsAsciiLetterOrDigit) && id.All(ch => IsIdCharacter(ch) || ch == '.');
+
+    /// <summary>True for the private prompt a scheduled run sends; hidden from user-visible turns.</summary>
+    public static bool IsScheduledRun(string? text) =>
+        text is not null && text.TrimStart().StartsWith(ScheduledRunPrefix, StringComparison.Ordinal);
 
     public static bool IsDirective(string text)
     {

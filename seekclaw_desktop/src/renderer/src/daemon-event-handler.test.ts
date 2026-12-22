@@ -474,4 +474,26 @@ describe('createDaemonEventHandler', () => {
     expect(thread.messages[1]!.thinkingActive).toBe(false)
     expect(thread.messages[1]!.state).toBe('streaming')
   })
+
+  it('routes scheduled run broadcasts to the schedule run handler instead of an active chat request', () => {
+    const thread: ThreadItem = {
+      id: 'thread', title: 'Scheduled', sessionId: 'session', messages: [], updatedAt: 0, running: true, requestId: 9
+    }
+    const handleScheduleRun = vi.fn()
+    const handler = createDaemonEventHandler({
+      threads: ref([thread]), activeThreadId: ref(thread.id), projects: ref([]),
+      handleScheduleUpdated: vi.fn(), handleScheduleRun, scrollToBottom: vi.fn().mockResolvedValue(undefined),
+      reloadThreadSession: vi.fn(), rememberFinishedRequest: vi.fn(),
+      isFinishedRequest: () => false, scheduleQueuedDrain: vi.fn(), reloadBackgroundThreadIfIdle: vi.fn()
+    })
+    const event: DaemonMessage = {
+      id: 0, event: 'schedule.run', data: '巡检',
+      details: { taskId: 'task-1', name: '巡检', sessionId: 'session', phase: 'started' }
+    }
+
+    handler(event)
+
+    expect(handleScheduleRun).toHaveBeenCalledExactlyOnceWith(event)
+    expect(thread).toMatchObject({ running: true, requestId: 9 })
+  })
 })

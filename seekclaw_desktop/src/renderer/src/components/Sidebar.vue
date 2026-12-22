@@ -232,8 +232,12 @@ function displayTitle(thread: ThreadItem): string {
   return thread.title
 }
 
+function threadIsBusy(thread: ThreadItem): boolean {
+  return thread.running === true || thread.scheduledRunning === true
+}
+
 function showsTaskRunningIndicator(thread: ThreadItem): boolean {
-  return thread.running === true || props.isManuallyCompacting?.(thread.id) === true
+  return threadIsBusy(thread) || props.isManuallyCompacting?.(thread.id) === true
 }
 
 function projectHasRunningTask(projectId: string): boolean {
@@ -379,18 +383,18 @@ const menuItems = computed<ContextMenuEntry[]>(() => {
     { id: 'rename', label: '重命名…', icon: Pencil },
     { id: 'settings', label: '任务设置…', icon: SlidersHorizontal },
     { type: 'separator' },
-    { id: 'fork', label: '分叉任务', icon: GitFork, disabled: !thread.sessionId || thread.running },
+    { id: 'fork', label: '分叉任务', icon: GitFork, disabled: !thread.sessionId || threadIsBusy(thread) },
     { id: 'copy', label: '复制', icon: Copy, children: [
       { id: 'copy-text', label: '复制会话内容', icon: FileText, disabled: !thread.sessionId && !thread.messages.length },
       { id: 'copy-id', label: '复制会话 ID', icon: Copy, disabled: !thread.sessionId }
     ] },
     { type: 'separator' },
-    { id: 'archive', label: '归档任务', icon: Archive, disabled: thread.running }
+    { id: 'archive', label: '归档任务', icon: Archive, disabled: threadIsBusy(thread) }
   ]
   const project = menuProject.value
   if (project) {
     const items = props.threads.filter((thread) => thread.projectId === project.id && isRealThread(thread))
-    const running = items.some((thread) => thread.running)
+    const running = items.some((thread) => threadIsBusy(thread))
     const pinned = pinnedProjectIds.value.has(project.id)
     return [
       { id: 'pin-project', label: pinned ? '取消置顶' : '置顶', icon: pinned ? PinOff : Pin, shortcut: 'P' },
@@ -406,7 +410,7 @@ const menuItems = computed<ContextMenuEntry[]>(() => {
   return [
     { id: 'new', label: '新建任务', icon: SquarePen },
     { type: 'separator' },
-    { id: 'archive-all', label: '归档全部任务…', icon: Archive, disabled: !items.length || items.some((thread) => thread.running) }
+    { id: 'archive-all', label: '归档全部任务…', icon: Archive, disabled: !items.length || items.some((thread) => threadIsBusy(thread)) }
   ]
 })
 

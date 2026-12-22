@@ -10,6 +10,7 @@ using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Execution;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Scheduling;
+using SeekClaw.Runtime.Sessions;
 using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Tools;
@@ -284,6 +285,61 @@ public sealed class LifecycleIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task ScheduledRun_HidesTriggerPromptFromVisibleHistory()
+    {
+        var client = new CapturingClient();
+        await using var runtime = Runtime(client);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        runtime.Sessions.Append(session, ChatMessage.User("original context"));
+        runtime.Sessions.Append(session, ChatMessage.Assistant("recorded"));
+        var task = runtime.Schedules.Upsert(null, "巡检", _root, "check build status", "0 9 * * *", true,
+            session.Header.Id, notificationPolicy: "changes");
+        using var http = new LlmHttpFactory();
+        await using var service = new ScheduleService(runtime.Schedules, runtime, new FileLockCoordinator(), http,
+            new CircuitBreaker(new RetryConfig()), (workspace, conversation, prompt, ct) => runtime.Agent.RunTurnAsync(conversation, workspace, prompt, ct));
+
+        await service.RunNowAsync(task.Id, CancellationToken.None);
+
+        var reloaded = runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!;
+        Assert.Equal(4, reloaded.Messages.Count);
+        var trigger = reloaded.Messages[2];
+        Assert.Equal(ChatRole.User, trigger.Role);
+        Assert.True(SessionHistory.IsDirective(trigger.Text));
+        Assert.Contains("check build status", trigger.Text);
+        Assert.Contains(client.Requests[^1].Messages, message => message.Text.Contains(">>> [Scheduled run:", StringComparison.Ordinal));
+        Assert.Equal("stable result", reloaded.Messages[3].Text);
+        Assert.Equal(ScheduleRunStatus.Success, runtime.Schedules.Get(task.Id)!.LastStatus);
+    }
+
+    [Fact]
+    public async Task ScheduledRun_NoChange_RemovesPrivateTurnFromTranscript()
+    {
+        var client = new NoChangeClient();
+        await using var runtime = Runtime(client);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        runtime.Sessions.Append(session, ChatMessage.User("original context"));
+        runtime.Sessions.Append(session, ChatMessage.Assistant("recorded"));
+        var task = runtime.Schedules.Upsert(null, "巡检", _root, "check build status", "0 9 * * *", true,
+            session.Header.Id, notificationPolicy: "changes");
+        using var events = runtime.Events.Subscribe();
+        using var http = new LlmHttpFactory();
+        await using var service = new ScheduleService(runtime.Schedules, runtime, new FileLockCoordinator(), http,
+            new CircuitBreaker(new RetryConfig()), (workspace, conversation, prompt, ct) => runtime.Agent.RunTurnAsync(conversation, workspace, prompt, ct));
+
+        await service.RunNowAsync(task.Id, CancellationToken.None);
+
+        var reloaded = runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!;
+        Assert.Equal(2, reloaded.Messages.Count);
+        var ran = runtime.Schedules.Get(task.Id)!;
+        Assert.Equal(ScheduleRunStatus.Success, ran.LastStatus);
+        Assert.Null(ran.LastOutput);
+        var published = new List<RuntimeEvent>();
+        while (events.Reader.TryRead(out var item)) published.Add(item);
+        Assert.Empty(published.OfType<ScheduledTaskCompletedEvent>());
+        Assert.Equal(2, published.OfType<ScheduledTaskRunEvent>().Count());
+    }
+
+    [Fact]
     public async Task Schedules_ClaimBeforeQueueing_AndShutdownDrainsQueuedRuns()
     {
         await using var runtime = Runtime(new CapturingClient());
@@ -530,6 +586,17 @@ public sealed class LifecycleIntegrationTests : IDisposable
             yield return new LlmCompleted(Interlocked.Increment(ref _calls) == 1
                 ? new LlmCompletion { ToolCalls = [new ToolCallRequest("read-call", toolName, args)] }
                 : new LlmCompletion { Text = "done", FinishReason = "stop" });
+        }
+    }
+
+    private sealed class NoChangeClient : ILlmClientFactory, ILlmClient
+    {
+        public string Kind => "openai";
+        public ILlmClient GetClient(string kind) => this;
+        public async IAsyncEnumerable<LlmStreamEvent> StreamAsync(LlmRequest request, [EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.Yield();
+            yield return new LlmCompleted(new LlmCompletion { Text = "[NO_CHANGE]", FinishReason = "stop" });
         }
     }
 

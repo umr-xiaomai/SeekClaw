@@ -211,4 +211,22 @@ describe('conversation process projection', () => {
     expect(projection.turns[0]?.process.map((p) => p.message.id)).toEqual(['a1'])
     expect(projection.turns[0]?.response?.message.id).toBe('a2')
   })
+
+  it('renders a scheduled run as its own assistant-only turn without showing the trigger prompt', () => {
+    const user = item('u1', 'user', 'Check the build').message
+    const answer = item('a1', 'assistant', 'The build is green.').message
+    const trigger = item('s1', 'user', '>>> [Scheduled run: task-1 · 巡检]\nCheck again\n\n[Scheduled run: task-1. ...]').message
+    const work = item('a2', 'assistant', '', { tools: [tool('read')] }).message
+    const scheduled = item('a3', 'assistant', 'Build recovered.').message
+
+    const projection = buildConversationProjection([user, answer, trigger, work, scheduled])
+
+    expect(projection.turns).toHaveLength(2)
+    expect(projection.turns[0]).toMatchObject({ id: 'turn:u1', process: [] })
+    expect(projection.turns[0]?.response?.message.id).toBe('a1')
+    expect(projection.turns[1]).toMatchObject({ id: 'turn:s1', user: null, running: false, missingFinalReply: false })
+    expect(projection.turns[1]?.process.map((entry) => entry.message.id)).toEqual(['a2'])
+    expect(projection.turns[1]?.response?.message.id).toBe('a3')
+    expect(projection.turns[1]?.response?.showFooter).toBe(true)
+  })
 })

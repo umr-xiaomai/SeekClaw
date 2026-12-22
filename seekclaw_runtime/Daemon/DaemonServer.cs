@@ -60,6 +60,10 @@ public sealed partial class DaemonServer : IAsyncDisposable
     private readonly ScheduleService _scheduler;
     private readonly Task _scheduleEventsTask;
     private readonly ConcurrentDictionary<string, byte> _titlesInFlight = new();
+    // Latest admitted native turn per conversation so scheduled prompts can steer it as hidden guidance.
+    private readonly ConcurrentDictionary<string, ActiveTurn> _activeNativeTurns = new(StringComparer.Ordinal);
+
+    private static string ActiveTurnKey(string scope, string sessionId) => string.Concat(scope, "\0", sessionId);
 
     // Configuration and workspace administration remains serialized, while agent turns
     // execute concurrently in isolated runtime instances.
@@ -132,10 +136,13 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 _sharedHttp, runtime.Usage, runtime.Events, _sharedBreaker)
             : runtime.Providers;
         // Tests inject a stub turn runner; route scheduled runs through it too so the
-        // daemon harness stays deterministic. Production keeps the isolated runtime path.
+        // daemon harness stays deterministic. Production joins an active conversation
+        // turn as hidden guidance before falling back to an isolated runtime turn.
         _scheduler = new ScheduleService(
             runtime.Schedules, runtime, _fileLocks, _sharedHttp, _sharedBreaker,
-            runTurn is null ? null : (workspace, session, prompt, ct) => runTurn(session, workspace, prompt, ct));
+            runTurn is null
+                ? (workspace, session, prompt, ct) => RunScheduledTurnAsync(workspace, session, prompt, ct)
+                : (workspace, session, prompt, ct) => runTurn(session, workspace, prompt, ct));
         _scheduleEventsTask = BroadcastScheduleEventsAsync((EventBus)_runtime.Events, _shutdown.Token);
         _admin = new DaemonAdminApi(runtime, globalWorkspace, _fileLocks, _scheduler, _shutdown.Token);
         _admin.McpStatusChanged += OnMcpStatusChanged;
@@ -204,6 +211,54 @@ public sealed partial class DaemonServer : IAsyncDisposable
             {
             }
         }
+    }
+
+    /// <summary>
+    /// A scheduled prompt behaves like a message from the user. When this conversation
+    /// already has an active native turn, join it as hidden guidance (steering) and wait
+    /// for that turn to settle; otherwise run an isolated turn as before.
+    /// </summary>
+    private async Task<AgentTurnResult> RunScheduledTurnAsync(
+        WorkspaceInfo workspace, AgentSession session, string prompt, CancellationToken ct)
+    {
+        _activeNativeTurns.TryGetValue(ActiveTurnKey(session.Scope, session.Header.Id), out var active);
+        if (active is { Backend: ExecutionBackend.Native, Cancellation.IsCancellationRequested: false, Task: { IsCompleted: false } running }
+            && active.Steering.TryEnqueue(ChatMessage.User(prompt)))
+        {
+            try { await running.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception) { /* The active turn reports its own failure to its client. */ }
+            return new AgentTurnResult(ReadSteeredScheduleOutput(workspace, session.Header.Id), false, null) { Steered = true };
+        }
+        return await ScheduleService.RunIsolatedTurnAsync(
+            _runtime, _fileLocks, _sharedHttp, _sharedBreaker, workspace, session, prompt, ct).ConfigureAwait(false);
+    }
+
+    private string ReadSteeredScheduleOutput(WorkspaceInfo workspace, string sessionId)
+    {
+        try
+        {
+            var latest = _runtime.Sessions.Load(workspace, sessionId);
+            if (latest is null) return "";
+            var start = -1;
+            for (var index = latest.Messages.Count - 1; index >= 0; index--)
+            {
+                var message = latest.Messages[index];
+                if (message.Role == ChatRole.User && SessionHistory.IsScheduledRun(message.Text))
+                {
+                    start = index;
+                    break;
+                }
+            }
+            if (start < 0) return "";
+            for (var index = latest.Messages.Count - 1; index > start; index--)
+            {
+                var message = latest.Messages[index];
+                if (message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.Text)) return message.Text;
+            }
+            return "";
+        }
+        catch { return ""; }
     }
 
     private async Task RunSchedulerAsync(CancellationToken ct)
@@ -622,6 +677,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
                                 turn = candidate;
                                 if (clientTurnId is not null)
                                     TrackTurn(turn, clientTurnId, background);
+                                if (candidate.Backend == ExecutionBackend.Native)
+                                    _activeNativeTurns[ActiveTurnKey(turnSession.Scope, turnSession.Header.Id)] = candidate;
                                 if (!resumeGoal && lease.Backend == ExecutionBackend.Native)
                                 {
                                     var binding = turnSession.Header.ModelRef;
@@ -657,6 +714,12 @@ public sealed partial class DaemonServer : IAsyncDisposable
                             if (turn is not null)
                             {
                                 context.ActiveTurns.TryRemove(id, out _);
+                                if (turn.Backend == ExecutionBackend.Native)
+                                {
+                                    var turnKey = ActiveTurnKey(turn.Session.Scope, turn.Session.Header.Id);
+                                    if (_activeNativeTurns.TryGetValue(turnKey, out var registered) && ReferenceEquals(registered, turn))
+                                        _activeNativeTurns.TryRemove(turnKey, out _);
+                                }
                                 turn.Cancellation.Dispose();
                                 if (turn.Tracking is { } tracked)
                                 {
@@ -1423,7 +1486,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
         DaemonEventSubscription Subscribe() => events.SubscribeDaemon(BroadcastEventLimit, static evt => evt is
             DetachedSubAgentEvent or SubAgentTaskChangedEvent or SubAgentConcurrencyChangedEvent or ScheduledTaskUpdatedEvent
-            or ScheduledTaskUpcomingEvent or ScheduledTaskCompletedEvent);
+            or ScheduledTaskUpcomingEvent or ScheduledTaskCompletedEvent or ScheduledTaskRunEvent);
     }
 
     private async Task ForwardScheduleEventsAsync(DaemonEventSubscription subscription, CancellationToken ct)
@@ -1461,6 +1524,19 @@ public sealed partial class DaemonServer : IAsyncDisposable
             if (evt is ScheduledTaskUpdatedEvent)
             {
                 await BroadcastAsync(0, "schedule.changed", "", _shutdown.Token).ConfigureAwait(false);
+                continue;
+            }
+            if (evt is ScheduledTaskRunEvent run)
+            {
+                var runDetails = new JsonObject
+                {
+                    ["taskId"] = run.TaskId,
+                    ["name"] = run.Name,
+                    ["phase"] = run.Phase,
+                };
+                if (!string.IsNullOrWhiteSpace(run.SessionId)) runDetails["sessionId"] = run.SessionId;
+                if (!string.IsNullOrWhiteSpace(run.Status)) runDetails["status"] = run.Status;
+                await BroadcastAsync(0, "schedule.run", run.Name, ct, runDetails).ConfigureAwait(false);
                 continue;
             }
             if (evt is ScheduledTaskUpcomingEvent upcoming)
@@ -2365,7 +2441,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         ["capabilities"] = new JsonArray(
             "chat", "image-input", "concurrent-turns", "turn-recovery", "reasoning-level", "agent.steer", "agent.steer-receipts", "agent.cancel", "agent.approval", "user-questions", "agent.mode", "workspace", "provider",
             "model", "mcp", "skill", "usage", "project", "session", "global-session", "memory", "doctor", "file-locks", "routing", "schedule", "factory-reset", "prompt-optimize", "config-status", "config-rebuild",
-            "worktree", "command-session", "lazy-skills", "mcp-auth", "mcp-content", "subagent-lifecycle", "schedule-context", "conversation-widgets", "desktop-browser", "session-goal", "mcp-tool-search", "ssh"),
+            "worktree", "command-session", "lazy-skills", "mcp-auth", "mcp-content", "subagent-lifecycle", "schedule-context", "schedule-run-events", "conversation-widgets", "desktop-browser", "session-goal", "mcp-tool-search", "ssh"),
         ["methods"] = new JsonArray(
             "ping", "protocol.info", "chat", "agent.runTurn", "agent.steer", "agent.cancel", "agent.approve", "agent.answer", "agent.turnStatus",
             "config.status", "config.rebuild",

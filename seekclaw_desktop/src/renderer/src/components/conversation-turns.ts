@@ -1,5 +1,5 @@
 import type { ChatMessage, ThreadItem } from '../types'
-import { isInternalUserMessage } from '../internal-messages'
+import { isInternalUserMessage, isScheduledRunPromptMessage } from '../internal-messages'
 
 export interface ConversationTurn {
   id: string
@@ -27,6 +27,7 @@ export function extractConversationTurns(messages: ChatMessage[] = [], earlier: 
   let currentTurnIndex = turns.length - 1
 
   for (const message of messages) {
+    if (isScheduledRunPromptMessage(message)) { currentTurnIndex = -1; continue }
     if (isInternalUserMessage(message)) continue
 
     if (message.role === 'user') {

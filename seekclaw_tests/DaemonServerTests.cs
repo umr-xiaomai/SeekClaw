@@ -1119,6 +1119,73 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ScheduledRun_WhileTurnIsActive_SteersHiddenGuidanceIntoRunningTurn()
+    {
+        var providers = new SteerGateProviders();
+        var connection = await StartServerAsync(null, providers: providers);
+        var session = _runtime!.Sessions.Create(_runtime.Workspace);
+        _runtime.Sessions.UpdateMetadata(_runtime.Workspace, session.Header.Id, title: "巡检会话");
+        var sessionId = session.Header.Id;
+
+        await connection.SendAsync(1, "chat", new JsonObject
+        {
+            ["message"] = "帮我处理当前请求",
+            ["sessionId"] = sessionId,
+            ["workspace"] = _runtime.Workspace.Root,
+        });
+        await providers.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await connection.SendAsync(2, "schedule.create", new JsonObject
+        {
+            ["name"] = "巡检构建",
+            ["prompt"] = "检查构建状态",
+            ["cron"] = "0 9 * * *",
+            ["workspace"] = _runtime.Workspace.Root,
+            ["sessionId"] = sessionId,
+        });
+        var taskId = ParseData(await connection.ReadUntilAsync(item => item["id"]?.GetValue<long>() == 2))["id"]!.GetValue<string>();
+
+        await connection.SendAsync(3, "schedule.run", new JsonObject { ["id"] = taskId });
+        await connection.ReadUntilAsync(item => item["event"]?.GetValue<string>() == "schedule.run"
+            && item["details"]?["taskId"]?.GetValue<string>() == taskId
+            && item["details"]?["phase"]?.GetValue<string>() == "started");
+        // The scheduled prompt queues behind the in-flight model request as hidden guidance.
+        await Task.Delay(150);
+        providers.ReleaseFirst.TrySetResult();
+
+        var done = await connection.ReadUntilAsync(item => item["id"]?.GetValue<long>() == 1
+            && item["event"]?.GetValue<string>() == "done");
+        Assert.Equal(sessionId, done["sessionId"]!.GetValue<string>());
+        await providers.SecondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var second = providers.Requests[1];
+        Assert.Contains(second.Messages, message => message.Role == ChatRole.User
+            && message.Text.StartsWith(SessionHistory.ScheduledRunPrefix, StringComparison.Ordinal)
+            && message.Text.Contains("检查构建状态", StringComparison.Ordinal));
+        Assert.Contains(second.Messages, message => message.Role == ChatRole.User && message.Text == "帮我处理当前请求");
+
+        string? lastStatus = null;
+        string? lastOutput = null;
+        for (var attempt = 0; attempt < 60; attempt++)
+        {
+            var persisted = _runtime.Schedules.Get(taskId)!;
+            lastStatus = persisted.LastStatus;
+            lastOutput = persisted.LastOutput;
+            if (lastStatus is not null) break;
+            await Task.Delay(50);
+        }
+        Assert.Equal("success", lastStatus);
+        Assert.Equal("巡检结果：构建已通过", lastOutput);
+
+        var saved = _runtime.Sessions.Load(_runtime.Workspace, sessionId)!;
+        Assert.Collection(saved.Messages,
+            message => { Assert.Equal(ChatRole.User, message.Role); Assert.Equal("帮我处理当前请求", message.Text); },
+            message => { Assert.Equal(ChatRole.Assistant, message.Role); Assert.Equal("先处理你的请求", message.Text); },
+            message => { Assert.Equal(ChatRole.User, message.Role); Assert.True(SessionHistory.IsScheduledRun(message.Text)); Assert.Contains("检查构建状态", message.Text); },
+            message => { Assert.Equal(ChatRole.Assistant, message.Role); Assert.Equal("巡检结果：构建已通过", message.Text); });
+    }
+
+    [Fact]
     public async Task ActiveChat_AcceptsSteeringWithoutCancellingTheTurn()
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2287,6 +2354,40 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
 
         public IReadOnlyList<HealthCheckResult> RunChecks(WorkspaceInfo workspace)
             => inner.RunChecks(workspace);
+    }
+
+    private sealed class SteerGateProviders : IProviderManager
+    {
+        private static readonly ModelInfo Model = new(new ProviderConfig { Id = "steer-test" },
+            new ModelConfig { Id = "steer-model", ContextWindow = 128_000, MaxOutput = 1024 });
+        public List<LlmRequest> Requests { get; } = [];
+        public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ModelInfo ResolveActive(WorkspaceConfig? workspace = null) => Model;
+        public IReadOnlyList<ModelInfo> BuildCandidates(WorkspaceConfig? workspace = null) => [Model];
+        public async IAsyncEnumerable<LlmStreamEvent> StreamAsync(Func<ModelInfo, LlmRequest> requestFactory,
+            WorkspaceConfig? workspace, [EnumeratorCancellation] CancellationToken ct,
+            Func<ModelInfo, bool>? candidateFilter = null, ModelInfo? pinnedModel = null)
+        {
+            var request = requestFactory(Model);
+            var index = Requests.Count;
+            Requests.Add(request);
+            if (index == 0)
+            {
+                FirstStarted.TrySetResult();
+                await ReleaseFirst.Task.WaitAsync(ct);
+                yield return new LlmCompleted(new LlmCompletion { Text = "先处理你的请求", FinishReason = "stop" });
+            }
+            else
+            {
+                SecondStarted.TrySetResult();
+                yield return new LlmCompleted(new LlmCompletion { Text = "巡检结果：构建已通过", FinishReason = "stop" });
+            }
+            await Task.CompletedTask;
+        }
+        public Task<(bool Success, string Detail, double LatencyMs)> TestModelAsync(ModelInfo model, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<string>> FetchModelsAsync(ProviderConfig provider, string? url = null, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     private sealed class StubTitleProviders(LlmCompletion reply, bool titleFails = false, LlmCompletion? followUp = null) : IProviderManager

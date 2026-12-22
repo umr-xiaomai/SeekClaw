@@ -210,12 +210,46 @@ public sealed class ScheduleTests : IDisposable
 
         await service.RunNowAsync(task.Id, CancellationToken.None);
 
-        var completed = Assert.IsType<ScheduledTaskCompletedEvent>(await events.Reader.ReadAsync());
+        var published = new List<RuntimeEvent>();
+        while (events.Reader.TryRead(out var item)) published.Add(item);
+        var started = Assert.Single(published.OfType<ScheduledTaskRunEvent>(), item => item.Phase == "started");
+        Assert.Equal(task.Id, started.TaskId);
+        Assert.Equal("事件通知", started.Name);
+        Assert.False(string.IsNullOrWhiteSpace(started.SessionId));
+        var finished = Assert.Single(published.OfType<ScheduledTaskRunEvent>(), item => item.Phase == "finished");
+        Assert.Equal(started.SessionId, finished.SessionId);
+        Assert.Equal(ScheduleRunStatus.Success, finished.Status);
+        var completed = Assert.Single(published.OfType<ScheduledTaskCompletedEvent>());
         Assert.Equal(task.Id, completed.TaskId);
         Assert.Equal("事件通知", completed.Name);
         Assert.False(string.IsNullOrWhiteSpace(completed.SessionId));
         Assert.Equal(ScheduleRunStatus.Success, completed.Status);
         Assert.Null(completed.Error);
+        Assert.True(published.IndexOf(started) < published.IndexOf(completed));
+        Assert.True(published.IndexOf(completed) < published.IndexOf(finished));
+    }
+
+    [Fact]
+    public async Task Service_RunNow_UsesHiddenScheduledPromptPrefix()
+    {
+        var store = NewStore();
+        var runtime = SeekClawRuntime.Create(
+            _dir,
+            new ConfigStore(Path.Combine(_dir, "config-prefix.json"), Path.Combine(_dir, "state-prefix.json")),
+            Path.Combine(_dir, "runtime-prefix.db"));
+        var task = store.Upsert(null, "前缀检查", null, "检查当前状态", "0 9 * * *", false);
+        string? captured = null;
+        var service = new ScheduleService(
+            store, runtime, new FileLockCoordinator(), new LlmHttpFactory(),
+            new CircuitBreaker(new RetryConfig()),
+            (workspace, session, prompt, ct) => { captured = prompt; return Task.FromResult(new AgentTurnResult("完成", false, null)); });
+
+        await service.RunNowAsync(task.Id, CancellationToken.None);
+
+        Assert.NotNull(captured);
+        Assert.StartsWith($">>> [Scheduled run: {task.Id}", captured);
+        Assert.Contains("检查当前状态", captured);
+        Assert.True(SessionHistory.IsDirective(captured!));
     }
 
     [Fact]

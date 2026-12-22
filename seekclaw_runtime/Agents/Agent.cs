@@ -29,6 +29,8 @@ namespace SeekClaw.Runtime.Agents;
 public sealed record AgentTurnResult(string Text, bool Cancelled, string? Error, Task? Maintenance = null)
 {
     public bool Paused { get; init; }
+    /// <summary>True when a scheduled prompt joined an already running turn as hidden guidance.</summary>
+    public bool Steered { get; init; }
     /// <summary>A stable pause category: step_limit, output_limit, goal_paused, ultra_pending, or verification_failed.</summary>
     public string? StopReason { get; init; }
     internal string? TitleReply { get; init; }
@@ -922,7 +924,11 @@ public sealed partial class Agent(
 
     private void PublishSteering(IReadOnlyList<ChatMessage> messages)
     {
-        foreach (var message in messages) events.Publish(new UserSteerEvent(message.Text));
+        // A scheduled prompt is delivered through the same guidance path as user
+        // steering, but it stays invisible to the transcript UI and its clients.
+        foreach (var message in messages)
+            if (!SessionHistory.IsScheduledRun(message.Text))
+                events.Publish(new UserSteerEvent(message.Text));
     }
 
     private static void ResetRepeatToolTracking(ref string? lastToolName, ref string? lastToolArgs, ref int count)

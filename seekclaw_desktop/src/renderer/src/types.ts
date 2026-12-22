@@ -267,6 +267,10 @@ export interface ThreadItem {
   pinned?: boolean
   /** True while this task has an agent turn running, independent of the selected task. */
   running?: boolean
+  /** True while a scheduled run is executing (or waiting to execute) in this task. */
+  scheduledRunning?: boolean
+  /** Name of the scheduled task currently running in this task. */
+  scheduledRunName?: string
   /** Local request id used to cancel this task without affecting other tasks. */
   requestId?: number
   /** Request ids whose terminal events have already been applied. Used to ignore

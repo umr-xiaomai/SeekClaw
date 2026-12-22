@@ -50,6 +50,7 @@ export type DaemonEventName =
   | 'bye'
   | 'schedule.updated'
   | 'schedule.changed'
+  | 'schedule.run'
   | 'subagent.updated'
   | 'subagent.concurrency.changed'
   | 'schedule.upcoming'

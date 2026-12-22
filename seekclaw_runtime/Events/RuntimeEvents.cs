@@ -115,6 +115,14 @@ public sealed record VerificationCompletedEvent(bool Success, string Summary, in
 /// <summary>Emitted when a scheduled task enters the one-minute pre-run window.</summary>
 public sealed record ScheduledTaskUpdatedEvent : RuntimeEvent;
 
+/// <summary>Emitted when a scheduled run starts or settles so clients can show its session as running.</summary>
+public sealed record ScheduledTaskRunEvent(
+    string TaskId,
+    string Name,
+    string? SessionId,
+    string Phase,
+    string? Status = null) : RuntimeEvent;
+
 public sealed record SubAgentTaskChangedEvent(string ParentSessionId, string TaskId, string Status) : RuntimeEvent
 {
     public string? RunId { get; init; }

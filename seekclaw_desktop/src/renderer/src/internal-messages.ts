@@ -1,6 +1,9 @@
 import type { ChatMessage } from './types'
 
+const SCHEDULED_RUN_PREFIX = '>>> [Scheduled run:'
+
 const HIDDEN_SYSTEM_PREFIXES = [
+  SCHEDULED_RUN_PREFIX,
   '>>> [Delegated context]',
   '>>> [output truncated]',
   '>>> [System Directive:',
@@ -21,6 +24,11 @@ export function isHiddenSystemUserMessage(message: Pick<ChatMessage, 'role' | 'c
   if (message.role !== 'user') return false
   const text = (message.content ?? '').trimStart()
   return HIDDEN_SYSTEM_PREFIXES.some((prefix) => text.startsWith(prefix))
+}
+
+/** Scheduled runs start a new assistant-only turn; their private trigger prompt is never shown. */
+export function isScheduledRunPromptMessage(message: Pick<ChatMessage, 'role' | 'content'>): boolean {
+  return message.role === 'user' && (message.content ?? '').trimStart().startsWith(SCHEDULED_RUN_PREFIX)
 }
 
 export function isVerificationPromptUserMessage(message: Pick<ChatMessage, 'role' | 'content'>): boolean {

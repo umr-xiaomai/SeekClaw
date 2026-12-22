@@ -49,6 +49,7 @@ import ConfirmDialog from './components/ConfirmDialog.vue'
 import AcpHistoryPreview from './components/AcpHistoryPreview.vue'
 import { restoreAcpHistoryDraft, useAcpHistoryConsent, type AcpHistoryConsent } from './acp-history-consent'
 import ConversationProcess from './components/ConversationProcess.vue'
+import BackgroundTasksBar from './components/BackgroundTasksBar.vue'
 import SubAgentConversationPanel from './components/SubAgentConversationPanel.vue'
 import SubAgentConcurrencyControl from './components/SubAgentConcurrencyControl.vue'
 import ConversationBrowserPanel from './components/ConversationBrowserPanel.vue'
@@ -998,6 +999,12 @@ const concurrencyScope = computed(() => {
     || (thread.projectId && !activeProject.value)) return
   return sessionScope(thread, activeProject.value)
 })
+const backgroundTasksTarget = computed(() => {
+  const thread = activeThread.value
+  if (!thread?.sessionId || thread.archived || conversationLoading.value
+    || acpEnabled.value || acpSwitching.value || (thread.projectId && !activeProject.value)) return undefined
+  return { sessionId: thread.sessionId, scope: sessionScope(thread, activeProject.value), contextKey: thread.id }
+})
 const compactSessionTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
 const sessionSpeedFormatter = new Intl.NumberFormat('en', { maximumFractionDigits: 1, useGrouping: false })
 const composerSessionStats = computed(() => {
@@ -1462,6 +1469,38 @@ watch([scrollArea, conversationContent], () => {
 
 async function handleScheduleUpdated(): Promise<void> {
   if (!daemonState.value.connected) return
+  await refreshAllProjectSessions().catch(() => undefined)
+}
+
+async function handleScheduleRun(event: DaemonMessage): Promise<void> {
+  if (!daemonState.value.connected) return
+  const details = event.details ?? {}
+  const sessionId = typeof details.sessionId === 'string' ? details.sessionId : ''
+  const phase = typeof details.phase === 'string' ? details.phase : ''
+  const name = typeof details.name === 'string' ? details.name : ''
+  if (!sessionId) return
+  if (phase === 'started') {
+    let thread = threads.value.find((item) => item.sessionId === sessionId)
+    if (!thread) {
+      // Independent schedules create their conversation right before the first run.
+      await refreshAllProjectSessions().catch(() => undefined)
+      thread = threads.value.find((item) => item.sessionId === sessionId)
+    }
+    if (thread) {
+      thread.scheduledRunning = true
+      thread.scheduledRunName = name || undefined
+    }
+    return
+  }
+  if (phase !== 'finished') return
+  const thread = threads.value.find((item) => item.sessionId === sessionId)
+  if (thread) {
+    thread.scheduledRunning = false
+    thread.scheduledRunName = undefined
+    if (thread.sessionLoaded && !thread.running) {
+      await reloadThreadSession(thread, projects.value.find((project) => project.id === thread.projectId))
+    }
+  }
   await refreshAllProjectSessions().catch(() => undefined)
 }
 
@@ -3513,6 +3552,7 @@ const handleDaemonEvent = createDaemonEventHandler({
     return { status: record.status, output: record.error || record.output, childSessionId: record.sessionId }
   },
   handleScheduleUpdated,
+  handleScheduleRun,
   scrollToBottom,
   reloadThreadSession,
   rememberFinishedRequest,
@@ -4507,6 +4547,11 @@ watch(theme, applyTheme)
                 <ConversationCompactionNotice v-for="row in compactionsByTurn.get(turn.id)" :key="row.id"
                   :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
                   data-compaction-source="manual" />
+                <BackgroundTasksBar v-if="turn.id === conversationTurns.at(-1)?.id && backgroundTasksTarget"
+                  :session-id="backgroundTasksTarget.sessionId" :scope="backgroundTasksTarget.scope"
+                  :context-key="backgroundTasksTarget.contextKey"
+                  :scheduled-running="activeThread?.scheduledRunning === true"
+                  :running-name="activeThread?.scheduledRunName" />
               </div>
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.bottomPad}px` }" />
             </div>

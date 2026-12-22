@@ -178,6 +178,8 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
         string? sessionId = null;
         var entered = false;
         var timeoutSeconds = 60;
+        string? terminalStatus = null;
+        var runStarted = false;
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
         var runCt = runCts.Token;
 
@@ -212,37 +214,62 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
                 _runtime.Sessions.UpdateMetadata(workspace, session.Header.Id, title: $"{task.Name}（计划任务）");
             if (task.RunInWorktree && _runtime.Worktrees.Get(workspace.Root, session.Header.Id) is null)
                 await _runtime.Worktrees.CreateAsync(workspace.Root, session.Header.Id, ct: runCt).ConfigureAwait(false);
-            var prompt = task.Prompt + $"\n\n[Scheduled run: {task.Id}. To stop this follow-up, use schedule action complete with this ID. "
-                + "If there is no meaningful change to report, respond exactly [NO_CHANGE].]";
+            _runtime.Events.Publish(new ScheduledTaskRunEvent(task.Id, task.DisplayName, sessionId, "started"));
+            runStarted = true;
+            var prompt = ScheduledPrompt(task);
             var result = await _turnRunner(workspace, session, prompt, runCt).ConfigureAwait(false);
             if (result.Maintenance is { } maintenance) await maintenance.ConfigureAwait(false);
+            if (IsNoChange(result) && !result.Steered) DiscardNoChangeTurn(workspace, session, task.Id);
             var errorMessage = result.Cancelled && runCt.IsCancellationRequested && !ct.IsCancellationRequested && string.IsNullOrWhiteSpace(result.Error)
                 ? $"任务执行超过 {timeoutSeconds} 秒，已中止"
                 : result.Error;
-            RecordRun(
-                task.Id,
-                sessionId,
-                result.Cancelled ? ScheduleRunStatus.Cancelled : result.Error is null ? ScheduleRunStatus.Success : ScheduleRunStatus.Error,
-                errorMessage,
-                result.Text);
+            terminalStatus = result.Cancelled ? ScheduleRunStatus.Cancelled : result.Error is null ? ScheduleRunStatus.Success : ScheduleRunStatus.Error;
+            RecordRun(task.Id, sessionId, terminalStatus, errorMessage, result.Text);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            RecordRun(task.Id, sessionId, ScheduleRunStatus.Cancelled, "任务已取消");
+            terminalStatus = ScheduleRunStatus.Cancelled;
+            RecordRun(task.Id, sessionId, terminalStatus, "任务已取消");
         }
         catch (OperationCanceledException) when (runCt.IsCancellationRequested)
         {
-            RecordRun(task.Id, sessionId, ScheduleRunStatus.Cancelled, $"任务执行超过 {timeoutSeconds} 秒，已中止");
+            terminalStatus = ScheduleRunStatus.Cancelled;
+            RecordRun(task.Id, sessionId, terminalStatus, $"任务执行超过 {timeoutSeconds} 秒，已中止");
         }
         catch (Exception ex)
         {
-            RecordRun(task.Id, sessionId, ScheduleRunStatus.Error, ex.Message);
+            terminalStatus = ScheduleRunStatus.Error;
+            RecordRun(task.Id, sessionId, terminalStatus, ex.Message);
         }
         finally
         {
             _running.TryRemove(task.Id, out _);
+            if (runStarted)
+                _runtime.Events.Publish(new ScheduledTaskRunEvent(task.Id, task.DisplayName, sessionId, "finished", terminalStatus));
             if (entered) _gate.Release();
             backendLease?.Dispose();
+        }
+    }
+
+    internal static string ScheduledPrompt(ScheduledTask task) =>
+        $">>> [Scheduled run: {task.Id} · {task.DisplayName}]\n" + task.Prompt
+        + $"\n\n[Scheduled run: {task.Id}. To stop this follow-up, use schedule action complete with this ID. "
+        + "If there is no meaningful change to report, respond exactly [NO_CHANGE].]";
+
+    internal static bool IsNoChange(AgentTurnResult result) =>
+        string.Equals(result.Text?.Trim(), "[NO_CHANGE]", StringComparison.Ordinal);
+
+    // A no-change run is only recorded on the schedule. Its private trigger prompt and
+    // the [NO_CHANGE] reply are removed from the transcript so the conversation stays clean.
+    private void DiscardNoChangeTurn(WorkspaceInfo workspace, AgentSession session, string taskId)
+    {
+        var prefix = $">>> [Scheduled run: {taskId}";
+        for (var index = session.Messages.Count - 1; index >= 0; index--)
+        {
+            var message = session.Messages[index];
+            if (message.Role != ChatRole.User || !message.Text.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            _runtime.Sessions.Truncate(workspace, session.Header.Id, index);
+            return;
         }
     }
 
@@ -255,12 +282,13 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
     {
         var previous = _store.Get(id);
         if (previous is null) return null; // Deleting a schedule does not invalidate an in-flight turn.
-        var updated = _store.RecordRun(id, status, error, output);
+        var noChange = string.Equals(output?.Trim(), "[NO_CHANGE]", StringComparison.Ordinal);
+        var updated = _store.RecordRun(id, status, error, noChange ? null : output);
         if (updated is null) return null;
         var changed = updated.LastStatus != previous.LastStatus || updated.LastError != previous.LastError || updated.LastOutput != previous.LastOutput;
         var notify = updated.NotificationPolicy == "always"
             || updated.NotificationPolicy == "failures" && status is ScheduleRunStatus.Error or ScheduleRunStatus.Cancelled
-            || updated.NotificationPolicy == "changes" && changed && (status != ScheduleRunStatus.Success || output?.Trim() != "[NO_CHANGE]");
+            || updated.NotificationPolicy == "changes" && changed && (status != ScheduleRunStatus.Success || !noChange);
         if (notify) _runtime.Events.Publish(new ScheduledTaskCompletedEvent(
             updated.Id, updated.DisplayName, sessionId, status, updated.LastError, updated.LastOutput));
         else _runtime.Events.Publish(new ScheduledTaskUpdatedEvent());
@@ -277,15 +305,20 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
         return _runtime.Workspaces.CreateGlobal();
     }
 
-    private async Task<AgentTurnResult> RunIsolatedTurnAsync(
+    private Task<AgentTurnResult> RunIsolatedTurnAsync(
+        WorkspaceInfo workspace, AgentSession session, string prompt, CancellationToken ct) =>
+        RunIsolatedTurnAsync(_runtime, _fileLocks, _sharedHttp, _sharedBreaker, workspace, session, prompt, ct);
+
+    internal static async Task<AgentTurnResult> RunIsolatedTurnAsync(
+        SeekClawRuntime runtime, IFileLockCoordinator fileLocks, LlmHttpFactory sharedHttp, CircuitBreaker sharedBreaker,
         WorkspaceInfo workspace, AgentSession session, string prompt, CancellationToken ct)
     {
         var owner = $"{session.Header.Id}/{Guid.NewGuid().ToString("N")[..8]}";
-        await using var turnRuntime = SeekClawRuntime.CreateIsolated(workspace, _fileLocks, owner, services =>
+        await using var turnRuntime = SeekClawRuntime.CreateIsolated(workspace, fileLocks, owner, services =>
         {
-            services.AddSingleton<ILlmHttpFactory>(_sharedHttp);
-            services.AddSingleton(_sharedBreaker);
-            _runtime.ShareTaskServices(services);
+            services.AddSingleton<ILlmHttpFactory>(sharedHttp);
+            services.AddSingleton(sharedBreaker);
+            runtime.ShareTaskServices(services);
         });
         turnRuntime.Prompts.SetWorkspaceRoot(workspace.IsGlobal ? null : workspace.PromptsDir);
         turnRuntime.Skills.Attach(workspace);

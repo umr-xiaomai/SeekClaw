@@ -26,6 +26,7 @@ const onlyWorkspaceSettings = process.env.SEEKCLAW_VISUAL_ONLY_WORKSPACE_SETTING
 const onlyProviderEditor = process.env.SEEKCLAW_VISUAL_ONLY_PROVIDER_EDITOR === '1'
 const onlyArchiveDelete = process.env.SEEKCLAW_VISUAL_ONLY_ARCHIVE_DELETE === '1'
 const onlyComposerStatus = process.env.SEEKCLAW_VISUAL_ONLY_COMPOSER_STATUS === '1'
+const onlyBackgroundTasks = process.env.SEEKCLAW_VISUAL_ONLY_BACKGROUND_TASKS === '1'
 const twoProjects = onlyComposerStatus || onlySidebarDrag
 const onlyRecovery = process.env.SEEKCLAW_VISUAL_ONLY_RECOVERY === '1'
 const onlyHistory = process.env.SEEKCLAW_VISUAL_ONLY_HISTORY === '1'
@@ -467,6 +468,17 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const recoveredText = '重连后取回的实时输出'
   const concurrencyLimits = new Map()
   if (onlyComposerStatus) concurrencyLimits.set(saved.id, 100)
+  const backgroundTaskDue = () => new Date(Date.now() + 37 * 60_000).toISOString()
+  let backgroundSchedules = []
+  let backgroundCommands = []
+  if (onlyBackgroundTasks) {
+    backgroundSchedules = [{
+      id: 'inspect-build', name: '巡检构建', workspace, sessionId: saved.id, prompt: '检查构建状态',
+      cron: '0 * * * *', enabled: true, notificationPolicy: 'changes', nextRunAt: backgroundTaskDue(),
+      createdAt: date, updatedAt: date
+    }]
+    backgroundCommands = [{ sessionId: 'cmd-preview', command: 'pnpm run dev', status: 'running', pty: false }]
+  }
   const result = data => ({ data: JSON.stringify(data) })
   const daemon = {
     'protocol.info': {
@@ -519,6 +531,24 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   })
   handle('daemon:request', async (method, params, options) => {
     requests.push({ method, params })
+    if (onlyBackgroundTasks) {
+      if (method === 'schedule.list') return result(backgroundSchedules)
+      if (method === 'command.list') return result(backgroundCommands)
+      if (method === 'schedule.toggle') {
+        const schedule = backgroundSchedules.find(item => item.id === params.id)
+        assert.ok(schedule, 'Unknown background fixture schedule ' + params.id)
+        schedule.enabled = params.enabled
+        schedule.nextRunAt = schedule.enabled ? backgroundTaskDue() : null
+        return result(schedule)
+      }
+      if (method === 'command.terminate') {
+        assert.equal(params.sessionId, saved.id)
+        const command = backgroundCommands.find(item => item.sessionId === params.commandId)
+        assert.ok(command, 'Unknown background fixture command ' + params.commandId)
+        backgroundCommands = backgroundCommands.filter(item => item !== command)
+        return result({ sessionId: command.sessionId, status: 'cancelled' })
+      }
+    }
     if (method === 'advanced.get') return result({
       networkEnabled: true, worktreesEnabled: visualWorktreesEnabled, crossSessionMemoryEnabled: false,
       failoverEnabled: false, deepSeekOptimizationEnabled: false, computerUseEnabled: false, computerUseDriver: 'auto'
@@ -3070,6 +3100,78 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('PASS: concurrency, draft persistence, offline input, turn reconnect, scoped stop and explicit queue resume')
   }
 
+  async function backgroundTasksScenario() {
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' }
+    ] })
+    const bar = '.background-tasks-trigger'
+    const popover = '.background-tasks-popover'
+    const barText = () => evaluate(s => document.querySelector(s)?.innerText.replace(/\s+/g, ' ').trim() ?? '', bar)
+    await until(() => visible(bar), 'background tasks trigger appears under the last turn')
+    await until(async () => (await barText()).includes('等待 1 个定时任务'), 'timer count is shown below the reply')
+    assert.match(await barText(), /1 个后台命令运行中/)
+    assert.match(await barText(), /37 分钟后/)
+    const shimmer = await evaluate((selector) => {
+      const label = document.querySelector(selector)
+      if (!label) return null
+      const style = getComputedStyle(label)
+      return { duration: parseFloat(style.animationDuration), name: style.animationName }
+    }, `${bar} .thinking-shimmer`)
+    assert.ok(shimmer && shimmer.duration >= 3 && shimmer.name !== 'none',
+      'status label uses the slow shared shimmer: ' + JSON.stringify(shimmer))
+    const belowReply = await evaluate((trigger) => {
+      const button = document.querySelector(trigger)
+      const reply = document.querySelector('.turn-response-host')
+      if (!button || !reply) return false
+      return button.getBoundingClientRect().top >= reply.getBoundingClientRect().bottom - 1
+    }, bar)
+    assert.ok(belowReply, 'indicator sits below the last assistant reply')
+    await layout('background tasks bar', [bar])
+    await screenshot('background-tasks-bar')
+
+    await click(bar)
+    await until(() => visible(popover), 'background tasks popover opens')
+    await until(() => findText(`${popover} .background-task-title`, '巡检构建'), 'bound schedule is listed')
+    await until(() => findText(`${popover} .background-task-title`, 'pnpm run dev'), 'running command is listed')
+    const meta = await evaluate(s => [...document.querySelectorAll(s)].map(el => el.innerText.replace(/\s+/g, ' ').trim()),
+      `${popover} .background-task-meta`)
+    assert.ok(meta.some(text => text.includes('每小时') && text.includes('37 分钟后')), 'schedule shows its cadence and countdown: ' + meta.join(' | '))
+    assert.ok(meta.includes('后台命令 · 运行中'), 'command shows its background state')
+    await layout('background tasks popover', [popover])
+    await screenshot('background-tasks-popover')
+
+    contents.send('daemon:event', { id: 0, event: 'schedule.run', data: '巡检构建',
+      details: { taskId: 'inspect-build', name: '巡检构建', sessionId: saved.id, phase: 'started' } })
+    await until(() => visible('.thread-row .thread-running-spinner'), 'sidebar marks the scheduled conversation as running')
+    await until(async () => (await barText()).includes('正在运行'), 'status line reports the scheduled run')
+    assert.match(await barText(), /定时任务「巡检构建」正在运行…/)
+    assert.match(await barText(), /1 个后台命令运行中/)
+    await until(async () => (await evaluate(s => [...document.querySelectorAll(s)].map(el => el.innerText),
+      `${popover} .background-task-meta`)).some(text => text.includes('正在运行')), 'popover schedule row reports the running task')
+    assert.equal(await visible('.composer-caption'), false, 'scheduled run state stays out of the composer footer')
+    await screenshot('background-tasks-running')
+    contents.send('daemon:event', { id: 0, event: 'schedule.run', data: '巡检构建',
+      details: { taskId: 'inspect-build', name: '巡检构建', sessionId: saved.id, phase: 'finished', status: 'success' } })
+    await until(async () => !(await visible('.thread-row .thread-running-spinner')), 'finished scheduled run clears the sidebar spinner')
+    await until(async () => (await barText()).includes('等待 1 个定时任务'), 'status line returns to the waiting countdown')
+    assert.doesNotMatch(await barText(), /正在运行/)
+    await until(async () => (await evaluate(s => [...document.querySelectorAll(s)].map(el => el.innerText),
+      `${popover} .background-task-meta`)).some(text => text.includes('37 分钟后')), 'popover schedule row returns to its countdown')
+
+    await click(`${popover} .background-task-action[title="暂停"]`)
+    await until(() => requests.some(({ method }) => method === 'schedule.toggle'), 'pause reaches the daemon')
+    await until(async () => !(await barText()).includes('定时任务'), 'paused schedule leaves the waiting list')
+    assert.match(await barText(), /1 个后台命令运行中/)
+    assert.equal(await visible(`${popover} .background-task-row`), true)
+    await screenshot('background-tasks-after-pause')
+
+    await click(`${popover} .background-task-action[title="停止"]`)
+    await until(() => requests.some(({ method }) => method === 'command.terminate'), 'stop reaches the daemon')
+    await until(async () => !(await visible(bar)), 'indicator hides after all background tasks end')
+    assert.equal(await visible(popover), false)
+    console.log('PASS: background tasks indicator, popover pause/stop controls and scheduled run running state')
+  }
+
   async function composerStatusScenario() {
     const footer = '.composer-region > .composer-status-row'
     const trigger = `${footer} .context-window-trigger`
@@ -4962,6 +5064,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (onlyComposerStatus) {
       activeScenario = 'composer status and context usage'
       await composerStatusScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyBackgroundTasks) {
+      activeScenario = 'background tasks and scheduled run state'
+      await backgroundTasksScenario()
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
       return
     }

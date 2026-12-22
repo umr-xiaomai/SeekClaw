@@ -1,5 +1,5 @@
 import type { ChatMessage, ConversationWidget, ToolActivity } from './types'
-import { isHiddenSystemUserMessage, isInternalUserMessage, isVerificationPromptUserMessage } from './internal-messages'
+import { isHiddenSystemUserMessage, isInternalUserMessage, isScheduledRunPromptMessage, isVerificationPromptUserMessage } from './internal-messages'
 import { widgetsAtTurnTails } from './conversation-widgets'
 
 /** Presentation metadata already produced by the conversation view. */
@@ -66,6 +66,12 @@ export function projectConversationTurns<T extends ConversationProcessItem>(
   let activeTurn: (typeof turns)[number] | undefined
   let afterVerification = false
   for (const rawItem of items) {
+    if (isScheduledRunPromptMessage(rawItem.message)) {
+      // The trigger prompt is private, but the assistant work after it is its own turn.
+      afterVerification = false
+      turns.push({ id: `turn:${rawItem.message.id}`, user: null, assistants: [], entries: [] })
+      continue
+    }
     if (isHiddenSystemUserMessage(rawItem.message)) {
       if (isVerificationPromptUserMessage(rawItem.message)) afterVerification = true
       continue
@@ -93,10 +99,11 @@ export function projectConversationTurns<T extends ConversationProcessItem>(
     turn.entries.push(item)
   }
 
-  return turns.map((turn, index) => {
+  const visibleTurns = turns.filter((turn) => turn.user !== null || turn.assistants.length > 0)
+  return visibleTurns.map((turn, index) => {
     // A stale assistant id can briefly survive the newly appended user bubble.
     // Only the latest user turn can own live work; never relabel its predecessor.
-    const running = options.running === true && index === turns.length - 1 && (!options.assistantId
+    const running = options.running === true && index === visibleTurns.length - 1 && (!options.assistantId
       || turn.assistants.length === 0
       || turn.assistants.some((item) => item.message.id === options.assistantId))
     const tail = turn.assistants.at(-1)
@@ -179,7 +186,8 @@ export function projectConversationItems(
   rawMessages: readonly ChatMessage[],
   options: { running?: boolean; activeTurnStartId?: string } = {}
 ): ConversationProcessItem[] {
-  const messages = rawMessages.filter((message) => !isHiddenSystemUserMessage(message))
+  const messages = rawMessages.filter((message) =>
+    !isHiddenSystemUserMessage(message) || isScheduledRunPromptMessage(message))
   const afterVerificationIds = new Set<string>()
   let afterVerification = false
   for (const message of rawMessages) {

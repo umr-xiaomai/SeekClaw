@@ -22,6 +22,7 @@ export interface DaemonEventContext {
   activeThreadId: Ref<string>
   projects: Ref<ProjectItem[]>
   handleScheduleUpdated: () => Promise<void> | void
+  handleScheduleRun?: (event: DaemonMessage) => Promise<void> | void
   scrollToBottom: (smooth?: boolean, force?: boolean) => Promise<void>
   reloadThreadSession: (thread: ThreadItem, project?: ProjectItem) => Promise<void>
   rememberFinishedRequest: (thread: ThreadItem, requestId: number) => void
@@ -144,6 +145,10 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
     if (event.event === 'schedule.upcoming') return
     if (event.event === 'schedule.updated') {
       void handleScheduleUpdated()
+      return
+    }
+    if (event.event === 'schedule.run') {
+      void context.handleScheduleRun?.(event)
       return
     }
     // Durable child tasks can finish after the parent chat request has ended.
