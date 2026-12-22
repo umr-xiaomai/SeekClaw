@@ -3676,13 +3676,20 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       const second = await new Promise(resolve => requestAnimationFrame(() => resolve(sample())))
       return second?.every((value, index) => value === first[index]) ?? false
     }, panel, selector, name), label)
-    const open = async () => {
+    const open = async (motion = false) => {
       await waitForOpenTarget(more, undefined, 'browser panel is gone and more actions has a stable hit target')
       await click(more)
       await until(menuReady, 'more conversation actions opens')
       await waitForOpenTarget(browserMenuItem, browserMenuItemText, 'the conversation browser menu item has a stable hit target')
       await toggleBrowser()
+      if (motion) await until(() => evaluate(s => {
+        const dock = document.querySelector(s)
+        return Boolean(dock?.classList.contains('side-panel-enter-active') &&
+          getComputedStyle(dock).transitionProperty.includes('transform'))
+      }, panel), 'conversation browser enters with a slide transition')
       await until(() => visible(panel), 'conversation browser opens')
+      await until(() => evaluate(s => !document.querySelector(s)?.classList.contains('side-panel-enter-active'), panel),
+        'conversation browser entrance settles')
     }
     const metrics = () => evaluate(s => {
       const rect = el => el.getBoundingClientRect().toJSON()
@@ -3737,7 +3744,17 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       }
     }
 
-    await open()
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' },
+    ] })
+    await until(() => evaluate(() => matchMedia('(prefers-reduced-motion: no-preference)').matches),
+      'browser panel motion preference applies')
+    await open(true)
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' },
+    ] })
+    await until(() => evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches),
+      'browser panel motion preference restores reduced motion')
     await checkBrowserBounds('split browser')
     await layout('conversation browser', [collapse, add, expand, tab(first), tab(second), address, external, selectors.composer])
     const browserFonts = await evaluate((...controls) => controls.map(s => getComputedStyle(document.querySelector(s)).fontFamily), tab(first), address)
@@ -4142,12 +4159,27 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
 
     await evaluate(() => window.dispatchEvent(new CustomEvent('seekclaw:image-preview-open', {
       detail: {
-        src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQlVIBAACbAFSo0dzGAAAAAElFTkSuQmCC',
-        name: '离线图片预览',
+        src: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NDAiIGhlaWdodD0iNDAwIiB2aWV3Qm94PSIwIDAgNjQwIDQwMCI+PHJlY3Qgd2lkdGg9IjY0MCIgaGVpZ2h0PSI0MDAiIGZpbGw9IiNlOGYwZmIiLz48Y2lyY2xlIGN4PSIzMjAiIGN5PSIyMDAiIHI9Ijk2IiBmaWxsPSIjM2I4MmY2Ii8+PC9zdmc+',
+        name: '图片预览',
       },
     })))
-    await until(async () => await visible('.image-preview-panel') && !(await visible(panel)) && browserLayout === null,
-      'image preview suspends the browser and clears native bounds')
+    await until(async () => await visible('.image-preview-panel') && !(await visible(panel)) && browserLayout === null &&
+      !await evaluate(() => document.querySelector('.image-preview-panel')?.classList.contains('side-panel-enter-active')),
+    'image preview finishes entering, suspends the browser and clears native bounds')
+    const imageScale = '.image-preview-panel .workspace-image-scale'
+    const imageViewport = '.image-preview-panel .workspace-image-viewport'
+    const readScale = () => evaluate(s => Number.parseInt(document.querySelector(s)?.textContent ?? '', 10), imageScale)
+    await until(async () => Number.isFinite(await readScale()), 'image preview loads at fit scale')
+    const initialScale = await readScale()
+    const imagePoint = await controlPoint(imageViewport, undefined, false)
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...imagePoint })
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...imagePoint, deltaX: 0, deltaY: -120 })
+    await until(async () => await readScale() > initialScale &&
+      await evaluate(s => document.querySelector(s).scrollLeft > 0, imageViewport),
+    'mouse wheel zooms and anchors the image in')
+    const zoomedScale = await readScale()
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...imagePoint, deltaX: 0, deltaY: 120 })
+    await until(async () => await readScale() < zoomedScale, 'mouse wheel zooms the image out')
     await click('.image-preview-panel .workspace-side-panel-dismiss')
     await until(() => visible(panel), 'browser resumes after closing image preview')
     await checkBrowserBounds('after image preview', { width: draggedWidth })
@@ -5757,7 +5789,17 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await settingsFooterScenario()
     activeScenario = 'wide and narrow layout and picker smoke checks'
 
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' },
+    ] })
+    await until(() => evaluate(() => matchMedia('(prefers-reduced-motion: no-preference)').matches),
+      'panel motion preference applies')
     await click('button[aria-label="查看代码更改"]')
+    await until(() => evaluate(() => {
+      const panel = document.querySelector('.git-panel')
+      return Boolean(panel?.classList.contains('side-panel-enter-active') &&
+        getComputedStyle(panel).transitionProperty.includes('transform'))
+    }), 'work panel enters with a slide transition')
     await until(() => findText('.diff-card-filename', 'desktop.ts'), 'fixture Git changes')
     await screenshot('04-wide-work-panel')
     await layout('wide work panel', [selectors.composer, selectors.send, 'button[aria-label="关闭 Git 面板"]'])
@@ -5765,7 +5807,19 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       document.querySelector('.git-panel').getBoundingClientRect().left)
     assert.ok(overlap <= 1, `Work panel covers ${overlap}px of the chat column`)
     await click('button[aria-label="关闭 Git 面板"]')
+    await until(() => evaluate(() => {
+      const panel = document.querySelector('.git-panel')
+      if (!panel?.classList.contains('side-panel-leave-active')) return false
+      const style = getComputedStyle(panel)
+      return style.transitionProperty.includes('transform') && style.transform !== 'none'
+    }), 'work panel leaves with a slide transition')
     await until(async () => !(await visible('.git-panel')), 'work panel closed')
+    console.log('PASS: work panel slides and fades on open and close')
+    await cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' },
+    ] })
+    await until(() => evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches),
+      'panel motion preference restores reduced motion')
 
     await appMenuScenario('18-wide-application-menu')
     await searchScenario()

@@ -315,16 +315,6 @@
 
 body.is-resizing-git-panel .app-body { transition: none; }
 
-/* Keep dock headers in their reserved caption space throughout the fade. */
-.workspace-content > :is(.side-panel-enter-active, .side-panel-leave-active) {
-  transition: opacity 180ms ease;
-  will-change: opacity;
-}
-
-.workspace-content > :is(.side-panel-enter-from, .side-panel-leave-to) {
-  transform: none;
-}
-
 /* Settings and the other destinations fill the shell. The rail starts at y=0
    and only the right column reserves the native drag band. */
 .app-shell--standalone .two-pane-layout { background: var(--surface); }

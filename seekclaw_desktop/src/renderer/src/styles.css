@@ -3534,7 +3534,7 @@ body.is-resizing-sidebar .app-body {
 .side-panel-enter-active,
 .side-panel-leave-active {
   overflow: hidden;
-  transition: opacity 180ms ease, transform 200ms cubic-bezier(.2, .8, .2, 1);
+  transition: opacity 180ms ease, transform 220ms cubic-bezier(.2, .8, .2, 1);
   will-change: transform, opacity;
 }
 
@@ -3549,7 +3549,7 @@ body.is-resizing-sidebar .app-body {
 .side-panel-enter-from,
 .side-panel-leave-to {
   opacity: 0;
-  transform: translateX(32px);
+  transform: translateX(24px);
 }
 
 .is-resizing-git-panel,

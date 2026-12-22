@@ -142,20 +142,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Transition name="side-panel">
-    <WorkspaceSidePanel
-      v-if="open"
-      ref="panelShell"
-      class="artifact-preview-panel"
-      :class="{ 'is-resizing': resizing }"
-      :style="{ '--artifact-panel-width': `${effectivePanelWidth}px` }"
-      :aria-label="`预览 ${artifact.title}`"
-      close-label="关闭产物预览 (Esc)"
-      resize-label="调整预览面板宽度"
-      @close="emit('close')"
-      @resize-start="startResize"
-      @resize-reset="resetPanelWidth"
-    >
+  <WorkspaceSidePanel
+    v-if="open"
+    ref="panelShell"
+    class="artifact-preview-panel"
+    :class="{ 'is-resizing': resizing }"
+    :style="{ '--artifact-panel-width': `${effectivePanelWidth}px` }"
+    :aria-label="`预览 ${artifact.title}`"
+    close-label="关闭产物预览 (Esc)"
+    resize-label="调整预览面板宽度"
+    @close="emit('close')"
+    @resize-start="startResize"
+    @resize-reset="resetPanelWidth"
+  >
       <template #header>
         <div class="artifact-preview-title">
           <span class="artifact-title-badge">
@@ -198,6 +197,5 @@ onBeforeUnmount(() => {
           referrerpolicy="no-referrer"
         />
       </div>
-    </WorkspaceSidePanel>
-  </Transition>
+  </WorkspaceSidePanel>
 </template>

@@ -567,21 +567,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Transition name="side-panel">
-    <WorkspaceSidePanel
-      ref="panelShell"
-      v-if="open"
-      class="git-panel codex-git-workbench"
-      :class="{ 'is-resizing': resizing || treeResizing }"
-      :style="panelStyle"
-      :aria-label="diffOverride ? '文件变更' : '项目 Git 工具'"
-      close-label="关闭 Git 面板"
-      resize-label="调整 Git 面板宽度"
-      @close="emit('close')"
-      @resize-start="startResize"
-      @resize-reset="resetPanelWidth"
-      @click="closeMenu(); closeBranchMenu()"
-    >
+  <WorkspaceSidePanel
+    ref="panelShell"
+    v-if="open"
+    class="git-panel codex-git-workbench"
+    :class="{ 'is-resizing': resizing || treeResizing }"
+    :style="panelStyle"
+    :aria-label="diffOverride ? '文件变更' : '项目 Git 工具'"
+    close-label="关闭 Git 面板"
+    resize-label="调整 Git 面板宽度"
+    @close="emit('close')"
+    @resize-start="startResize"
+    @resize-reset="resetPanelWidth"
+    @click="closeMenu(); closeBranchMenu()"
+  >
       <template #header>
         <div class="git-panel-title">
           <div v-if="diffOverride" class="git-header-title-badge">
@@ -1365,8 +1364,7 @@ onBeforeUnmount(() => {
           <span>{{ copyToast }}</span>
         </div>
       </Transition>
-    </WorkspaceSidePanel>
-  </Transition>
+  </WorkspaceSidePanel>
 </template>
 
 <style scoped>

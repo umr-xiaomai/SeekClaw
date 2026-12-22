@@ -310,6 +310,16 @@ function deferNativeLayoutForSidebar(): boolean {
   return true
 }
 
+function deferNativeLayoutForPanelTransition(): boolean {
+  const panel = panelRef.value
+  if (!panel || ![
+    'side-panel-enter-from', 'side-panel-enter-active',
+    'side-panel-leave-active', 'side-panel-leave-to'
+  ].some(className => panel.classList.contains(className))) return false
+  hideNativeView()
+  return true
+}
+
 function syncLayout(): void {
   if (disposed || props.suspended) return
   if (isRemoteStream.value) {
@@ -358,7 +368,7 @@ function syncLayout(): void {
     }
   }
   const captureCancelled = !overlay && cancelOverlayCapture()
-  if (deferNativeLayoutForSidebar()) return
+  if (deferNativeLayoutForSidebar() || deferNativeLayoutForPanelTransition()) return
   sendNativeLayout(rect ? { scope: props.state.scope,
     bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
     visible: hasPage && !overlay } : null)
@@ -708,7 +718,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .conversation-browser-panel {
   --workspace-panel-width: var(--browser-panel-width, 520px);
-  /* Apply the dock geometry in one step, including under reduced motion. */
+}
+/* Resize and expand geometry stays instantaneous outside the entrance/exit animation. */
+.conversation-browser-panel:not(.side-panel-enter-active, .side-panel-leave-active) {
   transition-property: none;
 }
 .conversation-browser-panel.is-expanded { width: 100%; }

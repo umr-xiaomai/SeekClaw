@@ -24,6 +24,14 @@ const imageStyle = computed(() => loaded.value ? {
   height: `${Math.max(1, Math.floor(imageSize.value.height * scale.value))}px`
 } : undefined)
 let observer: ResizeObserver | undefined
+let anchorFrame = 0
+let pendingAnchor: {
+  clientX: number
+  clientY: number
+  ratioX: number
+  ratioY: number
+  targetWidth: number
+} | null = null
 
 function measureViewport(): void {
   if (viewport.value) viewportSize.value = { width: viewport.value.clientWidth, height: viewport.value.clientHeight }
@@ -40,7 +48,51 @@ function setZoom(value: number): void {
   zoom.value = Math.max(Math.min(minZoom, fitZoom.value), Math.min(maxZoom, value))
 }
 
+function restorePendingAnchor(): void {
+  anchorFrame = 0
+  const host = viewport.value
+  const image = host?.querySelector<HTMLImageElement>('img')
+  const anchor = pendingAnchor
+  if (!host || !image?.isConnected || !anchor) {
+    pendingAnchor = null
+    return
+  }
+  const after = image.getBoundingClientRect()
+  if (Math.abs(after.width - anchor.targetWidth) > 1) {
+    anchorFrame = requestAnimationFrame(restorePendingAnchor)
+    return
+  }
+  pendingAnchor = null
+  host.scrollLeft += after.left + anchor.ratioX * after.width - anchor.clientX
+  host.scrollTop += after.top + anchor.ratioY * after.height - anchor.clientY
+}
+
+function onWheel(event: WheelEvent): void {
+  const host = viewport.value
+  if (!loaded.value || !host || event.deltaY === 0) return
+  event.preventDefault()
+
+  const image = host.querySelector<HTMLImageElement>('img')
+  const before = image?.getBoundingClientRect()
+  const beforeScale = scale.value
+  if (!image || !before?.width || !before.height) return
+  const ratioX = (event.clientX - before.left) / before.width
+  const ratioY = (event.clientY - before.top) / before.height
+  const page = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? host.clientHeight : 1
+  const delta = Math.max(-100, Math.min(100, event.deltaY * page))
+  setZoom(beforeScale * Math.exp(-delta * Math.log(1.25) / 100))
+  if (scale.value === beforeScale) return
+  pendingAnchor = {
+    clientX: event.clientX, clientY: event.clientY, ratioX, ratioY,
+    targetWidth: Math.max(1, Math.floor(imageSize.value.width * scale.value))
+  }
+  if (!anchorFrame) anchorFrame = requestAnimationFrame(restorePendingAnchor)
+}
+
 watch(() => props.src, () => {
+  if (anchorFrame) cancelAnimationFrame(anchorFrame)
+  anchorFrame = 0
+  pendingAnchor = null
   imageSize.value = { width: 0, height: 0 }
   fit.value = true
   failed.value = false
@@ -53,7 +105,10 @@ onMounted(() => {
     observer.observe(viewport.value)
   }
 })
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(() => {
+  if (anchorFrame) cancelAnimationFrame(anchorFrame)
+  observer?.disconnect()
+})
 </script>
 
 <template>
@@ -78,7 +133,7 @@ onBeforeUnmount(() => observer?.disconnect())
         </button>
       </div>
     </div>
-    <div ref="viewport" class="workspace-image-viewport" role="region" :aria-label="name" tabindex="0">
+    <div ref="viewport" class="workspace-image-viewport" role="region" :aria-label="name" tabindex="0" @wheel="onWheel">
       <div class="workspace-image-stage">
         <div v-if="failed" class="workspace-image-error" role="status">
           <ImageOff :size="20" aria-hidden="true" />无法显示图片

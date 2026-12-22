@@ -4783,32 +4783,36 @@ watch(theme, applyTheme)
             @open-diff-preview="openDiffPreview"
           />
         </Transition>
-        <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
-          :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat" :approval="activeBrowserApproval"
-          :conversation-running="busy" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="panelResize.browser"
-          @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
-          <template #leading>
-            <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"
-              type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false" @click="showSidebarFromToolbar">
-              <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
-            </button>
-            <WorkspaceSearchTrigger v-if="browserOccupiesChat && !effectiveSidebarOpen" :expanded="searchOpen" @open="openGlobalSearch" />
-          </template>
-        </ConversationBrowserPanel>
-        <WorkspaceSidePanel v-else-if="browserPanelOpen && !imagePreview" title="会话浏览器" aria-label="会话浏览器"
-          collapse-label="收起会话浏览器面板" :style="{ '--workspace-panel-width': `${effectiveRightPanelWidth}px` }"
-          @collapse="closeConversationBrowser">
-          <div class="browser-dock-empty"><strong>未打开页面</strong><span>使用工具栏打开浏览器，或让 Agent 打开页面</span></div>
-        </WorkspaceSidePanel>
+        <Transition name="side-panel">
+          <ConversationBrowserPanel v-if="visibleBrowserState" :key="visibleBrowserState.scope"
+            :state="visibleBrowserState" :width="effectiveRightPanelWidth" :expanded="browserOccupiesChat" :approval="activeBrowserApproval"
+            :conversation-running="busy" :suspended="Boolean(imagePreview)" @changed="handleBrowserState" @resize="panelResize.browser"
+            @toggle-expand="toggleBrowserExpanded" @close="closeConversationBrowser">
+            <template #leading>
+              <button v-if="browserOccupiesChat && !effectiveSidebarOpen" class="icon-button shell-sidebar-show"
+                type="button" title="显示侧栏 (Ctrl+B)" aria-label="显示侧栏" aria-expanded="false" @click="showSidebarFromToolbar">
+                <PanelLeft :size="16" :stroke-width="1.7" aria-hidden="true" />
+              </button>
+              <WorkspaceSearchTrigger v-if="browserOccupiesChat && !effectiveSidebarOpen" :expanded="searchOpen" @open="openGlobalSearch" />
+            </template>
+          </ConversationBrowserPanel>
+          <WorkspaceSidePanel v-else-if="browserPanelOpen && !imagePreview" title="会话浏览器" aria-label="会话浏览器"
+            collapse-label="收起会话浏览器面板" :style="{ '--workspace-panel-width': `${effectiveRightPanelWidth}px` }"
+            @collapse="closeConversationBrowser">
+            <div class="browser-dock-empty"><strong>未打开页面</strong><span>使用工具栏打开浏览器，或让 Agent 打开页面</span></div>
+          </WorkspaceSidePanel>
+        </Transition>
         <Transition name="side-panel">
           <BrowserResultPanel v-if="activePage === 'main' && browserResult" :key="sidePanelKey"
             :tool="browserResult.tool" :width="effectiveRightPanelWidth" :live-available="Boolean(liveBrowserResult)"
             @resize="panelResize.browser" @close="closeConversationSidePanels" @open-live="openLiveBrowserFromResult" />
         </Transition>
-        <ArtifactPreviewDialog v-if="activePage === 'main' && artifactPreview"
-          :key="`${sidePanelKey}:${artifactPreview.sessionId}:${artifactPreview.artifact.id}`" :artifact="artifactPreview.artifact"
-          :session-id="artifactPreview.sessionId" :workspace="artifactPreview.workspace" :width="effectiveRightPanelWidth"
-          @resize="panelResize.artifact" @close="closeArtifactPreview" />
+        <Transition name="side-panel">
+          <ArtifactPreviewDialog v-if="activePage === 'main' && artifactPreview"
+            :key="`${sidePanelKey}:${artifactPreview.sessionId}:${artifactPreview.artifact.id}`" :artifact="artifactPreview.artifact"
+            :session-id="artifactPreview.sessionId" :workspace="artifactPreview.workspace" :width="effectiveRightPanelWidth"
+            @resize="panelResize.artifact" @close="closeArtifactPreview" />
+        </Transition>
         <Transition name="side-panel">
           <FileViewerPanel v-if="activePage === 'main' && filePanel" :key="sidePanelKey"
             :tabs="filePanel.tabs"
@@ -4824,13 +4828,17 @@ watch(theme, applyTheme)
             @close="closeConversationSidePanels"
           />
         </Transition>
-        <ImagePreviewPanel v-if="activePage === 'main' && imagePreview" ref="imagePreviewPanel" :key="sidePanelKey"
-          :src="imagePreview.src" :name="imagePreview.name" :width="effectiveRightPanelWidth"
-          @resize="panelResize.image" @close="closeImagePreview" />
-        <GitWorkspacePanel v-if="activePage === 'main' && gitPanel && (gitPanel.diff || gitPanelProject)" :key="sidePanelKey"
-          :open="true" :project="gitPanelProject" :initial-tab="gitPanel.tab" :diff-override="gitPanel.diff"
-          :width="effectiveRightPanelWidth" @close="dismissGitPanel" @select-tab="selectGitPanelTab"
-          :on-branch-change="refreshActiveBranch" @resize="panelResize.git" @open-terminal="openProjectTerminal" />
+        <Transition name="side-panel">
+          <ImagePreviewPanel v-if="activePage === 'main' && imagePreview" ref="imagePreviewPanel" :key="sidePanelKey"
+            :src="imagePreview.src" :name="imagePreview.name" :width="effectiveRightPanelWidth"
+            @resize="panelResize.image" @close="closeImagePreview" />
+        </Transition>
+        <Transition name="side-panel">
+          <GitWorkspacePanel v-if="activePage === 'main' && gitPanel && (gitPanel.diff || gitPanelProject)" :key="sidePanelKey"
+            :open="true" :project="gitPanelProject" :initial-tab="gitPanel.tab" :diff-override="gitPanel.diff"
+            :width="effectiveRightPanelWidth" @close="dismissGitPanel" @select-tab="selectGitPanelTab"
+            :on-branch-change="refreshActiveBranch" @resize="panelResize.git" @open-terminal="openProjectTerminal" />
+        </Transition>
       </div>
     </div>
 
