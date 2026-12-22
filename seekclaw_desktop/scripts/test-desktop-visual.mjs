@@ -2436,8 +2436,8 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       for (const part of ['.composer-trigger-cmd', '.composer-trigger-title', '.composer-trigger-desc']) {
         const { nodeId } = await cdp('DOM.querySelector', { nodeId: documentId, selector: `${menu} ${part}` })
         const { fonts } = await cdp('CSS.getPlatformFontsForNode', { nodeId })
-        assert.ok(fonts.length > 0 && fonts.every(font => font.isCustomFont && /HarmonyOS.?Sans.?SC/i.test(font.postScriptName)),
-          `${part} must render in the bundled HarmonyOS Sans SC: ${JSON.stringify(fonts)}`)
+        assert.ok(fonts.length > 0 && fonts.every(font => font.isCustomFont && /Noto.?Sans.?SC/i.test(font.postScriptName)),
+          `${part} must render in the bundled Noto Sans SC: ${JSON.stringify(fonts)}`)
       }
     } finally {
       await cdp('CSS.disable')
@@ -2492,7 +2492,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await pressKey('ArrowDown', 'ArrowDown', 40)
     await pressKey('Enter', 'Enter', 13)
     await expectDismissed('', 'Enter executes the highlighted slash command')
-    console.log('PASS: Slash command menu uses bundled HarmonyOS Sans SC and dismisses without consuming the draft')
+    console.log('PASS: Slash command menu uses bundled Noto Sans SC and dismisses without consuming the draft')
   }
 
   async function compactionScenario() {
@@ -2596,7 +2596,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       }
     }, pendingManual)
     assert.ok(geometry.rowBottom <= geometry.viewportBottom && geometry.viewportBottom <= geometry.composerTop + 1)
-    assert.ok(geometry.height <= 30 && geometry.icon && geometry.shimmer && /HarmonyOS.?Sans/i.test(geometry.font))
+    assert.ok(geometry.height <= 30 && geometry.icon && geometry.shimmer && /Noto.?Sans/i.test(geometry.font))
     await screenshot('35-manual-compaction-in-conversation')
     await click(selectors.composer)
     await enter()
@@ -3741,7 +3741,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await checkBrowserBounds('split browser')
     await layout('conversation browser', [collapse, add, expand, tab(first), tab(second), address, external, selectors.composer])
     const browserFonts = await evaluate((...controls) => controls.map(s => getComputedStyle(document.querySelector(s)).fontFamily), tab(first), address)
-    assert.ok(browserFonts.every(font => font.includes('HarmonyOS Sans SC')), 'Browser chrome uses HarmonyOS Sans SC')
+    assert.ok(browserFonts.every(font => font.includes('Noto Sans SC')), 'Browser chrome uses Noto Sans SC')
     const aiIcon = item => `${tab(item)} .browser-tab-agent-icon`
     const checkFavicons = async label => {
       for (const item of browserTabs) {

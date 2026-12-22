@@ -393,8 +393,6 @@ const projectNameSaving = ref(false)
 const projectNameError = ref('')
 const storedAccentColor = localStorage.getItem('seekclaw-accent-color') || 'default'
 const accentColor = ref<string>(storedAccentColor)
-const storedFontFamily = localStorage.getItem('seekclaw-font-family') || ''
-const fontFamily = ref<string>(storedFontFamily)
 const storedMonoFontFamily = localStorage.getItem('seekclaw-mono-font-family') || ''
 const monoFontFamily = ref<string>(storedMonoFontFamily)
 const storedZoom = localStorage.getItem('seekclaw-zoom-factor')
@@ -1253,14 +1251,9 @@ function applyAccentColor(color: string): void {
   }
 }
 
-function applyFontFamily(font: string): void {
-  fontFamily.value = font
-  localStorage.setItem('seekclaw-font-family', font)
-  if (!font) {
-    document.documentElement.style.removeProperty('--font-sans')
-  } else {
-    document.documentElement.style.setProperty('--font-sans', font)
-  }
+function applyShowSessionStats(visible: boolean): void {
+  showSessionStats.value = visible
+  localStorage.setItem(SESSION_STATS_STORAGE_KEY, String(visible))
 }
 
 function applyMonoFontFamily(font: string): void {
@@ -1271,11 +1264,6 @@ function applyMonoFontFamily(font: string): void {
   } else {
     document.documentElement.style.setProperty('--font-mono', font)
   }
-}
-
-function applyShowSessionStats(visible: boolean): void {
-  showSessionStats.value = visible
-  localStorage.setItem(SESSION_STATS_STORAGE_KEY, String(visible))
 }
 
 function applyZoomFactor(factor: number): void {
@@ -4298,7 +4286,6 @@ onMounted(async () => {
   applyTheme(theme.value)
   applyWindowMaterial(windowMaterial.value)
   applyAccentColor(accentColor.value)
-  applyFontFamily(fontFamily.value)
   applyMonoFontFamily(monoFontFamily.value)
   applyZoomFactor(zoomFactor.value)
   appInfo.value = await window.seekclaw.getAppInfo()
@@ -4852,7 +4839,6 @@ watch(theme, applyTheme)
       :worktrees-enabled="worktreesEnabled" @change-worktrees-enabled="worktreesEnabled = $event"
       :window-material="windowMaterial" :supports-window-material="appInfo.supportsMica && appInfo.runtimeMode !== 'web'"
       :accent-color="accentColor"
-      :font-family="fontFamily"
       :mono-font-family="monoFontFamily"
       :zoom-factor="zoomFactor"
       :show-session-stats="showSessionStats" :hide-session-stats-toggle="acpEnabled"
@@ -4870,7 +4856,6 @@ watch(theme, applyTheme)
       @change-theme="applyTheme"
       @change-window-material="applyWindowMaterial"
       @change-accent-color="applyAccentColor"
-      @change-font-family="applyFontFamily"
       @change-mono-font-family="applyMonoFontFamily"
       @change-zoom-factor="applyZoomFactor"
       @change-show-session-stats="applyShowSessionStats"

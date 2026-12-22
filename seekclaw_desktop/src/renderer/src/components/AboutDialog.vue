@@ -3,7 +3,7 @@ import { ExternalLink, X } from '@lucide/vue'
 import { ref, watch } from 'vue'
 import type { AppInfo } from '../../../shared/ipc'
 import logoUrl from '../../../../resources/logo.png?url'
-import fontLicenseSource from '../assets/fonts/harmonyos-sans/LICENSE.txt?raw'
+import fontLicenseSource from '../assets/fonts/noto-sans-sc/OFL.txt?raw'
 import { vAppOverlay } from '../app-overlay'
 import AppOverlay from './AppOverlay.vue'
 
@@ -15,7 +15,7 @@ const emit = defineEmits<{
   close: []
 }>()
 
-// The bundled file pads the license text with trailing NUL bytes.
+// Strip any trailing NUL padding so the license dialog renders cleanly.
 const fontLicense = fontLicenseSource.replace(/\0+$/, '')
 const fontLicenseDialog = ref<HTMLDialogElement | null>(null)
 const fontLicenseTrigger = ref<HTMLButtonElement | null>(null)
@@ -83,7 +83,7 @@ function platformLabel(): string {
         </p>
 
         <p class="about-font-notice">
-          界面使用 HarmonyOS Sans 字体（© 2021 Huawei Device Co., Ltd.）。
+          界面使用 Noto Sans SC 字体（© 2014-2021 Adobe，SIL Open Font License 1.1）。
           <button ref="fontLicenseTrigger" type="button" class="about-license-trigger" aria-haspopup="dialog"
             @click="openFontLicense">字体许可</button>
         </p>
@@ -106,7 +106,7 @@ function platformLabel(): string {
       <dialog v-app-overlay="'modal'" ref="fontLicenseDialog" class="about-license-dialog" aria-modal="true"
         aria-labelledby="about-license-title" @cancel.prevent="closeFontLicense">
         <header class="about-header about-license-header">
-          <h2 id="about-license-title">HarmonyOS Sans 字体许可</h2>
+          <h2 id="about-license-title">Noto Sans SC 字体许可</h2>
           <button type="button" class="icon-button" title="关闭" aria-label="关闭字体许可" autofocus
             @click="closeFontLicense"><X :size="18" aria-hidden="true" /></button>
         </header>

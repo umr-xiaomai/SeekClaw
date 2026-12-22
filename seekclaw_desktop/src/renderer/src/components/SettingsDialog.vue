@@ -168,7 +168,6 @@ const props = defineProps<{
   windowMaterial?: WindowMaterial
   supportsWindowMaterial?: boolean
   accentColor?: string
-  fontFamily?: string
   monoFontFamily?: string
   zoomFactor?: number
   showSessionStats: boolean
@@ -189,7 +188,6 @@ const emit = defineEmits<{
   changeTheme: [theme: 'system' | 'light' | 'dark']
   changeWindowMaterial: [material: WindowMaterial]
   changeAccentColor: [color: string]
-  changeFontFamily: [font: string]
   changeMonoFontFamily: [font: string]
   changeZoomFactor: [factor: number]
   changeShowSessionStats: [visible: boolean]
@@ -533,20 +531,6 @@ function handleCustomColorChange(event: Event): void {
   emit('changeAccentColor', val)
 }
 
-const fontPresets = [
-  {
-    value: 'default',
-    label: '默认：HarmonyOS Sans SC（华为）',
-    description: '使用华为提供的内置 HarmonyOS Sans SC，缺字时回退到系统字体',
-    font: ''
-  },
-  { value: 'modern', label: '苹方 / 微软雅黑', description: '现代平滑的中西文无衬线', font: '"PingFang SC", "Microsoft YaHei", sans-serif' },
-  { value: 'harmony', label: 'HarmonyOS Sans SC / MiSans', description: '指定字体顺序，缺字时依次回退到 MiSans 和微软雅黑', font: '"HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", sans-serif' },
-  { value: 'inter', label: 'Inter / 现代无衬线', description: '流行国际化 UI 字体与中文混排', font: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif' },
-  { value: 'serif', label: '宋体 / 典雅衬线', description: '古典文雅的书卷衬线字体', font: '"Songti SC", "SimSun", "Noto Serif CJK SC", Georgia, serif' },
-  { value: 'custom', label: '自定义字体...', description: '手动指定已安装的字体名称', font: '__custom__' }
-]
-
 const monoFontPresets = [
   { value: 'default', label: '默认等宽字体', description: 'Cascadia Code / Consolas', font: '' },
   { value: 'jetbrains', label: 'JetBrains Mono', description: '专为代码阅读优化的等宽字体', font: '"JetBrains Mono", Consolas, monospace' },
@@ -557,25 +541,10 @@ const monoFontPresets = [
   { value: 'custom', label: '自定义等宽字体...', description: '手动指定已安装的等宽字体名称', font: '__custom__' }
 ]
 
-const selectedFontKey = ref('default')
-const customFontValue = ref('')
 const selectedMonoFontKey = ref('default')
 const customMonoFontValue = ref('')
 
-function initFontKeys(): void {
-  const currentFont = props.fontFamily || ''
-  const matched = fontPresets.find((p) => p.value !== 'custom' && p.font === currentFont)
-  if (matched) {
-    selectedFontKey.value = matched.value
-    customFontValue.value = ''
-  } else if (currentFont) {
-    selectedFontKey.value = 'custom'
-    customFontValue.value = currentFont
-  } else {
-    selectedFontKey.value = 'default'
-    customFontValue.value = ''
-  }
-
+function initMonoFontKey(): void {
   const currentMono = props.monoFontFamily || ''
   const matchedMono = monoFontPresets.find((p) => p.value !== 'custom' && p.font === currentMono)
   if (matchedMono) {
@@ -591,32 +560,12 @@ function initFontKeys(): void {
 }
 
 watch(() => props.open, (val) => {
-  if (val) initFontKeys()
+  if (val) initMonoFontKey()
 }, { immediate: true })
 
-watch(() => [props.fontFamily, props.monoFontFamily], () => {
-  initFontKeys()
+watch(() => props.monoFontFamily, () => {
+  initMonoFontKey()
 })
-
-function onSelectFontKey(key: string): void {
-  selectedFontKey.value = key
-  if (key === 'custom') {
-    if (customFontValue.value) {
-      emit('changeFontFamily', customFontValue.value)
-    }
-  } else {
-    const item = fontPresets.find((p) => p.value === key)
-    emit('changeFontFamily', item ? item.font : '')
-  }
-}
-
-function onCustomFontInput(event: Event): void {
-  const val = (event.target as HTMLInputElement).value.trim()
-  customFontValue.value = val
-  if (selectedFontKey.value === 'custom') {
-    emit('changeFontFamily', val)
-  }
-}
 
 function onSelectMonoFontKey(key: string): void {
   selectedMonoFontKey.value = key
@@ -1686,39 +1635,8 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <!-- 字体设置 -->
+          <!-- 代码与等宽字体设置 -->
           <section class="settings-group">
-            <div class="settings-row">
-              <div>
-                <strong>界面字体</strong>
-                <small>SeekClaw 默认使用华为提供的 HarmonyOS Sans SC。Copyright 2021 Huawei Device Co., Ltd.</small>
-              </div>
-              <div class="font-setting-control">
-                <SelectMenu
-                  :model-value="selectedFontKey"
-                  class="settings-select font-select"
-                  :options="fontPresets.map(p => ({ value: p.value, label: p.label, description: p.description }))"
-                  label="界面字体"
-                  :menu-min-width="260"
-                  @update:model-value="onSelectFontKey"
-                />
-                <input
-                  v-if="selectedFontKey === 'custom'"
-                  type="text"
-                  class="custom-font-input"
-                  placeholder="例如: 'LXGW WenKai', Inter, sans-serif"
-                  :value="customFontValue"
-                  @input="onCustomFontInput"
-                />
-              </div>
-            </div>
-
-            <!-- 界面字体预览条 -->
-            <div class="font-preview-card" :style="{ fontFamily: props.fontFamily || 'inherit' }">
-              <span class="font-preview-label">界面字体效果预览：</span>
-              <span class="font-preview-text">Seeking clarity in code and thoughts. 探索无界，灵动高效。</span>
-            </div>
-
             <div class="settings-row">
               <div>
                 <strong>代码与等宽字体</strong>
