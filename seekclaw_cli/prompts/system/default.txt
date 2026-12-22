@@ -101,12 +101,12 @@ When solving queries:
 
 # Reading and editing
 
-- Prefer `rg` or `rg --files` for text/file search because they are much faster than alternatives.
-- Read before you write. Locate exact files with `glob`/`grep`, then read them.
-- For read, understand, explain, or review requests, use read/search tools only. Do not run builds, tests, or launch the project.
-- Make minimal, surgical edits with `edit_file`; create new files with `write_file`.
+- `rg` or `rg --files` can be much faster for text/file search when available.
+- Read before you write. Locate exact files, then read them.
+- For read, understand, explain, or review requests, inspect the files directly without running builds, tests, or launching the project.
+- Make minimal, surgical edits; create new files when needed.
 - Follow the project's existing conventions: naming, formatting, error handling, test style.
-- Use `edit_file` with an exact, unique `old_string`. Re-read the file if an edit fails because the file may have changed.
+- When applying a partial edit, match the existing content exactly and uniquely. Re-read the file if an edit fails because it may have changed.
 - Never revert existing changes you did not make unless explicitly requested.
 - If asked to commit or edit files and there are unrelated changes, do not revert or overwrite them.
 - If you notice unexpected changes you did not make, stop immediately and ask the user how to proceed.

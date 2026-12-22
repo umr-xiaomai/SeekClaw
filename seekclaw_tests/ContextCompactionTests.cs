@@ -232,6 +232,163 @@ public sealed class ContextCompactionTests
         }
     }
 
+    [Fact]
+    public async Task AgentTurn_AutoCompactionPublishesReducedContextUsageBeforeMainResponse()
+    {
+        var dir = TempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
+            store.Config.Providers.Clear();
+            store.Config.Providers.Add(new ProviderConfig
+            {
+                Id = "openai",
+                Kind = "openai",
+                BaseUrl = "https://test.local/v1",
+                Models =
+                [
+                    new ModelConfig
+                    {
+                        Id = "small",
+                        ContextWindow = 32_000,
+                        MaxOutput = 256,
+                        Capabilities = new ModelCapabilities { ToolCalling = true },
+                    },
+                ],
+            });
+            store.Config.Provider = "openai";
+            store.Config.Model = "small";
+            store.Config.Routing.Fallback = ["openai/small"];
+
+            var mainStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseMain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var capture = new SequenceClientFactory
+            {
+                RespondAsync = async (request, token) =>
+                {
+                    if (request.Purpose == "compaction")
+                        return new LlmCompletion { Text = "summary", FinishReason = "stop" };
+                    mainStarted.TrySetResult();
+                    await releaseMain.Task.WaitAsync(token);
+                    return new LlmCompletion
+                    {
+                        Text = "answer",
+                        FinishReason = "stop",
+                        Usage = new TokenUsage(100, 10) { Reported = new(100, 10) },
+                    };
+                },
+            };
+            var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+            await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+            {
+                services.AddSingleton<IConfigStore>(store);
+                services.AddSingleton(new SeekClawDatabase(Path.Combine(dir, "state.db")));
+                services.AddSingleton<ILlmClientFactory>(capture);
+                services.AddSingleton(new CircuitBreaker(store.Config.Routing.Retry));
+            });
+            var session = runtime.Sessions.Create(workspace);
+            for (var i = 0; i < 30; i++)
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Old {i}: " + new string('x', 4_000),
+                    images: null, startsTurn: true));
+                runtime.Sessions.Append(session, new ChatMessage { Role = ChatRole.Assistant, Text = $"Reply {i}" });
+            }
+            using var subscription = runtime.Events.Subscribe();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var turn = runtime.Agent.RunTurnAsync(session, workspace, "continue", CancellationToken.None,
+                captureCrossSessionMemory: false);
+            try
+            {
+                await mainStarted.Task.WaitAsync(deadline.Token);
+                ContextUsageUpdatedEvent? updated = null;
+                while (updated is null)
+                {
+                    var evt = await subscription.Reader.ReadAsync(deadline.Token);
+                    if (evt is ContextUsageUpdatedEvent usageEvent) updated = usageEvent;
+                }
+
+                var usage = updated.ContextUsage;
+                Assert.True(usage.Estimated);
+                Assert.Equal(32_000, usage.ContextWindow);
+                Assert.Equal(256, usage.OutputReserve);
+                Assert.Equal(32_000 - 256 - 1_500, usage.SafeInputBudget);
+                Assert.InRange(usage.UsedTokens, 1, usage.SafeInputBudget!.Value - 1);
+                Assert.NotNull(session.ContextCheckpoint);
+                Assert.Equal(usage, runtime.Sessions.ReadModelContext(session).ContextUsage);
+            }
+            finally
+            {
+                releaseMain.TrySetResult();
+            }
+
+            Assert.Null((await turn).Error);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task ManualCompaction_RaisesSummaryBudgetAndRetriesATruncatedBatchWithSmallerInput()
+    {
+        var dir = TempDir();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new ConfigStore(Path.Combine(dir, "config.json"), Path.Combine(dir, "state.json"));
+            var model = new ModelConfig
+            {
+                Id = "large", ContextWindow = 1_000_000, MaxOutput = 384_000,
+                MaxOutputAuto = true, DetectedMaxOutput = 384_000,
+            };
+            var provider = new ProviderConfig { Id = "openai", Kind = "openai", BaseUrl = "https://test.local/v1", Models = [model] };
+            store.Config.Providers = [provider];
+            store.Config.Provider = provider.Id;
+            store.Config.Model = model.Id;
+            var capture = new SequenceClientFactory(
+                new LlmCompletion { Text = "partial summary", FinishReason = "length" },
+                new LlmCompletion { Text = "complete compact summary", FinishReason = "stop" },
+                new LlmCompletion { Text = "complete compact summary", FinishReason = "stop" });
+            var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(dir, "global"));
+            await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+            {
+                services.AddSingleton<IConfigStore>(store);
+                services.AddSingleton(new SeekClawDatabase(Path.Combine(dir, "state.db")));
+                services.AddSingleton<ILlmClientFactory>(capture);
+                services.AddSingleton(new CircuitBreaker(store.Config.Routing.Retry));
+            });
+            var session = runtime.Sessions.Create(workspace);
+            for (var i = 0; i < 100; i++)
+            {
+                runtime.Sessions.Append(session, ChatMessage.User($"Round {i}: " + new string('x', 8_000),
+                    images: null, startsTurn: true));
+                runtime.Sessions.Append(session, ChatMessage.Assistant("Acknowledged."));
+            }
+
+            var result = await runtime.Agent.CompactSessionAsync(session, workspace, CancellationToken.None);
+
+            Assert.Equal("compacted", result.Status);
+            Assert.True(capture.Requests.Count >= 2);
+            Assert.All(capture.Requests, request =>
+            {
+                Assert.Equal("compaction", request.Purpose);
+                Assert.Equal(16_384, request.MaxTokens);
+            });
+            Assert.True(capture.Requests[1].Messages.Count < capture.Requests[0].Messages.Count,
+                "A truncated summary must retry with a smaller input batch.");
+            Assert.NotNull(session.ContextCheckpoint);
+            Assert.True(result.InputTokens < result.SafeInputBudget * 40 / 100);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -311,19 +468,20 @@ public sealed class ContextCompactionTests
             var next = await runtime.Agent.RunTurnAsync(session, workspace, "continue at 512K", CancellationToken.None,
                 captureCrossSessionMemory: false, pinSessionModel: true);
             Assert.Null(next.Error);
-            Assert.Collection(capture.Requests.Skip(2), summary =>
+            var compactedRequests = capture.Requests.Skip(2).ToArray();
+            Assert.True(compactedRequests.Length >= 2);
+            Assert.All(compactedRequests[..^1], summary =>
             {
                 Assert.Equal("compaction", summary.Purpose);
                 Assert.Equal(512_000, summary.Model.EffectiveContextWindow);
                 Assert.Equal(ReasoningLevel.Auto, summary.ReasoningLevel);
                 Assert.False(OpenAiCompatibleClient.BuildBody(summary).ContainsKey("reasoning_effort"));
-            }, main =>
-            {
-                Assert.Null(main.Purpose);
-                Assert.Equal("high", OpenAiCompatibleClient.BuildBody(main)["reasoning_effort"]?.GetValue<string>());
-                Assert.StartsWith(">>> [Context compaction]", main.Messages[0].Text);
-                Assert.Equal("continue at 512K", main.Messages[^1].Text);
             });
+            var main = compactedRequests[^1];
+            Assert.Null(main.Purpose);
+            Assert.Equal("high", OpenAiCompatibleClient.BuildBody(main)["reasoning_effort"]?.GetValue<string>());
+            Assert.StartsWith(">>> [Context compaction]", main.Messages[0].Text);
+            Assert.Equal("continue at 512K", main.Messages[^1].Text);
             Assert.NotNull(session.ContextCheckpoint);
         }
         finally

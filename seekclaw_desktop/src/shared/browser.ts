@@ -5,6 +5,8 @@ export type BrowserPresentation = 'panel' | 'window'
 export interface BrowserCommand {
   action: string
   presentation?: BrowserPresentation
+  /** Standalone window lifecycle: close automatically when the agent turn finishes. */
+  auto_close?: boolean
   tab_id?: string
   url?: string
   snapshot_id?: string
@@ -85,6 +87,8 @@ export interface ConversationBrowserState {
   busy: boolean
   conversationRunning?: boolean
   agentInvocation?: true
+  /** Whether the standalone window will close when the current agent turn finishes. */
+  autoClose?: boolean
   /** Total across both presentations, even when tabs is filtered for a host. */
   tabCount?: number
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatTokenCount, hydrateMessages, normalizePath, pathName, samePath } from './app-helpers'
+import { formatTokenCount, hydrateMessages, normalizePath, pathName, plainWorkspaceFolders, projectContainsPath, projectWorkspaceFolders, samePath } from './app-helpers'
 
 describe('interrupted session hydration', () => {
   it('restores partial content and failure status while preserving legacy completed messages', () => {
@@ -51,6 +51,26 @@ describe('path helpers', () => {
     expect(normalizePath('C:\\Project\\SeekClaw\\')).toBe('c:/project/seekclaw')
     expect(samePath('C:\\Project\\SeekClaw', 'c:/project/seekclaw/')).toBe(true)
     expect(pathName('C:\\Project\\SeekClaw')).toBe('SeekClaw')
+  })
+
+  it('combines and matches project workspace folders', () => {
+    const project = {
+      path: 'C:\\Project\\Main',
+      workspaceFolders: ['c:/project/main/', 'D:\\Shared\\Lib']
+    }
+    expect(projectWorkspaceFolders(project)).toEqual(['C:\\Project\\Main', 'D:\\Shared\\Lib'])
+    expect(projectContainsPath(project, 'd:/shared/lib')).toBe(true)
+    expect(projectContainsPath(project, 'E:/outside')).toBe(false)
+    expect(projectWorkspaceFolders({ path: 'E:/Only' })).toEqual(['E:/Only'])
+  })
+
+  it('copies reactive workspace folders into IPC-safe plain arrays', () => {
+    const reactiveFolders = new Proxy(['E:\\Project\\alittlemiracle'], {})
+    expect(() => structuredClone(reactiveFolders)).toThrow()
+    const payload = plainWorkspaceFolders(reactiveFolders)
+    expect(payload).toEqual(['E:\\Project\\alittlemiracle'])
+    expect(() => structuredClone({ workspaceFolders: payload })).not.toThrow()
+    expect(plainWorkspaceFolders(undefined)).toEqual([])
   })
 })
 

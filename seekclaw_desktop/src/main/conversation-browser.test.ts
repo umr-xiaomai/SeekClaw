@@ -276,6 +276,143 @@ describe('conversation browser lifecycle', () => {
     for (const [state] of changed.mock.calls) expect(state).not.toHaveProperty('agentInvocation')
     browser.dispose()
   })
+  it('supports close_all and close_others for browser UI tabs', async () => {
+    const browser = host()
+    await browser.openPanel(a, 'first')
+    const first = browser.state(a, 'panel').activeTabId!
+    await browser.execute(a, 'first', { action: 'open' }, 'second')
+    const second = browser.state(a, 'panel').activeTabId!
+    await browser.execute(a, 'first', { action: 'open' }, 'third')
+    const third = browser.state(a, 'panel').activeTabId!
+    expect(new Set([first, second, third]).size).toBe(3)
+
+    const afterOthers = await browser.execute(a, 'first', { action: 'close_others', tab_id: first })
+    expect(afterOthers).toMatchObject({ tabs: [expect.objectContaining({ id: first })], activeTabId: first })
+    expect(browser.state(a, 'panel').tabs).toHaveLength(1)
+
+    await browser.execute(a, 'first', { action: 'open' }, 'fourth')
+    const afterAll = await browser.execute(a, 'first', { action: 'close_all' })
+    expect(afterAll).toMatchObject({ tabs: [] })
+    expect(browser.state(a, 'panel').tabs).toHaveLength(0)
+    browser.dispose()
+  })
+
+  it('auto-closes agent-opened standalone windows when the conversation turn finishes', async () => {
+    const activity = new BrowserConversationActivity()
+    const changed = vi.fn<(state: ConversationBrowserState) => void>()
+    const browser = host(undefined, changed, { preload: 'preload', rendererFile: 'renderer' }, activity)
+    const opened = await browser.execute(a, 'first',
+      { action: 'open', presentation: 'window', url: 'https://example.com' }, 'open-window')
+    expect(opened).toMatchObject({ presentation: 'window', autoClose: true })
+    const { window } = vi.mocked(createBrowserWindow).mock.results[0]!.value
+    expect(browser.state(a, 'window')).toMatchObject({ autoClose: true })
+    expect(browser.state(a, 'window').tabs).toHaveLength(1)
+    expect(browser.state(a, 'panel').tabs).toHaveLength(0)
+
+    const dispatch = (id: number, event: DaemonMessage['event'], sessionId?: string, requestMethod?: string) => {
+      const session = activity.observe({ id, event, data: '', sessionId, requestMethod })
+      if (session) browser.publishConversationActivity([session], !activity.isRunning(session))
+    }
+    dispatch(1, 'status', 'first', 'chat')
+    expect(window.destroy).not.toHaveBeenCalled()
+    dispatch(1, 'done', undefined, 'chat')
+    expect(window.destroy).toHaveBeenCalledOnce()
+    expect(browser.state(a, 'window').tabs).toHaveLength(0)
+    expect(browser.state(a).autoClose).toBe(false)
+    expect(browser.state(a, 'panel').tabs).toHaveLength(0)
+    browser.dispose()
+  })
+
+  it('auto-closes agent-opened panel browsers on turn finish while manual panels stay open', async () => {
+    const activity = new BrowserConversationActivity()
+    const browser = host(undefined, vi.fn(), { preload: 'preload', rendererFile: 'renderer' }, activity)
+    const dispatch = (id: number, event: DaemonMessage['event'], sessionId?: string, requestMethod?: string) => {
+      const session = activity.observe({ id, event, data: '', sessionId, requestMethod })
+      if (session) browser.publishConversationActivity([session], !activity.isRunning(session))
+    }
+    const opened = await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' }, 'open-panel-agent')
+    expect(opened).toMatchObject({ presentation: 'panel', autoClose: true })
+    expect(browser.state(a, 'panel')).toMatchObject({ autoClose: true })
+    dispatch(1, 'status', 'first', 'chat')
+    dispatch(1, 'done', undefined, 'chat')
+    expect(browser.state(a, 'panel').tabs).toHaveLength(0)
+    expect(browser.state(a).autoClose).toBe(false)
+
+    const manual = await browser.openPanel(a, 'first')
+    expect(manual.autoClose).toBe(false)
+    dispatch(2, 'status', 'first', 'chat')
+    dispatch(2, 'done', undefined, 'chat')
+    expect(browser.state(a, 'panel').tabs).toHaveLength(1)
+
+    const kept = await browser.execute(a, 'first',
+      { action: 'open', url: 'https://example.com/keep', auto_close: false }, 'keep-panel')
+    expect(kept).toMatchObject({ presentation: 'panel', autoClose: false })
+    dispatch(3, 'status', 'first', 'chat')
+    dispatch(3, 'done', undefined, 'chat')
+    expect(browser.state(a, 'panel').tabs).toHaveLength(2)
+
+    const enabled = await browser.execute(a, 'first',
+      { action: 'snapshot', tab_id: kept.tab_id as string, auto_close: true }, 'enable-panel-auto-close')
+    expect(enabled).toMatchObject({ autoClose: true })
+    dispatch(4, 'status', 'first', 'chat')
+    dispatch(4, 'result', undefined, 'chat')
+    expect(browser.state(a, 'panel').tabs).toHaveLength(0)
+    browser.dispose()
+  })
+
+  it('closes only the presentation whose auto_close choice is enabled', async () => {
+    const activity = new BrowserConversationActivity()
+    const browser = host(undefined, vi.fn(), { preload: 'preload', rendererFile: 'renderer' }, activity)
+    const panel = await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' }, 'open-panel')
+    const windowTab = await browser.execute(a, 'first',
+      { action: 'open', presentation: 'window', url: 'https://example.com', auto_close: false }, 'open-window')
+    expect(panel.autoClose).toBe(true)
+    expect(windowTab.autoClose).toBe(false)
+    const { window } = vi.mocked(createBrowserWindow).mock.results[0]!.value
+    const session = activity.observe({ id: 1, event: 'status', data: '', sessionId: 'first', requestMethod: 'chat' })
+    expect(session).toBe('first')
+    const finished = activity.observe({ id: 1, event: 'done', data: '', requestMethod: 'chat' })
+    browser.publishConversationActivity([finished!], true)
+    expect(browser.state(a, 'panel').tabs).toHaveLength(0)
+    expect(browser.state(a, 'window').tabs).toHaveLength(1)
+    expect(window.destroy).not.toHaveBeenCalled()
+    browser.dispose()
+  })
+
+  it('rejects non-boolean auto_close values', async () => {
+    const browser = host()
+    await expect(browser.execute(a, 'first',
+      { action: 'open', presentation: 'window', auto_close: 'yes' as unknown as boolean }, 'bad-auto-close'))
+      .rejects.toThrow('auto_close')
+    browser.dispose()
+  })
+
+  it('lets auto_close keep a standalone window open or toggle closing on a later action', async () => {
+    const activity = new BrowserConversationActivity()
+    const browser = host(undefined, vi.fn(), { preload: 'preload', rendererFile: 'renderer' }, activity)
+    const opened = await browser.execute(a, 'first',
+      { action: 'open', presentation: 'window', url: 'https://example.com', auto_close: false }, 'open-window')
+    expect(opened).toMatchObject({ presentation: 'window', autoClose: false })
+    const tabId = opened.tab_id as string
+    const { window } = vi.mocked(createBrowserWindow).mock.results[0]!.value
+    const dispatch = (id: number, event: DaemonMessage['event'], sessionId?: string, requestMethod?: string) => {
+      const session = activity.observe({ id, event, data: '', sessionId, requestMethod })
+      if (session) browser.publishConversationActivity([session], !activity.isRunning(session))
+    }
+    dispatch(1, 'status', 'first', 'chat')
+    dispatch(1, 'done', undefined, 'chat')
+    expect(window.destroy).not.toHaveBeenCalled()
+    expect(browser.state(a, 'window').tabs).toHaveLength(1)
+
+    const enabled = await browser.execute(a, 'first', { action: 'snapshot', tab_id: tabId, auto_close: true }, 'enable-auto-close')
+    expect(enabled).toMatchObject({ autoClose: true })
+    dispatch(2, 'status', 'first', 'chat')
+    dispatch(2, 'result', undefined, 'chat')
+    expect(window.destroy).toHaveBeenCalledOnce()
+    expect(browser.state(a, 'window').tabs).toHaveLength(0)
+    browser.dispose()
+  })
+
   it('isolates tabs, blocks popups to local files, and destroys views on disposal', async () => {
     const browser = host()
     await browser.execute(a, 'first', { action: 'open', url: 'https://example.com' })

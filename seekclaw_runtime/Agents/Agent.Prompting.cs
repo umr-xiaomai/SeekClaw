@@ -14,7 +14,7 @@ public sealed partial class Agent
     // ---------------------------------------------------------------- prompt composition
 
     private async Task<string> ComposeSystemPromptAsync(
-        WorkspaceInfo workspace, ModelInfo model, IReadOnlyList<ITool> tools, bool networkEnabled, CancellationToken ct,
+        WorkspaceInfo workspace, ModelInfo model, IReadOnlyList<ITool> tools, bool networkEnabled, string sessionId, CancellationToken ct,
         AgentMode? approvalMode = null)
     {
         var memory = workspaceManager.LoadMemory(workspace);
@@ -26,7 +26,9 @@ public sealed partial class Agent
             variables["agents_md"] = ContextPlanner.FitInjectedText(agentsMd);
         if (configStore.Config.Agent.EnableCrossSessionMemory)
         {
-            var crossSessionMemory = memoryStore.ListRecent(40)
+            // The current conversation already contains these facts. Reinjecting its
+            // new memories ahead of history would invalidate the cached prefix.
+            var crossSessionMemory = memoryStore.ListRecent(40, excludeSessionId: sessionId)
                 .Reverse()
                 .Select(entry => $"- {entry.Content}")
                 .ToList();
@@ -96,9 +98,10 @@ public sealed partial class Agent
             + string.Join("\n", lines);
     }
 
-    private static string AddUltraPersistenceInstructions(string prompt, IReadOnlyList<ITool> tools, UltraClock clock)
+    private static string AddUltraPersistenceInstructions(string prompt, IReadOnlyList<ITool> tools)
     {
-        prompt += "\n\n" + $"""
+        // Absolute deadlines belong to the per-request UltraClock, outside the cached prompt.
+        prompt += "\n\n" + """
             # Persistent execution
             Keep ownership of the requested outcome through implementation, integration and verification. Work on independent
             steps while delegated tasks run. Collect their results and resolve conflicts before reporting completion.
@@ -106,7 +109,7 @@ public sealed partial class Agent
             approach and rerun the relevant checks. Keep any plan current. Honor changes of direction, stop requests,
             approvals, and the user's limits. Report a concrete blocker when further work needs the user.
             Answer simple requests directly. Finish as soon as the requested outcome is verified. Do not invent more work.
-            Rolling planning deadline {clock.Deadline:yyyy-MM-dd HH:mm} UTC. This window refreshes every 12 hours.
+            The rolling 24-hour planning window refreshes every 12 hours.
             """;
         if (tools.Any(tool => tool is Tools.Builtin.UltraWaitTool))
             prompt += "\nFor an external condition, use ultra_wait alone between checks instead of polling in a tight loop.";

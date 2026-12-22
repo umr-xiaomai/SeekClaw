@@ -47,6 +47,33 @@ public sealed class TaskExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task Worktree_UsesGlobalStorage_AndHonorsDisableSetting()
+    {
+        var defaultManager = new WorktreeManager(Records(), new WorkspaceManager());
+        Assert.Equal(Path.GetFullPath(SeekClawPaths.WorktreesDir), defaultManager.StorageRoot);
+
+        await Git("init");
+        await Git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-m", "initial");
+        var config = new ConfigStore(Path.Combine(_root, "config.json"), Path.Combine(_root, "state.json"));
+        config.Config.Agent.EnableWorktrees = false;
+        var manager = new WorktreeManager(Records(), new WorkspaceManager(), Path.Combine(_root, "managed"), config);
+
+        var createError = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.CreateAsync(_root, "disabled"));
+        Assert.Contains("已在高级设置中禁用", createError.Message);
+        Assert.False(Directory.Exists(Path.Combine(_root, "managed")));
+
+        config.Config.Agent.EnableWorktrees = true;
+        var created = await manager.CreateAsync(_root, "restore-disabled");
+        var archived = await manager.ArchiveAsync(_root, "restore-disabled");
+        Assert.Equal("archived", archived["status"]?.GetValue<string>());
+        config.Config.Agent.EnableWorktrees = false;
+
+        var restoreError = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.RestoreAsync(_root, "restore-disabled"));
+        Assert.Contains("已在高级设置中禁用", restoreError.Message);
+        Assert.False(Directory.Exists(created["path"]!.GetValue<string>()));
+    }
+
+    [Fact]
     public async Task Worktree_RefusesToDiscardIgnoredFiles_AndWaitsForExecution()
     {
         await Git("init");

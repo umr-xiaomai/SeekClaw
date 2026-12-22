@@ -49,7 +49,37 @@ public sealed class ToolContext
 
     public string ResolvePath(string path) => Mode == AgentMode.Full
         ? WorkspacePathGuard.ResolveUnrestricted(Workspace.WorkingDirectory, path)
-        : WorkspacePathGuard.Resolve(Workspace.WorkingDirectory, path);
+        : ResolveWorkspacePath(path);
+
+    private string ResolveWorkspacePath(string path)
+    {
+        if (!Path.IsPathRooted(path) || Workspace.SshTarget is not null)
+            return WorkspacePathGuard.Resolve(Workspace.WorkingDirectory, path);
+        try
+        {
+            foreach (var folder in Workspace.WorkspaceFolders)
+            {
+                if (string.IsNullOrWhiteSpace(folder) || SeekClaw.Runtime.Ssh.SshPath.IsSshPath(folder)) continue;
+                try
+                {
+                    var root = Path.GetFullPath(folder);
+                    if (!Directory.Exists(root)) continue;
+                    return WorkspacePathGuard.Resolve(root, Path.GetRelativePath(root, Path.GetFullPath(path)));
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or ArgumentException or IOException) { }
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+        return WorkspacePathGuard.Resolve(Workspace.WorkingDirectory, path);
+    }
+
+    internal string ResolveWorkspaceDirectory(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return Workspace.WorkingDirectory;
+        return Mode == AgentMode.Full
+            ? WorkspacePathGuard.ResolveUnrestricted(Workspace.WorkingDirectory, path)
+            : ResolveWorkspacePath(path);
+    }
 
     internal string ResolveWritePath(string path, string? expectedPath = null)
     {

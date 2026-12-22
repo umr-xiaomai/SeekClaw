@@ -2,10 +2,29 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.IO;
 
 namespace SeekClaw.Runtime.Providers;
+
+internal static class LlmJsonBody
+{
+    // Only used for application/json HTTP bodies, never for embedding in HTML.
+    private static readonly SeekClawJsonContext Wire = new(new JsonSerializerOptions
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    });
+
+    internal static byte[] Encode(JsonObject body) => JsonSerializer.SerializeToUtf8Bytes(body, Wire.JsonObject);
+
+    internal static HttpContent Content(JsonObject body) => new ByteArrayContent(Encode(body))
+    {
+        Headers = { ContentType = new("application/json") { CharSet = "utf-8" } },
+    };
+}
 
 /// <summary>Caches one HttpClient per provider (proxy / timeout / headers differ per provider).</summary>
 public interface ILlmHttpFactory

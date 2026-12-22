@@ -54,6 +54,32 @@ describe('conversation process projection', () => {
     expect(next.response).toBe(answer)
   })
 
+  it('keeps live steering messages and later assistant output in the original turn', () => {
+    const user = item('u1', 'user', 'Inspect the project')
+    const earlierOutput = item('a1', 'assistant', 'I found the relevant files.', { state: 'done' })
+    const guidance = item('steer-1', 'user', 'Also check the tests')
+    const active = item('a2', 'assistant', '', { state: 'thinking' })
+    const source = [user, earlierOutput, guidance, active]
+
+    const waiting = projectConversationTurns(source, {
+      running: true, assistantId: active.message.id, activeTurnStartId: user.message.id
+    })
+    expect(waiting).toHaveLength(1)
+    expect(waiting[0]).toMatchObject({
+      id: 'turn:u1', running: true, user,
+      process: [earlierOutput, guidance, active], response: null
+    })
+
+    active.message.content = 'I am checking the tests now.'
+    active.message.state = 'streaming'
+    const resumed = projectConversationTurns(source, {
+      running: true, assistantId: active.message.id, activeTurnStartId: user.message.id
+    })
+    expect(resumed).toHaveLength(1)
+    expect(resumed[0]?.process).toEqual([earlierOutput, guidance])
+    expect(resumed[0]?.response).toBe(active)
+  })
+
   it('shows a growing answer while retaining tool-only or thinking tails in process', () => {
     const user = item('u1', 'user')
     const answer = item('a1', 'assistant', 'Result', { state: 'streaming' })
@@ -117,7 +143,7 @@ describe('conversation process projection', () => {
     expect(source[0]?.message.tools).toHaveLength(2)
   })
 
-  it('ignores hidden runtime verification and directive user prompts without splitting the turn', () => {
+  it('keeps the pre-verification answer visible when a repair round only investigated the failure', () => {
     const user = item('u1', 'user', '继续')
     const draft = item('a1', 'assistant', '已重做完成')
     const verifyPrompt = item('u-verify', 'user', 'The automatic verification step reported errors:\nCommand: dotnet build')
@@ -128,8 +154,34 @@ describe('conversation process projection', () => {
 
     expect(turns).toHaveLength(1)
     expect(turns[0]?.user).toBe(user)
-    expect(turns[0]?.process).toEqual([draft])
-    expect(turns[0]?.response).toBe(afterVerify)
+    expect(turns[0]?.response?.message.id).toBe('a1')
+    expect(turns[0]?.process.map(entry => entry.message.id)).toEqual(['a2'])
+    expect(turns[0]?.process[0]?.afterVerification).toBe(true)
+  })
+
+  it('shows the post-verification answer when the repair round edited files', () => {
+    const user = item('u1', 'user', '继续')
+    const draft = item('a1', 'assistant', '已重做完成')
+    const verifyPrompt = item('u-verify', 'user', 'The automatic verification step reported errors:\nCommand: dotnet build')
+    const repaired = item('a2', 'assistant', '已修复构建错误', {
+      tools: [{ id: 'edit', name: 'edit_file', detail: 'src/app.ts', state: 'done' }]
+    })
+    const turns = projectConversationTurns([user, draft, verifyPrompt, repaired])
+
+    expect(turns[0]?.response?.message.id).toBe('a2')
+    expect(turns[0]?.process.map(entry => entry.message.id)).toEqual(['a1'])
+  })
+
+  it('preserves the pre-verification answer after hydration without file edits', () => {
+    const messages: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: '检查项目', createdAt: 1 },
+      { id: 'a1', role: 'assistant', content: '项目核心信息', finishReason: 'stop', createdAt: 2 },
+      { id: 'u-verify', role: 'user', content: 'The automatic verification step reported errors:\nCommand: dotnet build', createdAt: 3 },
+      { id: 'a2', role: 'assistant', content: '我无法复现构建失败', finishReason: 'stop', createdAt: 4 }
+    ]
+    const { turns: [turn] } = buildConversationProjection(messages)
+    expect(turn?.response?.message.id).toBe('a1')
+    expect(turn?.process.map(entry => entry.message.id)).toEqual(['a2'])
   })
 
   it('builds identical unified projection and image sources for main and child threads', () => {

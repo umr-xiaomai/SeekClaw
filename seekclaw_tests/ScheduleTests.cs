@@ -143,6 +143,30 @@ public sealed class ScheduleTests : IDisposable
     }
 
     [Fact]
+    public async Task Service_RunNow_DoesNotFallBackToProjectDirectoryWhenWorktreesAreDisabled()
+    {
+        var store = NewStore();
+        var config = new ConfigStore(Path.Combine(_dir, "config-worktree-disabled.json"), Path.Combine(_dir, "state-worktree-disabled.json"));
+        config.Config.Agent.EnableWorktrees = false;
+        var runtime = SeekClawRuntime.Create(_dir, config, Path.Combine(_dir, "runtime-worktree-disabled.db"));
+        var project = Path.Combine(_dir, "project");
+        Directory.CreateDirectory(project);
+        var task = store.Upsert(null, "隔离检查", project, "检查改动", "0 9 * * *", false, runInWorktree: true);
+
+        var service = new ScheduleService(
+            store, runtime, new FileLockCoordinator(), new LlmHttpFactory(),
+            new CircuitBreaker(new RetryConfig()), StubRunner);
+
+        await service.RunNowAsync(task.Id, CancellationToken.None);
+
+        var ran = store.Get(task.Id)!;
+        Assert.Equal(ScheduleRunStatus.Error, ran.LastStatus);
+        var error = Assert.IsType<string>(ran.LastError);
+        Assert.Contains("worktree", error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("已在高级设置中禁用", error);
+    }
+
+    [Fact]
     public async Task Service_Tick_PublishesUpcomingNoticeOnce()
     {
         var store = NewStore();

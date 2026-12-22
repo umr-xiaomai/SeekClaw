@@ -22,7 +22,7 @@ public sealed class GeminiClient(ILlmHttpFactory httpFactory) : ILlmClient
         var provider = request.Provider;
         using var message = new HttpRequestMessage(HttpMethod.Post, OpenCodeRouting.ResolveEndpoint(provider, request.Model))
         {
-            Content = new StringContent(BuildBody(request).ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = LlmJsonBody.Content(BuildBody(request)),
         };
         message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         ProviderRequestHeaders.Apply(message, provider, request.SessionId, request.Purpose);

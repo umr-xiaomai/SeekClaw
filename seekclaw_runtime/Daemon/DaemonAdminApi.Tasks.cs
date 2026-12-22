@@ -5,6 +5,50 @@ namespace SeekClaw.Runtime.Daemon;
 
 internal sealed partial class DaemonAdminApi
 {
+    public async Task<string> MoveSessionAsync(JsonObject parameters, CancellationToken ct)
+    {
+        var id = RequiredString(parameters, "id");
+        var projectId = OptionalString(parameters, "targetProjectId");
+        var global = parameters["targetGlobal"]?.GetValue<bool>() == true;
+        if (global == (projectId is not null) ||
+            (parameters["global"]?.GetValue<bool>() == true) == (OptionalString(parameters, "workspace") is not null))
+            throw new DaemonRequestException("请指定原工作区和目标工作区。");
+        if (runtime.Sessions is not Sessions.SessionStore store)
+            throw new DaemonRequestException("当前运行时不支持移动会话。");
+        var source = SessionWorkspace(parameters, allowMissingDirectory: true);
+        var target = global ? globalWorkspace : ResolveSessionWorkspacePath(
+            runtime.Projects.Get(projectId!)?.Path ?? throw new DaemonRequestException("目标项目已被移除。"), false);
+        if (Data.SeekClawDatabase.ScopeKey(source) == Data.SeekClawDatabase.ScopeKey(target))
+            throw new DaemonRequestException("两个项目指向同一工作区。");
+
+        var leases = new Stack<IDisposable>();
+        try
+        {
+            leases.Push(await AcquireTaskChangeAsync(source, id, ct).ConfigureAwait(false));
+            var group = store.MoveGroup(source, id);
+            foreach (var member in group)
+            {
+                if (member != id) leases.Push(await AcquireTaskChangeAsync(source, member, ct).ConfigureAwait(false));
+                leases.Push(await AcquireTaskChangeAsync(target, member, ct).ConfigureAwait(false));
+                if (runtime.Worktrees.Get(source.Root, member) is not null || runtime.Worktrees.Get(target.Root, member) is not null)
+                    throw new DaemonRequestException("会话或子任务绑定了 Git 工作树，无法直接更换工作区。");
+                if (runtime.SubAgentTasks.GetConcurrency(member) is { Starting: > 0 } or { Running: > 0 }
+                    || HasActiveTaskProcesses(member))
+                    throw new DaemonRequestException("请先停止该任务正在运行的命令和子代理。");
+            }
+            if (runtime.Schedules.List().Any(task => task.SessionId is { } linked && group.Contains(linked)))
+                throw new DaemonRequestException("请先解除定时任务对该会话的绑定。");
+            ct.ThrowIfCancellationRequested();
+            store.Move(source, target, id, group);
+            return id;
+        }
+        catch (InvalidOperationException ex) { throw new DaemonRequestException(ex.Message); }
+        finally
+        {
+            while (leases.TryPop(out var lease)) lease.Dispose();
+        }
+    }
+
     public async Task<string> ManageWorktreeAsync(string action, JsonObject parameters, CancellationToken ct)
     {
         var workspace = SessionWorkspace(parameters);

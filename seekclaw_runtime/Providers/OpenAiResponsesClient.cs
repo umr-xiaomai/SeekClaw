@@ -29,7 +29,7 @@ public sealed class OpenAiResponsesClient(ILlmHttpFactory httpFactory) : ILlmCli
         var body = BuildBody(request, out var persistentTurn, out var renewed);
         using var message = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
-            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = LlmJsonBody.Content(body),
         };
         if (provider.ResolveApiKey() is { } key && !string.IsNullOrWhiteSpace(key))
             message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key.Trim());

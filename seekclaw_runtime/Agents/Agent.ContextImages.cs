@@ -1,4 +1,3 @@
-using System.Text;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.Sessions;
 
@@ -176,7 +175,7 @@ public sealed partial class Agent
             "gemini" => GeminiClient.BuildBody(request),
             _ => OpenAiCompatibleClient.BuildBody(request),
         };
-        return Encoding.UTF8.GetByteCount(body.ToJsonString()) <= limit;
+        return LlmJsonBody.Encode(body).Length <= limit;
     }
 
     private static ContextHistoryUsage CaptureHistoryUsage(LlmRequest request, HistoryImageProjection projection, int covered)

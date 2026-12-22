@@ -11,6 +11,12 @@ public sealed record ContextUsage(string ModelRef, int ContextWindow, long UsedT
     public string? BoundModelRef { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ContextHistoryUsage? History { get; init; }
+    /// <summary>Input tokens available before automatic compaction includes the output reserve and safety margin.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? SafeInputBudget { get; init; }
+    /// <summary>Output tokens reserved inside the raw context window for the model reply.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? OutputReserve { get; init; }
 }
 
 /// <summary>History included in the most recent successful main-model request.</summary>

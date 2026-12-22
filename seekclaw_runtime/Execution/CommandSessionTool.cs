@@ -37,7 +37,7 @@ public sealed class CommandSessionTool(IPromptProvider prompts, CommandSessionMa
             result = action switch
             {
                 "start" => await sessions.StartAsync(owner, GetString(args, "command") ?? "",
-                    context.ResolvePath(GetString(args, "cwd") ?? "."), GetInt(args, "timeout_seconds") ?? 1800,
+                    context.ResolveWorkspaceDirectory(GetString(args, "cwd") ?? "."), GetInt(args, "timeout_seconds") ?? 1800,
                     GetBool(args, "pty"), ct, budget).ConfigureAwait(false),
                 "read" => await sessions.ReadAsync(owner, id, cursor, wait, ct, budget).ConfigureAwait(false),
                 "write" => await sessions.WriteAsync(owner, id, GetString(args, "text") ?? "", GetBool(args, "eof"),
@@ -54,7 +54,8 @@ public sealed class CommandSessionTool(IPromptProvider prompts, CommandSessionMa
         }
         if (result is JsonObject record && record["status"]?.GetValue<string>() != "running")
             context.Ultra?.CollectCommand(id);
-        return FormatResult(result, mutated: action is "start" or "write",
+        return FormatResult(result, mutated: action == "write" || (action == "start"
+                && (GetBool(args, "pty") || BashTool.CanChangeWorkspaceFiles(GetString(args, "command") ?? ""))),
             stopping: action is "terminate" or "close");
     }
 

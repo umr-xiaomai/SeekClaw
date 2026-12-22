@@ -150,8 +150,9 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
         var workspace = services.GetRequiredService<IWorkspaceManager>().Detect(startDirectory);
 
         var runtime = new SeekClawRuntime(services, workspace);
-        runtime.Prompts.SetWorkspaceRoot(workspace.PromptsDir);
-        runtime.Skills.Attach(workspace);
+        runtime.Workspace = runtime.AttachProjectWorkspaceFolders(workspace, startDirectory ?? Directory.GetCurrentDirectory());
+        runtime.Prompts.SetWorkspaceRoot(runtime.Workspace.PromptsDir);
+        runtime.Skills.Attach(runtime.Workspace);
         runtime.RegisterBasePromptContributions();
         runtime.RegisterBuiltinTools();
         return runtime;
@@ -160,9 +161,33 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
     /// <summary>Re-detects the workspace (used after directory changes or init).</summary>
     public void RefreshWorkspace(string? startDirectory = null)
     {
-        Workspace = Workspaces.Detect(startDirectory ?? Directory.GetCurrentDirectory());
+        var requested = startDirectory ?? Directory.GetCurrentDirectory();
+        var detected = Workspaces.Detect(requested);
+        Workspace = AttachProjectWorkspaceFolders(detected, requested);
         Prompts.SetWorkspaceRoot(Workspace.PromptsDir);
         Skills.Attach(Workspace);
+    }
+
+    /// <summary>Attaches persisted extra workspace folders when the workspace is a project's primary folder.</summary>
+    public WorkspaceInfo AttachProjectWorkspaceFolders(WorkspaceInfo workspace, string? requestedPath = null)
+    {
+        if (workspace.IsGlobal) return workspace;
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in new[] { workspace.Root, requestedPath })
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) continue;
+            try { keys.Add(SeekClawDatabase.PathKey(candidate)); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+        }
+        var project = Projects.List().FirstOrDefault(item =>
+            item.AllWorkspaceFolders().Any(folder => keys.Contains(SeekClawDatabase.PathKey(folder)))
+            || item.WorkspaceFolders.Any(folder => keys.Contains(SeekClawDatabase.PathKey(folder))));
+        if (project is null) return workspace;
+        var currentKey = SeekClawDatabase.PathKey(workspace.Root);
+        var extra = project.AllWorkspaceFolders()
+            .Where(folder => !SeekClawDatabase.PathKey(folder).Equals(currentKey, StringComparison.Ordinal))
+            .ToList();
+        return extra.Count == 0 ? workspace : workspace.WithWorkspaceFolders(extra);
     }
 
     public Task<IReadOnlyList<McpServerStatus>> ConnectMcpAsync(CancellationToken ct) =>
@@ -283,6 +308,18 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
                 $"[REMOTE SSH ENVIRONMENT]\n" +
                 $"You are operating directly on the remote SSH server ({hostLabel ?? "SSH"}) at working directory `{remoteCwd ?? "~"}`.\n" +
                 $"All file tools (read_file, write_file, edit_file, list_dir, glob, grep) and shell execution tools (bash, exec_command) execute remotely on this server over SSH. Use POSIX paths and remote shell commands.");
+        }));
+
+        registry.Register(new PromptContribution("workspace-folders", PromptSlot.Workspace, (ctx, _) =>
+        {
+            var folders = ctx.Workspace?.AllWorkspaceFolders() ?? [];
+            if (folders.Count <= 1) return ValueTask.FromResult<string?>(null);
+            var additional = string.Join("\n", folders.Skip(1).Select(folder => $"- {folder}"));
+            return ValueTask.FromResult<string?>(
+                "[PROJECT WORKSPACE FOLDERS]\n" +
+                "This project includes additional workspace folders:\n" +
+                additional + "\n" +
+                "They are part of the workspace. Use absolute paths when reading, searching, editing, or running commands in these folders.");
         }));
     }
 

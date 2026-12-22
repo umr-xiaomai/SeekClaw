@@ -304,6 +304,7 @@ public sealed partial class UltraDelegationTests
         var first = requests[0].UltraClock!.Value;
         Assert.Equal(first.Now.AddHours(24), first.Deadline);
         Assert.Equal(first.Deadline.AddHours(12), requests[1].UltraClock!.Value.Deadline);
+        Assert.Equal(requests[0].System, requests[1].System);
         Assert.True(Assert.Single(session.Messages, m => m.ToolCallId == "sleep").ToolSuccess);
     }
 

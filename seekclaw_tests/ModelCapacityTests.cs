@@ -90,4 +90,25 @@ public sealed class ModelCapacityTests
         Assert.Equal(new(512_000, 16_000, ModelCapacitySource.Estimate, ModelCapacitySource.Detected),
             ModelCapabilityResolver.ResolveCapacity(model));
     }
+
+    [Fact]
+    public void RequestOutputLimit_CapsOnlyAutoDetectedOutputAtDefaultBudget()
+    {
+        var model = new ModelConfig
+        {
+            Id = "auto-large", ContextWindowAuto = true, MaxOutputAuto = true,
+            DetectedContextWindow = 1_000_000, DetectedMaxOutput = 384_000,
+        };
+        var provider = new ProviderConfig { Id = "gateway", Models = [model] };
+        Assert.Equal(384_000, ModelCapabilityResolver.ResolveCapacity(provider, model).MaxOutput);
+        Assert.Equal(128_000, ModelCapabilityResolver.ResolveRequestOutputLimit(provider, model));
+
+        model.MaxOutputAuto = false;
+        model.MaxOutput = 200_000;
+        Assert.Equal(200_000, ModelCapabilityResolver.ResolveRequestOutputLimit(provider, model));
+
+        model.MaxOutputAuto = true;
+        model.DetectedMaxOutput = 64_000;
+        Assert.Equal(64_000, ModelCapabilityResolver.ResolveRequestOutputLimit(provider, model));
+    }
 }

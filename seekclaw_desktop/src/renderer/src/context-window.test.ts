@@ -107,6 +107,49 @@ describe('Composer context metrics', () => {
     })
   })
 
+  it('retains the first TTFT and sums only measured streaming intervals across tool steps', () => {
+    const active = thread({ running: true, requestId: 3, activeTurnToken: 'live' })
+    accumulateTurnUsage(active, 3, mainRequest(1, { ...firstRequest, ttftMs: 1500, outputElapsedMs: 500 }))
+    accumulateTurnUsage(active, 3, mainRequest(2, { ...secondRequest, ttftMs: 1500, outputElapsedMs: 2500 }))
+    expect(buildContextWindowView(active, modelRef)).toMatchObject({
+      tokensPerSecond: 100, speedUsesTotalRequestTime: false,
+      turn: { ttftMs: 1500, elapsedMs: 6000, outputElapsedMs: 3000 }
+    })
+    accumulateTurnUsage(active, 3, mainRequest(3, firstRequest))
+    expect(buildContextWindowView(active, modelRef)).toMatchObject({
+      tokensPerSecond: 50, speedUsesTotalRequestTime: true, turn: { ttftMs: 1500 }
+    })
+  })
+
+  it('reports turn and session cache/speed metrics independently', () => {
+    const active = thread({
+      running: true, requestId: 3, activeTurnToken: 'live',
+      stats: { totalInputTokens: 100_000, cachedInputTokens: 80_000, outputTokens: 1_000, outputElapsedMs: 5_000 }
+    })
+    accumulateTurnUsage(active, 3, mainRequest(1, { ...firstRequest, outputElapsedMs: 250 }))
+    const view = buildContextWindowView(active, modelRef)
+    expect(view.turn).toMatchObject({ outputElapsedMs: 250 })
+    expect(view.tokensPerSecond).toBe(400)
+    expect(view.cacheHitPercent).toBeCloseTo(97.5)
+    expect(view.sessionTokensPerSecond).toBe(200)
+    expect(view.sessionCacheHitPercent).toBe(80)
+  })
+
+  it('reports remaining context on the raw window while exposing the input budget', () => {
+    const budgeted = {
+      ...snapshot, contextWindow: 1_000_000, safeInputBudget: 870_500, outputReserve: 128_000, usedTokens: 542_550
+    }
+    const parsed = readContextUsage(budgeted)
+    expect(parsed).toMatchObject({ safeInputBudget: 870_500, outputReserve: 128_000 })
+    const view = buildContextWindowView(thread({ contextUsage: parsed }), modelRef)
+    expect(view).toMatchObject({
+      capacity: 1_000_000, safeInputBudget: 870_500, outputReserve: 128_000,
+      usedTokens: 542_550, remainingTokens: 457_450, estimated: false
+    })
+    expect(view.remainingPercent).toBeCloseTo(100 * 457_450 / 1_000_000)
+    expect(readContextUsage({ ...snapshot, safeInputBudget: -1, outputReserve: '384000' })).toEqual(readContextUsage(snapshot))
+  })
+
   it('guards model changes and requests with missing or invalid usage', () => {
     const active = thread({ running: true, requestId: 3, activeTurnToken: 'old', contextUsage: snapshot })
     accumulateTurnUsage(active, 3, mainRequest(1, { ...firstRequest, outputElapsedMs: 500 }))
@@ -178,10 +221,12 @@ describe('Composer context usage routing', () => {
     })
     const usage = { event: 'usage', data: modelRef, requestMethod: 'chat', id: 3, sessionId: 'session' } as const
     const fallback = { ...snapshot, modelRef: 'backup/fallback', boundModelRef: modelRef, history: requestHistory }
-    handler({ ...usage, details: firstRequest }) // auxiliary usage before the first main step
+    handler({ ...usage, details: { ...firstRequest, outputElapsedMs: 300 } }) // auxiliary usage before the first main step
     expect(owner.turnUsage).toBeUndefined()
-    handler({ ...usage, details: { ...mainRequest(1, firstRequest), contextUsage: { ...fallback, usedTokens: 40_000 } } })
-    handler({ ...usage, details: mainRequest(2, secondRequest) })
+    handler({ ...usage, details: {
+      ...mainRequest(1, firstRequest), outputElapsedMs: 500, contextUsage: { ...fallback, usedTokens: 40_000 }
+    } })
+    handler({ ...usage, details: { ...mainRequest(2, secondRequest), outputElapsedMs: 2_500 } })
     handler({ ...usage, details: { ...firstRequest, requestUsage: null } })
     handler({ ...usage, event: 'context_usage' as DaemonMessage['event'], details: { contextUsage: fallback } })
     handler({ ...usage, id: 2, details: { ...secondRequest, contextUsage: { ...snapshot, usedTokens: 5 } } })
@@ -193,7 +238,7 @@ describe('Composer context usage routing', () => {
       contextModelRef: 'backup/fallback', history: requestHistory
     })
     expect(owner.turnUsage).toMatchObject({ requestId: 3, steps: [1, 2], metrics: { totalInputTokens: 83_000, outputTokens: 300 } })
-    expect(owner.stats).toMatchObject({ totalInputTokens: 163_000, outputTokens: 500 })
+    expect(owner.stats).toMatchObject({ totalInputTokens: 163_000, outputTokens: 500, outputElapsedMs: 5_300 })
     expect(active.turnUsage).toBeUndefined()
     expect(active.contextUsage).toBeUndefined()
   })

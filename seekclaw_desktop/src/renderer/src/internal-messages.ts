@@ -23,6 +23,10 @@ export function isHiddenSystemUserMessage(message: Pick<ChatMessage, 'role' | 'c
   return HIDDEN_SYSTEM_PREFIXES.some((prefix) => text.startsWith(prefix))
 }
 
+export function isVerificationPromptUserMessage(message: Pick<ChatMessage, 'role' | 'content'>): boolean {
+  return message.role === 'user' && (message.content ?? '').trimStart().startsWith('The automatic verification step')
+}
+
 /** Context compaction summaries sit at the top of truncated history as neutral system cards. */
 export function isSystemBannerUserMessage(message: Pick<ChatMessage, 'role' | 'content'>): boolean {
   if (message.role !== 'user') return false

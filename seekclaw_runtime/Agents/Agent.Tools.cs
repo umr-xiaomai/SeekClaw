@@ -143,7 +143,7 @@ public sealed partial class Agent
                 }
                 try
                 {
-                    if (mode == AgentMode.Manual || !IsWorkspacePath(workspace.WorkingDirectory, path))
+                    if (mode == AgentMode.Manual || !IsWorkspacePath(workspace, path))
                         approvedWritePath = WorkspacePathGuard.ResolveUnrestricted(workspace.WorkingDirectory, path);
                 }
                 catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
@@ -317,14 +317,29 @@ public sealed partial class Agent
     private static string? TextArgument(JsonObject arguments, string name) =>
         arguments[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
-    private static bool IsWorkspacePath(string root, string path)
+    private static bool IsWorkspacePath(WorkspaceInfo workspace, string path)
     {
+        if (!Path.IsPathRooted(path))
+        {
+            try { WorkspacePathGuard.Resolve(workspace.WorkingDirectory, path); return true; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
         try
         {
-            WorkspacePathGuard.Resolve(root, path);
-            return true;
+            foreach (var root in workspace.AllWorkspaceFolders())
+            {
+                if (SeekClaw.Runtime.Ssh.SshPath.IsSshPath(root) || !Directory.Exists(root)) continue;
+                var relative = Path.GetRelativePath(root, Path.GetFullPath(path));
+                try
+                {
+                    WorkspacePathGuard.Resolve(root, relative);
+                    return true;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or ArgumentException or IOException) { }
+            }
         }
-        catch (UnauthorizedAccessException) { return false; }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+        return false;
     }
 
     // ---------------------------------------------------------------- misc

@@ -368,6 +368,11 @@ internal static class SshRemoteToolExecutor
         try { bytes = Convert.FromBase64String(res.Stdout.Trim()); }
         catch (FormatException) { return ToolResult.Fail($"Failed to decode remote file contents: {remotePath}"); }
 
+        var relativePath = SshPath.RelativeRemotePath(target.RemotePath, remotePath);
+        var displayUri = SshPath.Format(target.ConnectionId, remotePath);
+        if (ImageFileSupport.IsImagePath(remotePath) || ImageFileSupport.DetectImageMediaType(bytes) is not null)
+            return await ImageFileSupport.FromImageBytesAsync(displayUri, relativePath, bytes, ct).ConfigureAwait(false);
+
         var decoded = DecodeText(bytes);
         var allLines = decoded.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
         var selected = allLines.Skip(offset - 1).Take(limit).ToList();
@@ -382,9 +387,7 @@ internal static class SshRemoteToolExecutor
             context.Events.Publish(new ToolCallProgressEvent(context.CallId, sb.ToString()));
 
         var output = sb.Length == 0 ? "(empty file)" : context.Truncate(sb.ToString(), "file");
-        var relative = SshPath.RelativeRemotePath(target.RemotePath, remotePath);
-        var displayUri = SshPath.Format(target.ConnectionId, remotePath);
-        return ToolResult.Ok(output, $"Read {selected.Count} lines from {relative}") with { FilePath = displayUri };
+        return ToolResult.Ok(output, $"Read {selected.Count} lines from {relativePath}") with { FilePath = displayUri };
     }
 
     public static async Task<ToolResult> WriteFileAsync(
@@ -569,17 +572,17 @@ internal static class SshRemoteToolExecutor
                 : $"{res.Stdout}\n{res.Stderr}";
         if (string.IsNullOrWhiteSpace(combined)) combined = "(no output)";
 
-        var isReadOnly = BashTool.IsReadOnlyCommand(command);
+        var changesWorkspace = BashTool.CanChangeWorkspaceFiles(command);
         var shortened = command.Length > 60 ? command[..60] + "…" : command;
         var summary = $"{shortened} → exit {res.ExitCode}";
         return res.ExitCode == 0
-            ? ToolResult.Ok(context.Truncate(combined, "output"), summary, mutated: isReadOnly ? false : null)
+            ? ToolResult.Ok(context.Truncate(combined, "output"), summary, mutated: changesWorkspace)
             : new ToolResult
             {
                 Success = false,
                 Output = context.Truncate($"Exit code {res.ExitCode}\n{combined}", "output"),
                 Summary = summary,
-                Mutated = isReadOnly ? false : null
+                Mutated = changesWorkspace
             };
     }
 

@@ -20,16 +20,19 @@ const onlyCompaction = process.env.SEEKCLAW_VISUAL_ONLY_COMPACTION === '1'
 const onlyNextTurnReasoning = process.env.SEEKCLAW_VISUAL_ONLY_NEXT_TURN_REASONING === '1'
 const onlyReasoningSlider = process.env.SEEKCLAW_VISUAL_ONLY_REASONING_SLIDER === '1'
 const onlyBrowserSidebar = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER_SIDEBAR === '1'
+const onlySidebarDrag = process.env.SEEKCLAW_VISUAL_ONLY_SIDEBAR_DRAG === '1'
 const onlyBrowser = process.env.SEEKCLAW_VISUAL_ONLY_BROWSER === '1'
 const onlyWorkspaceSettings = process.env.SEEKCLAW_VISUAL_ONLY_WORKSPACE_SETTINGS === '1'
 const onlyProviderEditor = process.env.SEEKCLAW_VISUAL_ONLY_PROVIDER_EDITOR === '1'
 const onlyArchiveDelete = process.env.SEEKCLAW_VISUAL_ONLY_ARCHIVE_DELETE === '1'
 const onlyComposerStatus = process.env.SEEKCLAW_VISUAL_ONLY_COMPOSER_STATUS === '1'
+const twoProjects = onlyComposerStatus || onlySidebarDrag
 const onlyRecovery = process.env.SEEKCLAW_VISUAL_ONLY_RECOVERY === '1'
 const onlyHistory = process.env.SEEKCLAW_VISUAL_ONLY_HISTORY === '1'
 const onlyChildHistory = process.env.SEEKCLAW_VISUAL_ONLY_CHILD_HISTORY === '1'
 const onlyPermissions = process.env.SEEKCLAW_VISUAL_ONLY_PERMISSIONS === '1'
 const onlyProjectOpen = process.env.SEEKCLAW_VISUAL_ONLY_PROJECT_OPEN === '1'
+const onlyProjectFolders = process.env.SEEKCLAW_VISUAL_ONLY_PROJECT_FOLDERS === '1'
 const onlySplitPane = process.env.SEEKCLAW_VISUAL_ONLY_SPLIT_PANE === '1'
 const onlySearch = process.env.SEEKCLAW_VISUAL_ONLY_SEARCH === '1'
 const onlyChrome = process.env.SEEKCLAW_VISUAL_ONLY_CHROME === '1'
@@ -162,7 +165,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const workspace = join(directory, projectName)
   await mkdir(workspace)
   const secondWorkspace = join(directory, 'second-project')
-  if (onlyComposerStatus) await mkdir(secondWorkspace)
+  if (twoProjects) await mkdir(secondWorkspace)
   const profile = join(directory, 'profile')
   const pickedWorkspace = join(onlyProjectOpen ? join(profile, 'repo') : directory, newProjectFolder)
   await mkdir(pickedWorkspace, { recursive: true })
@@ -186,7 +189,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
   const contextUsage = {
     modelRef: standardModel, boundModelRef: standardModel, contextWindow: 128000,
-    usedTokens: 32000, estimated: false
+    safeInputBudget: 112000, outputReserve: 16000, usedTokens: 32000, estimated: false
   }
   const requestHistory = {
     originalMessages: 9, summaries: 1, toolResults: 2, images: 0, omittedImages: 5,
@@ -196,7 +199,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     ]
   }
   const savedTurnUsage = {
-    totalInputTokens: 1200, outputTokens: 80, cachedInputTokens: 300, elapsedMs: 2400
+    totalInputTokens: 1200, outputTokens: 80, cachedInputTokens: 300, elapsedMs: 2400, ttftMs: 800, outputElapsedMs: 1600
   }
   const other = { ...saved, id: 'previous-session', title: '整理发布说明和截图', updatedAt: '2026-01-04T10:00:00.000Z' }
   const diff = 'diff --git a/src/desktop.ts b/src/desktop.ts\n--- a/src/desktop.ts\n+++ b/src/desktop.ts\n@@ -1,2 +1,3 @@\n export const title = "SeekClaw"\n-export const paneWidth = 280\n+export const paneWidth = 256\n+export const allowCollapse = true\n'
@@ -322,6 +325,10 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     [saved.id, { header: saved, messages: transcript, global: false }],
     [other.id, { header: other, messages: transcript, global: true }],
   ])
+  if (onlySidebarDrag) {
+    const header = { ...other, id: 'extra', title: '检查文件清单', updatedAt: '2026-01-01T10:00:00.000Z' }
+    sessions.set(header.id, { header, messages: transcript, global: true })
+  }
   const historyImage = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHKsAAAAASUVORK5CYII='
   const earlierPrompt = '较早的记录应保留在本轮之前'
   let earlierPage = Promise.withResolvers()
@@ -452,6 +459,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   let disconnectedTurn
   let resumeConnection
   let recoveredStatus = 'running'
+  let visualWorktreesEnabled = true
   let pendingQuestion
   const resumedPrompt = '重连后确认再发这一条'
   const steerPrompt = '先核对测试结果'
@@ -466,8 +474,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       methods: (onlyRecovery || onlyComposerStatus) ? ['subagent.concurrency.get', 'subagent.concurrency.set'] : []
     },
     'project.list': [
-      { id: 'visual-project', name: projectName, path: workspace, createdAt: date, updatedAt: date },
-      ...(onlyComposerStatus ? [{ id: 'second-project', name: '第二个项目', path: secondWorkspace, createdAt: date, updatedAt: date }] : [])
+      { id: 'visual-project', name: projectName, path: workspace, createdAt: date, updatedAt: date,
+        ...(onlyProjectFolders ? { workspaceFolders: [pickedWorkspace] } : {}) },
+      ...(twoProjects ? [{ id: 'second-project', name: '第二个项目', path: secondWorkspace, createdAt: date, updatedAt: date }] : [])
     ],
     'workspace.get': { path: workspace, name: projectName, mode: 'ask' },
     'model.list': models,
@@ -510,6 +519,15 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   })
   handle('daemon:request', async (method, params, options) => {
     requests.push({ method, params })
+    if (method === 'advanced.get') return result({
+      networkEnabled: true, worktreesEnabled: visualWorktreesEnabled, crossSessionMemoryEnabled: false,
+      failoverEnabled: false, deepSeekOptimizationEnabled: false, computerUseEnabled: false, computerUseDriver: 'auto'
+    })
+    if (method === 'advanced.set') {
+      if (typeof params.worktreesEnabled === 'boolean') visualWorktreesEnabled = params.worktreesEnabled
+      return result({ worktreesEnabled: visualWorktreesEnabled })
+    }
+    if (method === 'memory.list') return result([])
     if (method === 'subagent.concurrency.get' || method === 'subagent.concurrency.set') {
       assert.ok(sessions.has(params.id))
       if (method === 'subagent.concurrency.set') concurrencyLimits.set(params.id, params.limit)
@@ -519,15 +537,25 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         turnStarted: null, turnStartLimit: Math.max(10, limit ?? 3)
       })
     }
-    if (onlyProjectOpen && method === 'project.upsert') {
-      assert.equal(params.path, pickedWorkspace)
+    if ((onlyProjectOpen || onlyProjectFolders) && method === 'project.upsert') {
+      if (onlyProjectOpen) assert.equal(params.path, pickedWorkspace)
       return result({ ...params, createdAt: date, updatedAt: date })
     }
     if (onlyProjectOpen && method === 'workspace.open') {
       const opens = requests.filter(request => request.method === 'workspace.open').length
       return result({ path: opens === 1 ? profile : dirname(pickedWorkspace), mode: 'ask' })
     }
-    if (onlyComposerStatus && method === 'workspace.open') return result({ path: params.path, mode: 'ask' })
+    if (twoProjects && method === 'workspace.open') return result({ path: params.path, mode: 'ask' })
+    if (onlySidebarDrag && method === 'session.move') {
+      const session = sessions.get(params.id)
+      assert.ok(session)
+      assert.equal(session.global ? params.global : params.workspace, session.global ? true : session.header.workspace)
+      const target = daemon['project.list'].find(project => project.id === params.targetProjectId)
+      assert.ok(params.targetGlobal || target)
+      session.global = Boolean(params.targetGlobal)
+      session.header.workspace = target?.path
+      return { data: params.id }
+    }
     const pending = pendingModelWrite
     if (pending && (method === 'model.switch' && params.model === pending.model ||
       method === 'session.update' && params.modelRef === pending.model)) await pending.ready
@@ -601,7 +629,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
     if (method === 'session.list') {
       return result([...sessions.values()].filter(session => session.global === Boolean(params?.global)
-        && (!onlyComposerStatus || session.global || session.header.workspace === params.workspace)).map(session => session.header))
+        && (!twoProjects || session.global || session.header.workspace === params.workspace)).map(session => session.header))
     }
     if (onlyProviderEditor && method === 'provider.models.preview') {
       if (requests.filter(request => request.method === method).length === 1)
@@ -999,6 +1027,14 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (command.action === 'open') {
       return browserState = { ...browserState, tabs: [...tabs, newBrowserTab], activeTabId: newBrowserTab.id }
     }
+    if (command.action === 'close_all') {
+      return browserState = { ...browserState, tabs: [], activeTabId: undefined }
+    }
+    if (command.action === 'close_others') {
+      const keep = target ?? tabs.find(tab => tab.id === activeTabId) ?? tabs[0]
+      assert.ok(keep)
+      return browserState = { ...browserState, tabs: [keep], activeTabId: keep.id }
+    }
     assert.ok(target)
     if (command.action === 'select') return browserState = { ...browserState, activeTabId: target.id }
     if (command.action === 'close') {
@@ -1181,6 +1217,85 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }
   }
 
+  async function sidebarDragScenario() {
+    const first = '[data-project-id="visual-project"]'
+    const second = '[data-project-id="second-project"]'
+    const global = '.tasks-section'
+    const task = id => `[data-task-key="${id}"] .thread-row`
+    const rows = scope => evaluate(selector => [...document.querySelectorAll(selector + ' [data-task-key]')]
+      .map(item => item.dataset.taskKey), scope)
+    const drag = async (from, to, position, capture) => {
+      await until(() => visible(from), from)
+      await until(() => visible(to), to)
+      await evaluate((from, to, position) => {
+        const source = document.querySelector(from)
+        const dest = document.querySelector(to)
+        const rect = dest.getBoundingClientRect()
+        if (!source.draggable) throw new Error('Not draggable: ' + from)
+        const dataTransfer = new DataTransfer()
+        const init = { bubbles: true, cancelable: true, dataTransfer,
+          clientX: rect.left + 15, clientY: position === 'after' ? rect.bottom - 2 : rect.top + 4 }
+        source.dispatchEvent(new DragEvent('dragstart', init))
+        if (dest.dispatchEvent(new DragEvent('dragover', init))) throw new Error('Drop rejected: ' + to)
+        window.finishDrag = () => {
+          dest.dispatchEvent(new DragEvent('drop', init))
+          source.dispatchEvent(new DragEvent('dragend', init))
+          delete window.finishDrag
+        }
+      }, from, to, position)
+      assert.ok(await visible(`[data-drop="${position}"]`))
+      if (capture) await screenshot(capture)
+      await evaluate(() => window.finishDrag())
+      await until(() => visible('.thread-heading-row[aria-busy=true], [data-drop]').then(busy => !busy), 'drop finished')
+    }
+    const draft = '移动后继续编辑'
+    await evaluate((selector, draft) => {
+      const input = document.querySelector(selector)
+      input.value = draft
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }, selectors.composer, draft)
+    const hasDraft = () => evaluate((selector, draft) => document.querySelector(selector)?.value === draft,
+      selectors.composer, draft)
+    for (const selector of [first + ' .project-row', task(saved.id), task(other.id)]) {
+      await movePointer(selector)
+      assert.equal(await evaluate(selector => getComputedStyle(document.querySelector(selector + ':hover')).cursor,
+        selector), 'default', selector)
+    }
+    await drag(second + ' .project-row', first + ' .project-row', 'before')
+    assert.ok(await visible(second + ':first-child'))
+    await drag(task('extra'), task(other.id), 'before')
+    assert.deepEqual(await rows(global), ['extra', other.id])
+    await drag(task(other.id), task(saved.id), 'after', 'sidebar-insertion')
+    assert.deepEqual(await rows(first), [saved.id, other.id])
+    await drag(task(other.id), task(saved.id), 'before')
+    assert.deepEqual(await rows(first), [other.id, saved.id])
+    const pinned = `[data-task-key="${saved.id}"] .thread-row-action[aria-pressed]`
+    await evaluate(selector => document.querySelector(selector).click(), pinned)
+    assert.deepEqual(await rows(first), [saved.id, other.id])
+    await drag(task(saved.id), second + ' .project-row', 'inside', 'sidebar-collapsed-project')
+    await until(() => findText('.conversation-title-project-name', '第二个项目'), 'active project changed')
+    await until(() => visible(selectors.composer + ':enabled'), 'active project loaded')
+    assert.ok(await hasDraft())
+    assert.deepEqual(await rows(second), [saved.id])
+    await drag(task(saved.id), global + ' .task-section-toggle', 'inside')
+    assert.deepEqual(await rows(global), [saved.id, 'extra'])
+    await until(async () => !await visible('.conversation-title-project-name'), 'active task is global')
+    await drag(task('extra'), second + ' .project-empty', 'inside')
+    assert.deepEqual(await rows(second), ['extra'])
+    await drag(task('extra'), first + ' .project-tasks', 'after')
+    assert.deepEqual(await rows(first), [other.id, 'extra'])
+    assert.equal(requests.filter(row => row.method === 'session.move').length, 5)
+    await window.loadFile(join(out, 'renderer', 'index.html'))
+    await until(() => visible(task('extra')), 'reload after moving')
+    assert.ok(await visible(second + ':first-child'))
+    assert.deepEqual(await rows(first), [other.id, 'extra'])
+    assert.deepEqual(await rows(global), [saved.id])
+    await until(hasDraft, 'draft belongs to the moved session after reload')
+    assert.ok(await visible(pinned + '[aria-pressed=true]'))
+    await screenshot('sidebar-after-reload')
+    console.log('PASS: project and task ordering, active workspace moves, empty/closed targets and reload')
+  }
+
   async function screenshot(name, { settle = true } = {}) {
     if (settle) await evaluate(async () => {
       const settled = async () => {
@@ -1355,6 +1470,17 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const toggle = '.settings-workspace-toggle'
     const page = '#settings-workspace-pages .settings-nav-item'
     const heading = '.settings-workbench .workspace-page-title'
+    await click(appearance)
+    await click('.settings-nav-item', '高级设置')
+    const worktreeToggle = 'input[aria-label="Git worktree 隔离"]'
+    await until(() => visible(worktreeToggle), 'global worktree setting loads')
+    assert.equal(await evaluate(selector => document.querySelector(selector).checked, worktreeToggle), true)
+    await screenshot('advanced-worktree-enabled')
+    await click('label.provider-enabled-row')
+    await until(() => evaluate(selector => document.querySelector(selector).checked, worktreeToggle).then(enabled => !enabled),
+      'worktree setting persists in Runtime')
+    await delay(1200)
+    await screenshot('advanced-worktree-disabled')
     await click(appearance)
     await click(toggle)
     assert.equal(await visible(page), false, 'Workspace submenu collapses')
@@ -2159,6 +2285,50 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     console.log('PASS: unified search entry with sidebar open and closed, task filters, message navigation, Ctrl+F, and dismissal')
   }
 
+  async function projectFoldersScenario() {
+    const projectMenu = 'button[aria-label="' + projectName + ' 项目菜单"]'
+    const editor = '.project-edit-dialog[role="dialog"]'
+    await movePointer('.project-row', projectName)
+    await click(projectMenu)
+    await click('.context-menu [role="menuitem"]', '项目详情')
+    await until(() => findText(editor + ' h2', '编辑项目'), 'project details opens the editor')
+    await until(() => findText(editor + ' .project-edit-workspace-count', '2'), 'additional workspace folder is counted')
+    assert.ok(await findText(editor + ' .project-edit-folder-path', pickedWorkspace), 'additional workspace folder is listed')
+    const remove = editor + ' button[aria-label="移除文件夹：' + newProjectFolder + '"]'
+    const submit = editor + ' button[type="submit"]'
+    const add = editor + ' .project-edit-add-folder'
+    await until(() => visible(remove), 'additional workspace folder can be removed')
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, submit), true, 'no folder changes keep save disabled')
+    await click(remove)
+    await until(async () => !(await visible(remove)), 'removed workspace folder disappears')
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, submit), false, 'removing a folder enables saving')
+    await click(submit)
+    await until(async () => !(await visible(editor)), 'project editor closes after removing workspace folder')
+    assert.deepEqual(requests.filter(row => row.method === 'project.upsert').at(-1)?.params.workspaceFolders, [])
+    assert.ok(await evaluate((s, extra) => !document.querySelector(s).title.includes(extra), '.project-row', pickedWorkspace),
+      'project row title omits removed extra folder')
+    await movePointer('.project-row', projectName)
+    await click(projectMenu)
+    await click('.context-menu [role="menuitem"]', '项目详情')
+    await until(() => findText(editor + ' h2', '编辑项目'), 'project details reopens for adding a folder')
+    await until(() => visible(add), 'add folder action is available')
+    const pickerBefore = folderPickerCalls
+    await click(add)
+    await until(() => visible(remove), 'selected folder is added to the workspace folder list')
+    assert.equal(folderPickerCalls, pickerBefore + 1, 'add folder uses the native folder picker once')
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, submit), false, 'adding a folder enables saving')
+    await click(submit)
+    await until(async () => !(await visible(editor)), 'project editor closes after saving added workspace folder')
+    assert.deepEqual(requests.filter(row => row.method === 'project.upsert').at(-1)?.params.workspaceFolders, [pickedWorkspace])
+    await movePointer('.project-row', projectName)
+    await click(projectMenu)
+    await click('.context-menu [role="menuitem"]', '项目详情')
+    await until(() => visible(remove), 'saved workspace folder is still listed on reopen')
+    await click(editor + ' button[aria-label="关闭"]')
+    await until(async () => !(await visible(editor)), 'project editor closes without further changes')
+    console.log('PASS: project editor lists, adds, removes and saves additional workspace folders')
+  }
+
   async function projectScenario() {
     const dialog = selectors.projectDialog
     const controls = {
@@ -2822,6 +2992,20 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await click('button[aria-label="排队发送消息"]')
     await click('.pending-message-action', '引导')
     await until(() => steerReceipt, 'the runtime accepted the guidance before losing the acknowledgement')
+    const steeringTimeline = await evaluate(prompt => {
+      const turns = [...document.querySelectorAll('.conversation-turn')]
+      const active = turns.at(-1)
+      const timeline = active?.querySelector('.process-live-timeline')
+      return {
+        turnCount: turns.length,
+        guidanceVisible: timeline?.textContent.includes(prompt) ?? false,
+        collapsed: Boolean(active?.querySelector('.conversation-process'))
+      }
+    }, steerPrompt)
+    assert.equal(steeringTimeline.turnCount, 2, 'guidance stays in the existing active turn')
+    assert.equal(steeringTimeline.guidanceVisible, true, 'guidance is appended inside the live timeline')
+    assert.equal(steeringTimeline.collapsed, false, 'the active turn does not collapse while awaiting resumed output')
+    await screenshot('recovery-steering-live-timeline')
     await click(selectors.composer)
     await cdp('Input.insertText', { text: resumedPrompt })
     await click('button[aria-label="排队发送消息"]')
@@ -2931,7 +3115,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.deepEqual(gitOverviewRequests, [], 'displaying the current branch does not read full Git status or diffs')
     await checkLayout('composer-status-light')
     const text = await evaluate(s => document.querySelector(s).innerText, footer)
-    for (const pattern of [/main/, /25 轮 247 步 · 242 tok\/s/, /81\.5M tok · 缓存命中 97%/, /75%/]) {
+    for (const pattern of [/main/, /25 轮 247 步 · 242 tok\/s/, /81\.5M tok · 会话缓存命中 97%/, /75%/]) {
       assert.match(text, pattern)
     }
     assert.doesNotMatch(text, /\|/)
@@ -3036,6 +3220,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const metric = label => evaluate((s, text) => [...document.querySelectorAll(s + ' dt')]
       .find(node => node.textContent === text)?.nextElementSibling?.textContent, popover, label)
     assert.equal(await metric('最近一轮 token 合计'), '1.28K', 'Last-turn total comes from the saved session payload')
+    assert.equal(await metric('首个 Token 耗时'), '800 ms')
+    assert.equal(await metric('最近一轮平均输出速率'), '50 tokens/s')
+    assert.ok(await evaluate((s, text) => document.querySelector(s)?.textContent.replace(/\s+/g, ' ').includes(text),
+      popover + ' .context-window-breakdown', '最近一轮缓存命中率 25%'))
+    assert.equal(await metric('会话平均输出速率'), '242 tokens/s')
+    assert.equal(await metric('会话缓存命中率'), '97%')
     assert.notEqual(await metric('会话累计 tokens'), '1.28K', 'Last-turn usage stays separate from session totals')
     assert.ok(await findText(popover + ' .context-window-breakdown span', '输出 80'))
     assert.ok(await evaluate(s => [...document.querySelectorAll(s + ' dt')].some(label =>
@@ -3789,6 +3979,49 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(async () => !(await visible(tab(second))), 'close removes only the targeted browser tab')
     assert.deepEqual(browserCommands.at(-1)?.command, { action: 'close', tab_id: second.id })
     assert.ok(await visible(tab(first)))
+
+    const tabMenu = '.context-menu[aria-label="标签页菜单"]'
+    const openTabMenu = async item => {
+      const point = await controlPoint(tab(item), undefined, true)
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'right', clickCount: 1 })
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'right', clickCount: 1 })
+      await until(() => visible(tabMenu), 'browser tab context menu opens')
+      return evaluate(async s => {
+        const menu = document.querySelector(s)
+        if (!menu) return []
+        const rect = menu.getBoundingClientRect()
+        const entries = [...document.querySelectorAll(s + ' [role="menuitem"]')]
+        return { entries: entries.map(node => ({ label: node.textContent.trim(), disabled: node.disabled })), inside: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight }
+      }, tabMenu)
+    }
+    publish({ tabs: [first, second], activeTabId: first.id })
+    await until(() => visible(tab(second)), 'restored browser tabs for context menu checks')
+    const menuOnFirst = await openTabMenu(first)
+    assert.deepEqual(menuOnFirst.entries, [
+      { label: '关闭', disabled: false },
+      { label: '关闭所有标签页', disabled: false },
+      { label: '关闭其他所有标签页', disabled: false },
+    ], 'browser tab context menu lists close, close all and close others')
+    assert.equal(menuOnFirst.inside, true, 'browser tab context menu fits the viewport')
+    await screenshot('23a-browser-tab-context-menu')
+    await pressEscape()
+    await until(async () => !(await visible(tabMenu)), 'Escape closes the browser tab context menu')
+    const closeAllMenu = await openTabMenu(second)
+    assert.deepEqual(closeAllMenu.entries.map(entry => entry.label), ['关闭', '关闭所有标签页', '关闭其他所有标签页'])
+    await click(`${tabMenu} [role="menuitem"]`, '关闭其他所有标签页')
+    await until(async () => !(await visible(tab(first))), 'close others closes the other browser tabs')
+    assert.deepEqual(browserCommands.at(-1)?.command, { action: 'close_others', tab_id: second.id })
+    assert.ok(await visible(tab(second)))
+    publish({ tabs: [first, second], activeTabId: first.id })
+    await until(() => visible(tab(second)), 'restored browser tabs for close-all menu check')
+    const closeAll = await openTabMenu(first)
+    assert.equal(closeAll.entries[1]?.disabled, false)
+    await click(`${tabMenu} [role="menuitem"]`, '关闭所有标签页')
+    await until(async () => !(await visible(panel)), 'close all tabs closes the browser panel')
+    assert.deepEqual(browserCommands.at(-1)?.command, { action: 'close_all' })
+    publish({ tabs: [first], activeTabId: first.id })
+    await open()
+    await checkBrowserBounds('split browser after tab menu checks')
 
     const splitWidth = (await checkBrowserBounds('before dragging')).dock.width
     const layoutsBeforeDrag = browserLayouts.length
@@ -4696,6 +4929,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await until(() => findText('.thread-row', onlyAcp ? acpLegacyTitle : sessionTitle), 'fixture chat row')
     await until(() => findText('.conversation-content h3', checkInlineIcons ? 'Inline icon alignment fixture' : reply), 'fixture chat transcript')
     await colorMode('light', 'light')
+    if (onlySidebarDrag) {
+      activeScenario = 'sidebar drag'
+      await sidebarDragScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
     if (onlyChildHistory) {
       activeScenario = 'child history'
       await childHistoryScenario()
@@ -4723,6 +4962,12 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     if (onlyComposerStatus) {
       activeScenario = 'composer status and context usage'
       await composerStatusScenario()
+      assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
+      return
+    }
+    if (onlyProjectFolders) {
+      activeScenario = 'project workspace folders'
+      await projectFoldersScenario()
       assert.deepEqual({ checks, errors, unexpected, networkAttempts }, { checks: [], errors: [], unexpected: [], networkAttempts: [] })
       return
     }

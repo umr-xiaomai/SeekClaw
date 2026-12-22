@@ -1,1 +1,1 @@
-Read a file from the workspace. Returns numbered lines (line<TAB>content). Use offset/limit for large files. Always read a file before editing it.
+Read a file from the workspace. Returns numbered lines (line<TAB>content) for text files; use offset/limit for large files. Image files (PNG, JPEG, GIF, WebP, BMP, TIFF, ICO, AVIF, HEIC, and other common image formats) are returned as attached images for your direct visual inspection; formats not natively accepted are converted to PNG automatically. Always read a file before editing it.

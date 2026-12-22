@@ -121,6 +121,7 @@ public sealed class SeekClawDatabase
                 path TEXT NOT NULL,
                 path_key TEXT NOT NULL UNIQUE,
                 name TEXT NOT NULL,
+                workspace_folders TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -314,6 +315,7 @@ public sealed class SeekClawDatabase
         EnsureColumn(connection, "scheduled_tasks", "session_id", "TEXT NULL");
         EnsureColumn(connection, "scheduled_tasks", "run_in_worktree", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(connection, "scheduled_tasks", "notification_policy", "TEXT NOT NULL DEFAULT 'always'");
+        EnsureColumn(connection, "projects", "workspace_folders", "TEXT NOT NULL DEFAULT '[]'");
     }
 
     private static bool EnsureColumn(

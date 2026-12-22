@@ -19,7 +19,7 @@ internal static class UiToolRouting
         if (!browser && !desktop) return prompt;
 
         var route = browser
-            ? "Use browser for conversation-browser navigation, tabs, forms, and screenshot verification."
+            ? "browser operates conversation-browser navigation, tabs, forms, and screenshot verification."
             : "The conversation browser is unavailable to this request. Report the blocker for tasks that need it.";
         var desktopRoute = desktop
             ? " Use native desktop tools only for a separate, explicitly authorized host desktop task. Native Windows pointer input can move the user's system cursor and requires a visible, accessible target."

@@ -592,7 +592,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         // The recorded root survives a change in daemon launch directory. Legacy
         // cards use the same working directory as the original global file tools.
         var directory = recordedRoot ? Path.Combine(_tempDir, "execution")
-            : Path.Combine(Directory.GetCurrentDirectory(), ".cache", "artifact-tests", Guid.NewGuid().ToString("N"));
+            : Path.Combine(global.WorkingDirectory, ".cache", "artifact-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
@@ -700,17 +700,20 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
                         && response["event"]!.GetValue<string>() == "result");
         var initialData = JsonNode.Parse(initial["data"]!.GetValue<string>())!;
         Assert.True(initialData["networkEnabled"]!.GetValue<bool>()); // default on
+        Assert.True(initialData["worktreesEnabled"]!.GetValue<bool>()); // default on
         Assert.True(initialData["failoverEnabled"]!.GetValue<bool>());
 
         await connection.SendAsync(2, "advanced.set", new JsonObject
         {
             ["networkEnabled"] = false,
+            ["worktreesEnabled"] = false,
         });
         var set = await connection.ReadUntilAsync(
             response => response["id"]!.GetValue<long>() == 2
                         && response["event"]!.GetValue<string>() == "result");
         var setData = JsonNode.Parse(set["data"]!.GetValue<string>())!;
         Assert.False(setData["networkEnabled"]!.GetValue<bool>());
+        Assert.False(setData["worktreesEnabled"]!.GetValue<bool>());
 
         await connection.SendAsync(3, "advanced.get");
         var after = await connection.ReadUntilAsync(
@@ -718,6 +721,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
                         && response["event"]!.GetValue<string>() == "result");
         var afterData = JsonNode.Parse(after["data"]!.GetValue<string>())!;
         Assert.False(afterData["networkEnabled"]!.GetValue<bool>());
+        Assert.False(afterData["worktreesEnabled"]!.GetValue<bool>());
     }
 
     [Fact]
@@ -1013,7 +1017,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     [Theory]
     [InlineData("")]
     [InlineData(DesktopFileEnvelope + "\n\n用户指示：\n")]
-    public async Task SessionTitle_TextStartsOnAcceptanceAndUsesOnlyUserBody(string envelope)
+    public async Task SessionTitle_TextWaitsForFirstOutputAndUsesOnlyUserBody(string envelope)
     {
         // Even the literal Desktop fallback counts as user text when it was actually typed.
         var providers = new StubTitleProviders(new LlmCompletion { Text = AttachmentReply });
@@ -1022,11 +1026,13 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
         var message = envelope + DesktopFilePlaceholder;
         await SendTitleChatAsync(connection, session, message, withImage: envelope.Length == 0);
 
+        var turnRequest = await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(providers.TitleRequest.Task.IsCompleted);
+        providers.StartOutput.TrySetResult();
         AssertTitleNotice(await ReadTitleChatAsync(connection), session, true);
         var titleRequest = await providers.TitleRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(DesktopFilePlaceholder, Assert.Single(titleRequest.Messages).Text);
         Assert.Contains("user's task", titleRequest.System);
-        var turnRequest = await providers.TurnRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(message, Assert.Single(turnRequest.Messages).Text);
         var input = _runtime.Sessions.Load(_runtime.Workspace, session.Header.Id)!.Header;
         Assert.Equal("input", input.TitleSource);
@@ -1748,6 +1754,62 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ProjectUpsert_PersistsWorkspaceFoldersAndAttachesThemToTheWorkspace()
+    {
+        var primary = CreateWorkspace("folder-project");
+        var extra = CreateWorkspace("folder-extra");
+        var connection = await StartServerAsync(
+            (_, _, _, _) => Task.FromResult(new AgentTurnResult("ok", false, null)), primary);
+
+        await connection.SendAsync(1, "project.upsert", new JsonObject
+        {
+            ["id"] = "folder-project",
+            ["path"] = primary,
+            ["name"] = "Folder project",
+            ["workspaceFolders"] = new JsonArray(extra),
+        });
+        var saved = ParseData(await connection.ReadAsync());
+        Assert.Equal("folder-project", saved["id"]!.GetValue<string>());
+        Assert.Equal([extra], saved["workspaceFolders"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        await connection.SendAsync(2, "project.list");
+        var projects = JsonNode.Parse((await connection.ReadAsync())["data"]!.GetValue<string>())!.AsArray();
+        var listed = Assert.Single(projects, item => item!["id"]!.GetValue<string>() == "folder-project");
+        Assert.Equal([extra], listed!["workspaceFolders"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        await connection.SendAsync(3, "project.upsert", new JsonObject
+        {
+            ["id"] = "folder-project",
+            ["path"] = primary,
+            ["name"] = "Renamed project",
+        });
+        var renamed = ParseData(await connection.ReadAsync());
+        Assert.Equal([extra], renamed["workspaceFolders"]!.AsArray().Select(node => node!.GetValue<string>()));
+
+        var attached = _runtime!.AttachProjectWorkspaceFolders(_runtime.Workspaces.Detect(primary), primary);
+        Assert.Contains(Path.GetFullPath(extra), attached.WorkspaceFolders);
+        var fromExtra = _runtime.AttachProjectWorkspaceFolders(_runtime.Workspaces.Detect(extra), extra);
+        Assert.Contains(Path.GetFullPath(primary), fromExtra.WorkspaceFolders);
+    }
+
+    [Fact]
+    public async Task ProjectUpsert_RejectsForbiddenAdditionalWorkspaceFolder()
+    {
+        var primary = CreateWorkspace("folder-project-forbidden");
+        var connection = await StartServerAsync(
+            (_, _, _, _) => Task.FromResult(new AgentTurnResult("ok", false, null)), primary);
+
+        await connection.SendAsync(1, "project.upsert", new JsonObject
+        {
+            ["id"] = "folder-project",
+            ["path"] = primary,
+            ["name"] = "Project",
+            ["workspaceFolders"] = new JsonArray(SeekClawPaths.Home),
+        });
+        Assert.Equal("error", (await connection.ReadAsync())["event"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task ProjectUpsert_RejectsUserProfileAndSeekClawStateDirectories()
     {
         var workspace = CreateWorkspace("forbidden-project");
@@ -2233,6 +2295,7 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
             new ProviderConfig { Id = "test-provider" }, new ModelConfig { Id = "test-title" });
         public TaskCompletionSource<LlmRequest> TurnRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<LlmRequest> TitleRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource StartOutput { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseTurn { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseTitle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -2255,6 +2318,8 @@ public sealed partial class DaemonServerTests : IAsyncDisposable
             else
             {
                 var first = TurnRequest.TrySetResult(request);
+                if (await Task.WhenAny(StartOutput.Task, ReleaseTurn.Task).WaitAsync(ct) == StartOutput.Task)
+                    yield return new LlmTextDelta(reply.Text);
                 await ReleaseTurn.Task.WaitAsync(ct);
                 yield return new LlmCompleted(first ? reply : followUp ?? reply);
             }

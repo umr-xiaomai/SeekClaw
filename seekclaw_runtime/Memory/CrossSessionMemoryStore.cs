@@ -7,7 +7,7 @@ namespace SeekClaw.Runtime.Memory;
 
 public interface ICrossSessionMemoryStore
 {
-    IReadOnlyList<CrossSessionMemory> ListRecent(int limit = 100);
+    IReadOnlyList<CrossSessionMemory> ListRecent(int limit = 100, string? excludeSessionId = null);
     void Save(string content, WorkspaceInfo sourceWorkspace, string? sourceSessionId = null);
     bool Delete(string id);
     int Clear();
@@ -21,7 +21,7 @@ public interface ICrossSessionMemoryStore
 /// </summary>
 public sealed class CrossSessionMemoryStore(SeekClawDatabase database) : ICrossSessionMemoryStore
 {
-    public IReadOnlyList<CrossSessionMemory> ListRecent(int limit = 100)
+    public IReadOnlyList<CrossSessionMemory> ListRecent(int limit = 100, string? excludeSessionId = null)
     {
         limit = Math.Clamp(limit, 1, 500);
         using var connection = database.OpenConnection();
@@ -29,10 +29,12 @@ public sealed class CrossSessionMemoryStore(SeekClawDatabase database) : ICrossS
         command.CommandText = """
             SELECT id, content, source_workspace, source_session_id, created_at
             FROM cross_session_memories
+            WHERE $excluded IS NULL OR source_session_id IS NOT $excluded
             ORDER BY created_at DESC, rowid DESC
             LIMIT $limit;
             """;
         command.Parameters.AddWithValue("$limit", limit);
+        command.Parameters.AddWithValue("$excluded", (object?)excludeSessionId ?? DBNull.Value);
 
         var memories = new List<CrossSessionMemory>();
         using var reader = command.ExecuteReader();

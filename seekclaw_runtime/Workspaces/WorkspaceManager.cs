@@ -16,8 +16,41 @@ public sealed class WorkspaceInfo
     public bool IsGlobal { get; init; }
     public SshWorkspaceTarget? SshTarget { get; init; }
     public bool IsSsh => SshTarget is not null;
+    /// <summary>Additional workspace folders in the same project (local paths or SSH URIs).</summary>
+    public IReadOnlyList<string> WorkspaceFolders { get; init; } = [];
+    /// <summary>Primary folder plus any additional workspace folders, deduplicated by path key.</summary>
+    public IReadOnlyList<string> AllWorkspaceFolders()
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal) { SeekClawDatabase.PathKey(Root) };
+        var result = new List<string> { Root };
+        foreach (var folder in WorkspaceFolders)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) continue;
+            string normalized;
+            try
+            {
+                normalized = SshPath.IsSshPath(folder) ? folder : Path.GetFullPath(folder);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
+            if (keys.Add(SeekClawDatabase.PathKey(normalized))) result.Add(normalized);
+        }
+        return result;
+    }
+    public WorkspaceInfo WithWorkspaceFolders(IReadOnlyList<string> workspaceFolders) => new()
+    {
+        Root = Root,
+        ProjectKinds = ProjectKinds,
+        Config = Config,
+        IsGlobal = IsGlobal,
+        SshTarget = SshTarget,
+        ConfigurationRoot = ConfigurationRoot,
+        ProjectStateDirectory = ProjectStateDirectory,
+        WorkspaceFolders = workspaceFolders,
+    };
     /// <summary>File execution root; a global workspace's Root stores settings, not user artifacts.</summary>
-    public string WorkingDirectory => IsSsh ? SshTarget!.RemotePath : (IsGlobal ? Directory.GetCurrentDirectory() : Root);
+    public string WorkingDirectory => IsSsh
+        ? SshTarget!.RemotePath
+        : IsGlobal ? Path.Combine(Root, "desktop") : Root;
     public string? ConfigurationRoot { get; init; }
     internal string? ProjectStateDirectory { get; init; }
 
@@ -86,13 +119,18 @@ public sealed class WorkspaceManager : IWorkspaceManager
         };
     }
 
-    public WorkspaceInfo CreateGlobal(string? stateRoot = null) => new()
+    public WorkspaceInfo CreateGlobal(string? stateRoot = null)
     {
-        Root = Path.GetFullPath(stateRoot ?? _seekClawHome),
-        ProjectKinds = [],
-        Config = null,
-        IsGlobal = true,
-    };
+        var root = Path.GetFullPath(stateRoot ?? _seekClawHome);
+        Directory.CreateDirectory(Path.Combine(root, "desktop"));
+        return new WorkspaceInfo
+        {
+            Root = root,
+            ProjectKinds = [],
+            Config = null,
+            IsGlobal = true,
+        };
+    }
 
     public WorkspaceInfo CreateSsh(SshConnectionProfile profile, string remotePath)
     {

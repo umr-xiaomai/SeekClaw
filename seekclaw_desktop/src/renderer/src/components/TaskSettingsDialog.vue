@@ -10,8 +10,9 @@ const props = withDefaults(defineProps<{
   project?: ProjectItem
   worktreeBusy?: boolean
   worktreeError?: string
+  worktreesEnabled?: boolean
   renameOnly?: boolean
-}>(), { renameOnly: false })
+}>(), { renameOnly: false, worktreesEnabled: true })
 
 const emit = defineEmits<{
   close: []
@@ -98,15 +99,19 @@ function handleDialogKeydown(event: KeyboardEvent): void {
         <div v-if="project" class="task-settings-field">
           <span>Git worktree 隔离</span>
           <template v-if="!thread.worktree">
-            <input v-model="baseRef" aria-label="起始 Git 引用" placeholder="HEAD 或分支名" :disabled="worktreeBusy || thread.running" />
-            <small>从指定提交创建独立工作目录。项目中的未提交改动不会复制。</small>
-            <button class="secondary-button" :disabled="worktreeBusy || thread.running || !baseRef.trim()" @click="emit('worktree', 'create', baseRef.trim())">创建隔离工作目录</button>
+            <template v-if="worktreesEnabled">
+              <input v-model="baseRef" aria-label="起始 Git 引用" placeholder="HEAD 或分支名" :disabled="worktreeBusy || thread.running" />
+              <small>从指定提交创建独立工作目录。项目中的未提交改动不会复制。</small>
+              <button class="secondary-button" :disabled="worktreeBusy || thread.running || !baseRef.trim()" @click="emit('worktree', 'create', baseRef.trim())">创建隔离工作目录</button>
+            </template>
+            <small v-else>Git worktree 已在高级设置中禁用。</small>
           </template>
           <template v-else>
             <small>{{ thread.worktree.status === 'active' ? '正在使用独立工作目录' : '隔离工作目录已归档或不可用' }}</small>
-            <button class="secondary-button" :disabled="worktreeBusy || thread.running" @click="emit('worktree', thread.worktree.status === 'active' ? 'archive' : 'restore', baseRef)">
+            <button class="secondary-button" :disabled="worktreeBusy || thread.running || (thread.worktree.status !== 'active' && !worktreesEnabled)" @click="emit('worktree', thread.worktree.status === 'active' ? 'archive' : 'restore', baseRef)">
               {{ worktreeBusy ? '处理中…' : thread.worktree.status === 'active' ? '保存快照并归档工作目录' : '恢复工作目录' }}
             </button>
+            <small v-if="thread.worktree.status !== 'active' && !worktreesEnabled">Git worktree 已在高级设置中禁用，启用后可恢复。</small>
           </template>
           <small v-if="worktreeError" role="alert">{{ worktreeError }}</small>
         </div>

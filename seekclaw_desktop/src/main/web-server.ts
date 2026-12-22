@@ -55,6 +55,7 @@ const MUTATING_SYNC_METHODS = new Set([
   'session.rename',
   'session.compact',
   'session.update',
+  'session.move',
   'session.archive',
   'session.restore',
   'session.fork',

@@ -24,7 +24,8 @@ const props = withDefaults(defineProps<{
   backLabel?: string
   projects: ProjectItem[]
   threads?: ThreadItem[]
-}>(), { active: true })
+  worktreesEnabled?: boolean
+}>(), { active: true, worktreesEnabled: true })
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -510,8 +511,8 @@ onBeforeUnmount(() => {
                 </div>
               </label>
               <label class="scheduled-enabled-row span-2">
-                <span><strong>隔离工作目录</strong><small>在专属 Git worktree 中执行</small></span>
-                <input v-model="form.runInWorktree" type="checkbox" :disabled="!form.workspace" />
+                <span><strong>隔离工作目录</strong><small>{{ worktreesEnabled ? '在专属 Git worktree 中执行' : '已在高级设置中禁用 Git worktree' }}</small></span>
+                <input v-model="form.runInWorktree" type="checkbox" :disabled="!form.workspace || !worktreesEnabled" />
               </label>
               <label class="span-2">
                 <span>对话上下文</span>

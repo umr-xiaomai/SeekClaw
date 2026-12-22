@@ -25,10 +25,13 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import ContextMenu from './ContextMenu.vue'
 import type { ContextMenuAnchor, ContextMenuEntry } from './context-menu'
 import logoUrl from '../../../../resources/logo.png?url'
+import { projectWorkspaceFolders } from '../app-helpers'
 import type { ProjectItem, ThreadItem } from '../types'
 import { showsSessionTitleSkeleton as showsTitleSkeleton } from '../session-title'
 import { isSshWorkspacePath } from '../../../shared/ssh'
 import { useSidebarExpansion } from '../sidebar-expansion'
+import { taskListKey, taskOrderKey, useSidebarOrder } from '../sidebar-order'
+import { inputKey } from '../local-inputs'
 import { DESKTOP_SIDEBAR_WIDTH } from '../three-pane-layout'
 
 const props = withDefaults(defineProps<{
@@ -36,6 +39,8 @@ const props = withDefaults(defineProps<{
   projectsReady: boolean
   threads: ThreadItem[]
   activeThreadId: string
+  moveThread?: (thread: ThreadItem, projectId?: string) => Promise<boolean>
+  movingThreadId?: string
   isManuallyCompacting?: (threadId: string) => boolean
   width?: number
 }>(), {
@@ -150,9 +155,9 @@ function savePinnedIds(storageKey: string, ids: Set<string>): void {
 const pinnedThreadIds = ref(loadPinnedIds(PINNED_THREADS_STORAGE_KEY))
 const pinnedProjectIds = ref(loadPinnedIds(PINNED_PROJECTS_STORAGE_KEY))
 
-const orderedProjects = computed(() => [...props.projects].sort((left, right) =>
-  Number(pinnedProjectIds.value.has(right.id)) - Number(pinnedProjectIds.value.has(left.id))
-))
+const order = useSidebarOrder()
+const orderedProjects = computed(() => order.sort('projects', [...props.projects],
+  project => project.id, project => pinnedProjectIds.value.has(project.id)))
 
 function toggleProjectPin(projectId: string): void {
   const next = new Set(pinnedProjectIds.value)
@@ -162,17 +167,22 @@ function toggleProjectPin(projectId: string): void {
   savePinnedIds(PINNED_PROJECTS_STORAGE_KEY, next)
 }
 
+function pinKey(thread: ThreadItem): string {
+  return thread.sessionId ? inputKey(thread) : thread.id
+}
+
 function isPinned(thread: ThreadItem): boolean {
-  return thread.pinned === true || pinnedThreadIds.value.has(thread.id)
+  return thread.pinned === true || pinnedThreadIds.value.has(pinKey(thread)) || pinnedThreadIds.value.has(thread.id)
 }
 
 function togglePin(thread: ThreadItem): void {
   const next = new Set(pinnedThreadIds.value)
   if (isPinned(thread)) {
     next.delete(thread.id)
+    next.delete(pinKey(thread))
     thread.pinned = false
   } else {
-    next.add(thread.id)
+    next.add(pinKey(thread))
     thread.pinned = true
   }
   pinnedThreadIds.value = next
@@ -183,10 +193,10 @@ watch(() => props.threads, (items) => {
   let changed = false
   const next = new Set(pinnedThreadIds.value)
   items.forEach((thread) => {
-    if (next.has(thread.id)) {
+    if (next.has(pinKey(thread)) || next.has(thread.id)) {
       thread.pinned = true
     } else if (thread.pinned) {
-      next.add(thread.id)
+      next.add(pinKey(thread))
       changed = true
     }
   })
@@ -196,23 +206,26 @@ watch(() => props.threads, (items) => {
   }
 }, { immediate: true })
 
-function sortThreads(threads: ThreadItem[]): ThreadItem[] {
-  return threads.sort((left, right) => {
-    const leftPinned = isPinned(left) ? 1 : 0
-    const rightPinned = isPinned(right) ? 1 : 0
-    if (leftPinned !== rightPinned) return rightPinned - leftPinned
-    return right.updatedAt - left.updatedAt
-  })
-}
-
 function isRealThread(thread: ThreadItem): boolean {
   return Boolean(thread.sessionId || thread.messages.length > 0 || thread.running)
 }
 
-function visibleThreads(projectId: string): ThreadItem[] {
-  const filtered = props.threads
-    .filter((thread) => thread.projectId === projectId && !thread.archived && isRealThread(thread))
-  return sortThreads(filtered)
+const groupedThreads = computed(() => {
+  const lists = new Map<string | undefined, ThreadItem[]>()
+  for (const thread of props.threads) {
+    if (thread.archived || !isRealThread(thread)) continue
+    const group = thread.projectId || undefined
+    const list = lists.get(group) ?? []
+    list.push(thread)
+    lists.set(group, list)
+  }
+  for (const [group, list] of lists)
+    order.sort(taskListKey(group), list, taskOrderKey, isPinned, (a, b) => b.updatedAt - a.updatedAt)
+  return lists
+})
+
+function visibleThreads(projectId?: string): ThreadItem[] {
+  return groupedThreads.value.get(projectId) ?? []
 }
 
 function displayTitle(thread: ThreadItem): string {
@@ -231,11 +244,113 @@ function createTask(projectId?: string): void {
   emit('newTask', projectId)
 }
 
-const visibleGlobalThreads = computed(() => {
-  const filtered = props.threads
-    .filter((thread) => !thread.projectId && !thread.archived && isRealThread(thread))
-  return sortThreads(filtered)
-})
+const visibleGlobalThreads = computed(() => visibleThreads())
+
+type DragSource = { project: ProjectItem } | { thread: ThreadItem }
+type DropTarget = { row: HTMLElement; projectId?: string; anchor?: string; after?: boolean }
+let dragging: DragSource | undefined
+let marker: HTMLElement | undefined
+
+function startDrag(event: DragEvent, source: DragSource): void {
+  if (!event.dataTransfer || props.movingThreadId) {
+    event.preventDefault()
+    return
+  }
+  menuKey.value = ''
+  dragging = source
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('application/x-seekclaw-sidebar', 'project' in source ? 'project' : 'thread')
+}
+
+function clearMarker(): void {
+  if (marker) delete marker.dataset.drop
+  marker = undefined
+}
+
+function endDrag(): void {
+  clearMarker()
+  dragging = undefined
+}
+
+function dropTarget(event: DragEvent, source: DragSource): DropTarget | undefined {
+  const hit = event.target
+  if (!(hit instanceof Element)) return
+  const group = hit.closest<HTMLElement>('.project-group')
+  const projectId = group?.dataset.projectId
+  const projectDrag = 'project' in source
+  if (projectDrag && !group) return
+  const container = projectDrag ? group?.parentElement : group ?? hit.closest<HTMLElement>('.tasks-section')
+  if (!container) return
+  let row = projectDrag ? group : hit.closest<HTMLElement>('.thread-heading-row')
+  if (!row && !hit.closest('.section-heading, .project-heading-row')) {
+    const last = container.querySelector<HTMLElement>('.thread-heading-row:last-child')
+    if (last && event.clientY >= last.getBoundingClientRect().bottom) row = last
+  }
+  if (!row) return { row: container, projectId }
+  const bounds = (projectDrag ? row.querySelector('.project-heading-row')! : row).getBoundingClientRect()
+  let after = event.clientY >= bounds.top + bounds.height / 2
+  const pinned = projectDrag ? pinnedProjectIds.value.has(source.project.id) : isPinned(source.thread)
+  if (pinned !== (row.dataset.pinned === 'true')) {
+    // Clamp the line to the boundary between pinned and ordinary entries.
+    const selector = projectDrag ? '.project-group' : '.thread-heading-row'
+    const rows = container.querySelectorAll<HTMLElement>(selector)
+    const firstNormal = Array.from(rows).find(item => item.dataset.pinned !== 'true')
+    row = firstNormal ?? rows[rows.length - 1]!
+    after = !firstNormal
+  }
+  return { row, projectId, anchor: projectDrag ? row.dataset.projectId : row.dataset.taskKey, after }
+}
+
+function dragOver(event: DragEvent): void {
+  if (!dragging) return
+  if (!projectSectionExpanded.value && event.target instanceof Element && event.target.closest('.project-section'))
+    projectSectionExpanded.value = true
+  const target = dropTarget(event, dragging)
+  if (target?.row !== marker) clearMarker()
+  if (!target) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  marker = target.row
+  marker.dataset.drop = !target.anchor ? 'inside' : target.after ? 'after' : 'before'
+}
+
+function dragLeave(event: DragEvent): void {
+  if (!(event.relatedTarget instanceof Node) || !(event.currentTarget as HTMLElement).contains(event.relatedTarget))
+    clearMarker()
+}
+
+async function drop(event: DragEvent): Promise<void> {
+  const source = dragging
+  if (!source) return
+  event.preventDefault()
+  const target = dropTarget(event, source)
+  endDrag()
+  if (!target) return
+  const { projectId, anchor, after } = target
+  if ('project' in source) {
+    order.place('projects', orderedProjects.value.map(item => item.id), source.project.id, anchor, after)
+    return
+  }
+  const { thread } = source
+  const previous = thread.projectId
+  const previousPin = pinKey(thread)
+  const pinned = isPinned(thread)
+  if (previous !== projectId) {
+    if (!await props.moveThread?.(thread, projectId)) return
+    if (pinned) {
+      const next = new Set(pinnedThreadIds.value)
+      next.delete(previousPin)
+      next.delete(thread.id)
+      next.add(pinKey(thread))
+      pinnedThreadIds.value = next
+      savePinnedIds(PINNED_THREADS_STORAGE_KEY, next)
+    }
+  }
+  order.place(taskListKey(projectId), visibleThreads(projectId).map(taskOrderKey),
+    taskOrderKey(thread), anchor, after, taskListKey(previous))
+  if (!projectId) taskSectionExpanded.value = true
+  else if (!expandedProjects.value.has(projectId)) toggleProject(projectId)
+}
 
 function toggleMenu(key: string, event: MouseEvent): void {
   if (menuKey.value === key) { menuKey.value = ''; return }
@@ -318,6 +433,7 @@ function selectMenuAction(id: string): void {
 }
 
 onBeforeUnmount(stopResize)
+onBeforeUnmount(endDrag)
 
 </script>
 
@@ -337,7 +453,7 @@ onBeforeUnmount(stopResize)
       </div>
     </div>
 
-    <div class="sidebar-scroll">
+    <div class="sidebar-scroll" @dragover="dragOver" @dragleave="dragLeave" @drop="drop" @dragend="endDrag">
       <section class="sidebar-section tasks-section">
         <div class="section-heading task-section-heading">
           <button class="task-section-toggle" type="button"
@@ -357,9 +473,11 @@ onBeforeUnmount(stopResize)
 
         <div v-if="taskSectionExpanded" id="sidebar-global-tasks" class="task-list">
           <div v-for="thread in visibleGlobalThreads" :key="thread.id" class="thread-heading-row"
+            :data-task-key="taskOrderKey(thread)" :data-pinned="isPinned(thread)" :aria-busy="movingThreadId === thread.id || undefined"
             :class="{ active: thread.id === activeThreadId, 'has-menu': menuKey === `thread:${thread.id}` }"
             @contextmenu.prevent="openContextMenu(`thread:${thread.id}`, $event)">
             <button class="thread-row" :title="showsTitleSkeleton(thread) ? '正在生成任务标题' : displayTitle(thread)"
+              draggable="true" @dragstart="startDrag($event, { thread })"
               :aria-busy="showsTitleSkeleton(thread) || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
               @click="emit('selectThread', thread.id)">
               <span v-if="showsTitleSkeleton(thread)" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />
@@ -400,10 +518,12 @@ onBeforeUnmount(stopResize)
         </div>
 
         <div v-if="projectSectionExpanded" id="sidebar-projects" class="project-list">
-          <div v-for="project in orderedProjects" :key="project.id" class="project-group">
+          <div v-for="project in orderedProjects" :key="project.id" class="project-group"
+            :data-project-id="project.id" :data-pinned="pinnedProjectIds.has(project.id)">
             <div class="project-heading-row" :class="{ 'has-menu': menuKey === `project:${project.id}` }"
               @contextmenu.prevent="openContextMenu(`project:${project.id}`, $event)">
-              <button class="project-row" :title="project.path" :aria-expanded="expandedProjects.has(project.id)" :aria-controls="`project-tasks-${project.id}`"
+              <button class="project-row" :title="projectWorkspaceFolders(project).join('\n')" :aria-expanded="expandedProjects.has(project.id)" :aria-controls="`project-tasks-${project.id}`"
+                draggable="true" @dragstart="startDrag($event, { project })"
                 @click="toggleProject(project.id)">
                 <span class="project-row-icon" aria-hidden="true">
                   <Globe v-if="isSshWorkspacePath(project.path)" :size="16" />
@@ -431,9 +551,11 @@ onBeforeUnmount(stopResize)
             <Transition name="project-collapse">
               <div v-if="expandedProjects.has(project.id)" :id="`project-tasks-${project.id}`" class="project-tasks">
                 <div v-for="thread in visibleThreads(project.id)" :key="thread.id" class="thread-heading-row"
+                  :data-task-key="taskOrderKey(thread)" :data-pinned="isPinned(thread)" :aria-busy="movingThreadId === thread.id || undefined"
                   :class="{ active: thread.id === activeThreadId, 'has-menu': menuKey === `thread:${thread.id}` }"
                   @contextmenu.prevent="openContextMenu(`thread:${thread.id}`, $event)">
                   <button class="thread-row" :title="showsTitleSkeleton(thread) ? '正在生成任务标题' : displayTitle(thread)"
+                    draggable="true" @dragstart="startDrag($event, { thread })"
                     :aria-busy="showsTitleSkeleton(thread) || undefined" :aria-current="thread.id === activeThreadId ? 'page' : undefined"
                     @click="emit('selectThread', thread.id)">
                     <span v-if="showsTitleSkeleton(thread)" class="task-title-skeleton" role="status" aria-label="正在生成任务标题" />

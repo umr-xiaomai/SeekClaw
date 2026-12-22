@@ -87,6 +87,7 @@ interface BrowserSession {
   selected: Partial<Record<BrowserPresentation, string>>
   agentTabId?: string
   standalone?: { window: BrowserWindow; ready: Promise<void>; layout: BrowserPanelLayout | null; overlay: boolean }
+  autoClose: Partial<Record<BrowserPresentation, boolean>>
   paused: boolean
   busy: boolean
   queue: Promise<unknown>
@@ -398,10 +399,27 @@ export class ConversationBrowser {
     private readonly conversationActivity = new BrowserConversationActivity()
   ) {}
 
-  publishConversationActivity(sessionIds: Iterable<string>): void {
+  publishConversationActivity(sessionIds: Iterable<string>, finished = false): void {
     const changed = new Set(sessionIds)
     for (const owner of this.sessions.values()) {
-      if (changed.has(owner.sessionId)) this.publish(owner)
+      if (!changed.has(owner.sessionId)) continue
+      if (finished) {
+        for (const presentation of ['panel', 'window'] as const) {
+          if (owner.autoClose[presentation]) this.closePresentation(owner, presentation)
+        }
+      }
+      this.publish(owner)
+    }
+  }
+
+  private closePresentation(owner: BrowserSession, presentation: BrowserPresentation): void {
+    delete owner.autoClose[presentation]
+    const tabs = [...owner.tabs.values()].filter(tab => tab.presentation === presentation)
+    for (const tab of tabs) this.closeTab(owner, tab)
+    if (presentation === 'window' && owner.standalone) {
+      const { window } = owner.standalone
+      owner.standalone = undefined
+      if (!window.isDestroyed()) window.destroy()
     }
   }
 
@@ -505,13 +523,16 @@ export class ConversationBrowser {
 
   state(scope: string, presentation?: BrowserPresentation): ConversationBrowserState {
     const owner = this.owner(scope)
+    const activeTab = presentation ? undefined : this.agentTab(owner)
+    const autoClosePresentation = presentation ?? activeTab?.presentation
     return {
       scope,
       sessionId: owner.sessionId,
       paused: owner.paused,
       busy: owner.busy,
       conversationRunning: this.conversationActivity.isRunning(owner.sessionId),
-      activeTabId: presentation ? owner.selected[presentation] : this.agentTab(owner)?.id,
+      autoClose: autoClosePresentation ? owner.autoClose[autoClosePresentation] === true : false,
+      activeTabId: presentation ? owner.selected[presentation] : activeTab?.id,
       tabCount: owner.tabs.size,
       tabs: [...owner.tabs.values()].filter(tab => !presentation || tab.presentation === presentation).map(tab => {
         const page = tab.view.webContents
@@ -558,6 +579,7 @@ export class ConversationBrowser {
         sessionId,
         tabs: new Map(),
         selected: {},
+        autoClose: {},
         paused: false,
         busy: false,
         queue: Promise.resolve(),
@@ -1087,6 +1109,7 @@ export class ConversationBrowser {
       closed: () => {
         if (owner.standalone !== standalone) return
         owner.standalone = undefined
+        delete owner.autoClose.window
         for (const tab of [...owner.tabs.values()]) {
           if (tab.presentation === 'window') this.closeTab(owner, tab)
         }
@@ -1441,25 +1464,54 @@ export class ConversationBrowser {
       'fill', 'type', 'select_option', 'press', 'scroll',
       'evaluate', 'console', 'network',
       'request_permission', 'download', 'downloads',
-      'back', 'forward', 'reload', 'close'
+      'back', 'forward', 'reload', 'close', 'close_all', 'close_others'
     ])
     if (!actions.has(command.action)) throw new Error('Unsupported browser action')
     if (command.presentation !== undefined && (command.action !== 'open' || !['panel', 'window'].includes(command.presentation))) {
       throw new Error('presentation 仅用于 open，必须是 panel 或 window')
     }
-    if (command.action === 'tabs') return { ...this.state(owner.scope, agent ? undefined : uiPresentation) }
+    if (command.auto_close !== undefined && typeof command.auto_close !== 'boolean') {
+      throw new Error('auto_close 必须是布尔值')
+    }
+    if (command.action === 'tabs') {
+      if (command.auto_close !== undefined) {
+        const target = this.agentTab(owner, command.tab_id)?.presentation ?? (agent ? 'panel' : uiPresentation)
+        owner.autoClose[target] = command.auto_close
+      }
+      return { ...this.state(owner.scope, agent ? undefined : uiPresentation) }
+    }
 
-    const presentation = agent ? command.presentation ?? 'panel' : uiPresentation
+    const requestedPresentation = agent ? command.presentation ?? 'panel' : uiPresentation
     if (!agent && command.presentation !== undefined && command.presentation !== uiPresentation) {
       throw new Error('无法从此界面打开其他浏览器宿主')
     }
-    // Validate before creating a tab or showing a window.
-    if (command.action === 'open') browserUrl(command.url || 'about:blank')
+    if (command.action === 'close_all' || command.action === 'close_others') {
+      const targetTab = command.tab_id ? owner.tabs.get(command.tab_id) : undefined
+      const presentation = targetTab?.presentation ?? requestedPresentation
+      if (!agent && presentation !== uiPresentation) throw new Error('标签页不存在，请先 open 或 tabs')
+      if (command.auto_close !== undefined) owner.autoClose[presentation] = command.auto_close
+      const keepId = command.tab_id ?? owner.selected[presentation]
+      const keep = command.action === 'close_others'
+        ? owner.tabs.get(keepId ?? '')
+        : undefined
+      if (command.action === 'close_others') {
+        if (!keep || keep.presentation !== presentation) throw new Error('标签页不存在，请先 open 或 tabs')
+        owner.selected[presentation] = keep.id
+      }
+      const closing = [...owner.tabs.values()].filter(item => item.presentation === presentation
+        && (command.action === 'close_all' || item.id !== keep!.id))
+      for (const item of closing) this.closeTab(owner, item)
+      return { ...this.state(owner.scope, agent ? undefined : presentation) }
+    }
     const tab = command.action === 'open'
-      ? this.newTab(owner, presentation)
+      ? this.newTab(owner, requestedPresentation)
       : agent ? this.agentTab(owner, command.tab_id)
         : owner.tabs.get(command.tab_id || owner.selected[uiPresentation] || '')
     if (!tab || (!agent && tab.presentation !== uiPresentation)) throw new Error('标签页不存在，请先 open 或 tabs')
+    if (command.auto_close !== undefined) owner.autoClose[tab.presentation] = command.auto_close
+    else if (command.action === 'open' && owner.autoClose[tab.presentation] === undefined) {
+      owner.autoClose[tab.presentation] = agent
+    }
     bind(tab)
     if (agent) owner.agentTabId = tab.id
     owner.selected[tab.presentation] = tab.id
@@ -1471,7 +1523,8 @@ export class ConversationBrowser {
     if (agent && POPUP_SOURCE_ACTIONS.has(command.action)) tab.agentPopupSignal = signal
     try {
       const result = await this.runTabCommand(owner, tab, command, signal, agent)
-      return command.action === 'close' ? result : { ...result, presentation: tab.presentation }
+      if (command.action === 'close') return result
+      return { ...result, presentation: tab.presentation, autoClose: owner.autoClose[tab.presentation] === true }
     } finally {
       tab.agentPopupSignal = undefined
     }
@@ -2053,10 +2106,13 @@ export class ConversationBrowser {
     if (owner.selected[tab.presentation] === tab.id) {
       owner.selected[tab.presentation] = [...owner.tabs.values()].findLast(item => item.presentation === tab.presentation)?.id
     }
-    if (tab.presentation === 'window' && !owner.selected.window && owner.standalone) {
-      const { window } = owner.standalone
-      owner.standalone = undefined
-      if (!window.isDestroyed()) window.destroy()
+    if (![...owner.tabs.values()].some(item => item.presentation === tab.presentation)) {
+      delete owner.autoClose[tab.presentation]
+      if (tab.presentation === 'window' && owner.standalone) {
+        const { window } = owner.standalone
+        owner.standalone = undefined
+        if (!window.isDestroyed()) window.destroy()
+      }
     }
     this.applyLayout()
     this.publish(owner)

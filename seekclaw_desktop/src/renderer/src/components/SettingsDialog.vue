@@ -174,6 +174,7 @@ const props = defineProps<{
   showSessionStats: boolean
   hideSessionStatsToggle?: boolean
   keepRunning?: boolean
+  worktreesEnabled?: boolean
   daemonConnected: boolean
   acpStatus?: AcpStatus
   activeSection: SettingsSection
@@ -193,6 +194,7 @@ const emit = defineEmits<{
   changeZoomFactor: [factor: number]
   changeShowSessionStats: [visible: boolean]
   changeKeepRunning: [enabled: boolean]
+  changeWorktreesEnabled: [enabled: boolean]
   factoryReset: []
   openWorkspace: []
   selectSection: [section: SettingsSection]
@@ -218,6 +220,7 @@ const failoverEnabled = ref(true)
 const deepSeekOptimizationEnabled = ref(false)
 const computerUseEnabled = ref(false)
 const computerUseDriver = ref('auto')
+const worktreesEnabled = ref(props.worktreesEnabled ?? true)
 
 const action = ref('')
 const error = ref('')
@@ -733,6 +736,7 @@ async function loadAdvanced(): Promise<void> {
       deepSeekOptimizationEnabled: boolean
       computerUseEnabled?: boolean
       computerUseDriver?: string
+      worktreesEnabled?: boolean
     }>('advanced.get'),
     loadCrossSessionMemories()
   ])
@@ -743,6 +747,31 @@ async function loadAdvanced(): Promise<void> {
   deepSeekOptimizationEnabled.value = config.deepSeekOptimizationEnabled
   computerUseEnabled.value = config.computerUseEnabled ?? false
   computerUseDriver.value = config.computerUseDriver ?? 'auto'
+  worktreesEnabled.value = config.worktreesEnabled ?? props.worktreesEnabled ?? true
+  emit('changeWorktreesEnabled', worktreesEnabled.value)
+}
+
+async function toggleWorktrees(): Promise<void> {
+  beginAction('advanced.set:worktrees')
+  try {
+    const config = await requestJson<{ worktreesEnabled: boolean }>('advanced.set', {
+      worktreesEnabled: worktreesEnabled.value
+    })
+    worktreesEnabled.value = config.worktreesEnabled
+    emit('changeWorktreesEnabled', config.worktreesEnabled)
+    notice.value = config.worktreesEnabled
+      ? '已启用 Git worktree 隔离'
+      : '已禁用新建和恢复 Git worktree；已有工作树仍可继续执行和归档'
+  } catch (reason) {
+    fail(reason)
+    try {
+      const config = await requestJson<{ worktreesEnabled: boolean }>('advanced.get')
+      worktreesEnabled.value = config.worktreesEnabled ?? true
+      emit('changeWorktreesEnabled', worktreesEnabled.value)
+    } catch { /* keep last known state */ }
+  } finally {
+    endAction()
+  }
 }
 
 async function loadCrossSessionMemories(): Promise<CrossSessionMemoryInfo[]> {
@@ -1461,6 +1490,7 @@ onBeforeUnmount(() => {
           :open="true" embedded :active="workspacePage === 'customization'" :daemon-connected="daemonConnected" :workspace-path="workspacePath" />
         <ScheduledTasksDialog v-if="visitedWorkspacePages.has('scheduled')" v-show="workspacePage === 'scheduled'"
           :open="true" embedded :active="workspacePage === 'scheduled'" :projects="projects" :threads="threads"
+          :worktrees-enabled="worktreesEnabled"
           @close="emit('close')" />
         <ArchivedTasksDialog v-if="visitedWorkspacePages.has('archived')" v-show="workspacePage === 'archived'"
           :open="true" embedded :active="workspacePage === 'archived'" :projects="projects" :threads="threads"
@@ -2233,6 +2263,18 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="section === 'advanced'">
+          <section class="settings-group">
+            <label class="provider-enabled-row">
+              <span>
+                <strong>Git worktree 隔离</strong>
+                <small>关闭后禁止新建或恢复隔离工作目录。已有活动工作树仍可继续执行并可归档；依赖新建工作树的计划任务会失败并报告原因。</small>
+              </span>
+              <input v-model="worktreesEnabled" class="sr-only" type="checkbox" aria-label="Git worktree 隔离"
+                :disabled="action === 'advanced.set:worktrees'" @change="toggleWorktrees" />
+              <span class="toggle-switch" aria-hidden="true"><span /></span>
+            </label>
+          </section>
+
           <section class="settings-group">
             <label class="provider-enabled-row">
               <span>

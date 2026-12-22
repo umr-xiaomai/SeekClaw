@@ -1,6 +1,9 @@
 import type { Ref } from 'vue'
 import type { DaemonState } from '../../shared/ipc'
 import type { ProjectItem, ThreadItem } from './types'
+import { parseSshWorkspacePath } from '../../shared/ssh'
+import { clearTaskDraft, getTaskDraft, saveTaskDraft } from './composer-drafts'
+import { inputKey, readInput } from './local-inputs'
 import { applySessionTitle } from './session-title'
 import { readContextUsage, readTurnUsage } from './context-window'
 import { attachSubAgentHistory } from './subagent-history'
@@ -21,6 +24,38 @@ import {
 export interface SessionSyncContext {
   daemonState: Ref<DaemonState>
   threads: Ref<ThreadItem[]>
+  lastMove?: Promise<void>
+}
+
+export function moveThreadWorkspace(context: SessionSyncContext, thread: ThreadItem,
+  source?: ProjectItem, target?: ProjectItem): Promise<void> {
+  if (thread.projectId !== source?.id || !context.threads.value.includes(thread)
+    || thread.archived || !thread.sessionId) throw new Error('找不到可移动的已保存会话。')
+  if (!context.daemonState.value.connected) throw new Error('请在运行时连接后移动任务。')
+  const oldKey = inputKey(thread)
+  if (thread.running || thread.recoveringTurn || thread.queueDraining || thread.queuedMessages?.length
+    || readInput('pending', oldKey) || readInput('queue', oldKey)?.length)
+    throw new Error('请等任务运行结束并处理完待发送消息后再移动。')
+
+  const move = window.seekclaw.daemon.request('session.move', {
+    ...sessionScope(thread, source), id: thread.sessionId,
+    ...(target ? { targetProjectId: target.id } : { targetGlobal: true })
+  }).then(() => {
+    invalidateThreadHistory(thread)
+    thread.projectId = target?.id
+    thread.sshConnectionId = target && parseSshWorkspacePath(target.path)?.connectionId
+    thread.executionWorkspace = target?.path
+    thread.worktree = undefined
+    thread.sessionLoaded = false
+    const draft = getTaskDraft(oldKey)
+    if (draft && oldKey !== inputKey(thread)) {
+      saveTaskDraft(inputKey(thread), draft.value, draft.images, draft.files)
+      clearTaskDraft(oldKey)
+    }
+  })
+  // A list requested before the move may otherwise resurrect or remove the moved row.
+  context.lastMove = move.catch(() => undefined)
+  return move
 }
 
 let modeRevision = 0
@@ -36,6 +71,8 @@ export function applySessionMode(thread: ThreadItem, mode: string | null | undef
 export async function refreshProjectSessions(context: SessionSyncContext, project: ProjectItem): Promise<void> {
   const { daemonState, threads } = context
   if (!daemonState.value.connected) return
+  const move = context.lastMove
+  if (move) await move
   const revision = ++modeRevision
   project.loaded = false
   try {
@@ -43,6 +80,7 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
       workspace: project.path,
       includeArchived: true
     })
+    if (move !== context.lastMove) return await refreshProjectSessions(context, project)
     const savedSessions = (JSON.parse(response.data) as RuntimeSessionHeader[])
       .filter((session) => !session.parentSessionId)
     const sessionIds = new Set(savedSessions.map((session) => session.id))
@@ -90,11 +128,14 @@ export async function refreshProjectSessions(context: SessionSyncContext, projec
 export async function refreshGlobalSessions(context: SessionSyncContext): Promise<void> {
   const { daemonState, threads } = context
   if (!daemonState.value.connected) return
+  const move = context.lastMove
+  if (move) await move
   const revision = ++modeRevision
   const response = await window.seekclaw.daemon.request('session.list', {
     global: true,
     includeArchived: true
   })
+  if (move !== context.lastMove) return refreshGlobalSessions(context)
   const savedSessions = (JSON.parse(response.data) as RuntimeSessionHeader[])
     .filter((session) => !session.parentSessionId)
   const sessionIds = new Set(savedSessions.map((session) => session.id))

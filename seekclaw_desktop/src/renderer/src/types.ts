@@ -5,6 +5,7 @@ export interface ProjectItem {
   id: string
   name: string
   path: string
+  workspaceFolders?: string[]
   loaded?: boolean
 }
 
@@ -213,6 +214,8 @@ export interface ContextUsageSnapshot {
   /** Model selected for the turn that produced this snapshot. */
   boundModelRef?: string
   contextWindow?: number
+  safeInputBudget?: number
+  outputReserve?: number
   usedTokens: number
   estimated: boolean
   history?: ContextRequestHistory
@@ -233,6 +236,7 @@ export interface TurnUsageMetrics {
   reasoningTokens?: number
   elapsedMs?: number
   outputElapsedMs?: number
+  ttftMs?: number
 }
 
 export interface ThreadTurnUsage {
@@ -274,8 +278,6 @@ export interface ThreadItem {
   activeTurnStartId?: string
   /** Current work phase shown in the header (thinking/tool/verify…). */
   phase?: string
-  /** Runtime context budget detail for the current turn. */
-  contextBudgetNotice?: string
   /** Custom high-level plan steps emitted explicitly by update_plan. */
   customPlan?: Array<{ id: string; step: number; title: string; detail?: string; state: 'running' | 'done' | 'error' | 'pending' }>
   /** Assistant placeholder receiving streamed output for the active turn. */

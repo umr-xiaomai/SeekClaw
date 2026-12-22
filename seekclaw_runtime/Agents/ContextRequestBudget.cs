@@ -15,8 +15,10 @@ public sealed record ContextRequestEstimate(
     int ContextWindow, int OutputReserve, int SafetyMargin, long EstimatedInputTokens, bool UsedAnchor)
 {
     public long SafeInputBudget => Math.Max(0L, (long)ContextWindow - OutputReserve - SafetyMargin);
-    public long TriggerLine => (SafeInputBudget * 90 + 99) / 100;
-    public long TargetLine => SafeInputBudget * 65 / 100;
+    // Match Codex's default 90%-of-window trigger, capped by the hard input budget.
+    public long TriggerLine => Math.Min(SafeInputBudget, ((long)ContextWindow * 90 + 99) / 100);
+    // Compact far enough below the trigger that following turns do not immediately re-trigger.
+    public long TargetLine => SafeInputBudget * 40 / 100;
     public bool ShouldAutoCompact => SafeInputBudget > 0 && EstimatedInputTokens >= TriggerLine;
     public bool ExceedsSafeBudget => SafeInputBudget == 0 || EstimatedInputTokens > SafeInputBudget;
 
@@ -80,6 +82,8 @@ public static class ContextRequestBudget
         {
             BoundModelRef = boundModelRef,
             History = request.HistoryUsage,
+            SafeInputBudget = estimate.SafeInputBudget,
+            OutputReserve = estimate.OutputReserve,
         };
 
     private static ToolContextUsage? EstimateToolContext(LlmRequest request)

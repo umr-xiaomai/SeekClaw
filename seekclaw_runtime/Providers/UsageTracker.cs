@@ -40,6 +40,7 @@ public sealed class UsageTracker(IEventBus eventBus, string? filePath = null) : 
         {
             ContextUsage = entry.ContextUsage,
             RequestUsage = entry.RequestUsage,
+            OutputElapsedMs = entry.OutputElapsedMs,
         });
     }
 

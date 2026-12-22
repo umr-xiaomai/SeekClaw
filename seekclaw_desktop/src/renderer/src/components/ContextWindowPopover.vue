@@ -55,6 +55,11 @@ function duration(milliseconds?: number): string {
 const remaining = computed(() => props.context.remainingPercent)
 const triggerText = computed(() => remaining.value === undefined ? '—' : percent(remaining.value))
 const triggerLabel = computed(() => remaining.value === undefined ? '查看上下文，剩余暂不可用' : `查看上下文，剩余 ${triggerText.value}`)
+const remainingTitle = computed(() => {
+  const { remainingTokens, estimated } = props.context
+  if (remainingTokens === undefined) return '剩余上下文'
+  return `剩余 ${estimated ? '约 ' : ''}${contextTokens(remainingTokens)} tokens`
+})
 const occupied = computed(() => {
   const { usedTokens, capacity, estimated } = props.context
   if (usedTokens === undefined) return unavailable
@@ -70,7 +75,8 @@ const breakdown = computed(() => {
   ]
   const available = counts.flatMap(([label, value]): [string, string][] =>
     value === undefined ? [] : [[label, tokens(value)]])
-  if (props.context.cacheHitPercent !== undefined) available.push(['缓存命中率', percent(props.context.cacheHitPercent)])
+  if (props.context.cacheHitPercent !== undefined)
+    available.push([`${turnLabel.value}缓存命中率`, percent(props.context.cacheHitPercent)])
   return available
 })
 const toolContext = computed(() => {
@@ -199,7 +205,7 @@ onBeforeUnmount(detach)
         :class="{ 'is-workspace-anchored': workspace }" :style="position"
         role="dialog" aria-label="上下文用量" tabindex="-1">
         <header class="context-window-heading">
-          <strong>{{ context.remainingTokens === undefined ? '剩余上下文' : `剩余 ${context.estimated ? '约 ' : ''}${contextTokens(context.remainingTokens)} tokens` }}</strong>
+          <strong>{{ remainingTitle }}</strong>
           <strong>{{ remaining === undefined ? unavailable : percent(remaining) }}</strong>
         </header>
         <dl class="context-window-group">
@@ -207,6 +213,13 @@ onBeforeUnmount(detach)
             <dt>实际请求模型</dt><dd>{{ context.contextModelRef }}</dd>
           </div>
           <div><dt>上下文容量</dt><dd>{{ context.capacity === undefined ? unavailable : `${contextTokens(context.capacity)} tokens` }}</dd></div>
+          <div v-if="context.outputReserve !== undefined">
+            <dt title="为单次模型回复预留在窗口内的输出空间">输出预留</dt><dd>{{ contextTokens(context.outputReserve) }} tokens</dd>
+          </div>
+          <div v-if="context.safeInputBudget !== undefined">
+            <dt title="扣除输出预留和安全留白后，可用于输入的预算；自动压缩在接近该预算时触发">可用输入预算</dt>
+            <dd>{{ contextTokens(context.safeInputBudget) }} tokens</dd>
+          </div>
           <div><dt>上下文已占用</dt><dd>{{ occupied }}</dd></div>
         </dl>
         <dl v-if="acp" class="context-window-group">
@@ -222,14 +235,20 @@ onBeforeUnmount(detach)
               <dd v-else>{{ context.turn ? '模型未提供 token 用量' : context.turnScope === 'current' ? '等待模型请求完成' : '暂无用量记录' }}</dd>
             </div>
             <div v-if="context.turnTotalTokens !== undefined"><dt>{{ turnLabel }} token 合计</dt><dd>{{ tokens(context.turnTotalTokens) }}</dd></div>
+            <div v-if="context.turn?.ttftMs !== undefined">
+              <dt title="首次模型请求到收到第一段思考、正文或工具调用的时间">首个 Token 耗时</dt>
+              <dd>{{ duration(context.turn.ttftMs) }}</dd>
+            </div>
             <div v-if="context.tokensPerSecond !== undefined">
-              <dt :title="context.speedUsesTotalRequestTime ? '按完整模型请求耗时计算，包含等待时间' : undefined">平均输出速率</dt>
+              <dt :title="context.speedUsesTotalRequestTime ? '按完整模型请求耗时计算，包含等待时间' : '按流式输出耗时计算，扣除每次请求的首个 Token 等待时间'">{{ turnLabel }}平均输出速率</dt>
               <dd>{{ percentFormatter.format(context.tokensPerSecond) }} tokens/s</dd>
             </div>
             <div v-if="context.turn?.elapsedMs !== undefined"><dt>{{ turnLabel }}模型请求耗时</dt><dd>{{ duration(context.turn.elapsedMs) }}</dd></div>
           </dl>
           <dl class="context-window-group">
             <div v-if="context.sessionTotalTokens !== undefined"><dt>会话累计 tokens</dt><dd>{{ tokens(context.sessionTotalTokens) }}</dd></div>
+            <div v-if="context.sessionTokensPerSecond !== undefined"><dt>会话平均输出速率</dt><dd>{{ percentFormatter.format(context.sessionTokensPerSecond) }} tokens/s</dd></div>
+            <div v-if="context.sessionCacheHitPercent !== undefined"><dt>会话缓存命中率</dt><dd>{{ percent(context.sessionCacheHitPercent) }}</dd></div>
             <div><dt>最近一次工具上下文</dt><dd>{{ toolContext }}</dd></div>
           </dl>
           <section v-if="context.history" class="context-window-history" :aria-labelledby="`${popoverId}-history`">

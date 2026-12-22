@@ -27,7 +27,7 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
 
         using var message = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            Content = new StringContent(BuildBody(request).ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = LlmJsonBody.Content(BuildBody(request)),
         };
         ApplyHeaders(message, request);
         if (request.SingleSend) message.Headers.ConnectionClose = true;
@@ -387,8 +387,6 @@ public sealed class OpenAiCompatibleClient(ILlmHttpFactory httpFactory) : ILlmCl
         {
             ["model"] = OpenCodeRouting.ModelId(request.Provider, request.Model),
             ["messages"] = messages,
-            // Vision gateways are not consistent about emitting a complete SSE response.
-            // Use a normal JSON response for image turns; text-only turns retain streaming.
             ["stream"] = request.StreamResponse,
         };
 

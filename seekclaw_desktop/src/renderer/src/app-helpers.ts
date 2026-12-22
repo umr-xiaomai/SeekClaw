@@ -28,6 +28,10 @@ export function plainImages(images?: ImageAttachment[]): ImageAttachment[] {
   }))
 }
 
+export function plainWorkspaceFolders(folders?: readonly string[] | null): string[] {
+  return [...(folders ?? [])].map((folder) => String(folder))
+}
+
 import { formatSshWorkspacePath, isSshWorkspacePath, parseSshWorkspacePath } from '../../shared/ssh'
 
 export const makeId = (): string => crypto.randomUUID()
@@ -42,6 +46,20 @@ export const pathName = (path: string): string => {
 export const normalizePath = (path: string): string =>
   isSshWorkspacePath(path) ? path.trim().replace(/\/+$/, '') : path.replace(/\\/g, '/').replace(/\/$/, '').toLocaleLowerCase()
 export const samePath = (left?: string, right?: string): boolean => Boolean(left && right && normalizePath(left) === normalizePath(right))
+export function projectWorkspaceFolders(project: Pick<ProjectItem, 'path' | 'workspaceFolders'>): string[] {
+  const folders = [project.path, ...(project.workspaceFolders ?? [])]
+  const seen = new Set<string>()
+  return folders.filter((folder) => {
+    if (!folder) return false
+    const key = normalizePath(folder)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+export function projectContainsPath(project: Pick<ProjectItem, 'path' | 'workspaceFolders'>, path?: string): boolean {
+  return Boolean(path && projectWorkspaceFolders(project).some((folder) => samePath(folder, path)))
+}
 
 export interface RuntimeSessionHeader {
   id: string
@@ -111,6 +129,7 @@ export interface RuntimeProject {
   id: string
   path: string
   name: string
+  workspaceFolders?: string[]
   createdAt: string
   updatedAt: string
 }

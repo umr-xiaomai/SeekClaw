@@ -3,9 +3,11 @@ import { useWorkspaceDockResize, type DockResizePhase } from '../workspace-dock-
 import { browserOverlayMoves, browserOverlayOccludes, browserOverlaySurfaces } from '../browser-overlay'
 import { appOverlayAttribute } from '../app-overlay'
 import BrowserTabIcon from './BrowserTabIcon.vue'
+import ContextMenu from './ContextMenu.vue'
 import WorkspaceSidePanel from './WorkspaceSidePanel.vue'
+import type { ContextMenuAnchor, ContextMenuEntry } from './context-menu'
 import { ChevronLeft, ChevronRight, CircleAlert, ExternalLink, Globe2, Maximize2, Minimize2, Plus, RotateCw, Send, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { BrowserCommand, BrowserOverlayPreview, BrowserPanelLayout, ConversationBrowserApi, ConversationBrowserState } from '../../../shared/browser'
 import type { RemoteBrowserFrame, RemoteBrowserInput } from '../../../shared/web-server'
 
@@ -37,6 +39,8 @@ const DEFAULT_PANEL_WIDTH = 520
 const panelShell = ref<InstanceType<typeof WorkspaceSidePanel> | null>(null)
 const panelRef = computed(() => panelShell.value?.element)
 const tabStrip = ref<HTMLElement | null>(null)
+const tabMenuKey = ref<string | null>(null)
+const tabMenuAnchor = shallowRef<ContextMenuAnchor>({ x: 0, y: 0 })
 const viewport = ref<HTMLElement | null>(null)
 const remoteCanvas = ref<HTMLCanvasElement | null>(null)
 const browser = props.browser ?? window.seekclaw.browser
@@ -180,6 +184,40 @@ async function command(cmd: BrowserCommand): Promise<void> {
 function openExternally(): void {
   if (externalUrl.value) void openLink?.(externalUrl.value).catch(() => undefined)
 }
+
+function hasOtherTabs(itemId: string): boolean {
+  return props.state.tabs.some(item => item.id !== itemId)
+}
+
+const tabMenuItems = computed<ContextMenuEntry[]>(() => {
+  const target = props.state.tabs.find(item => item.id === tabMenuKey.value)
+  if (!target) return []
+  return [
+    { id: 'close-tab', label: '关闭', disabled: props.state.busy },
+    { id: 'close-all-tabs', label: '关闭所有标签页', disabled: props.state.busy || props.state.tabs.length === 0 },
+    { id: 'close-other-tabs', label: '关闭其他所有标签页', disabled: props.state.busy || !hasOtherTabs(target.id) }
+  ]
+})
+
+function openTabMenu(itemId: string, event: MouseEvent): void {
+  if (props.state.busy) return
+  event.preventDefault()
+  tabMenuKey.value = itemId
+  tabMenuAnchor.value = { x: event.clientX, y: event.clientY }
+}
+
+function selectTabMenuAction(id: string): void {
+  const targetId = tabMenuKey.value
+  tabMenuKey.value = null
+  if (!targetId) return
+  if (id === 'close-tab') void command({ action: 'close', tab_id: targetId })
+  else if (id === 'close-all-tabs') void command({ action: 'close_all' })
+  else if (id === 'close-other-tabs') void command({ action: 'close_others', tab_id: targetId })
+}
+
+watch(() => props.state.tabs.map(item => item.id).join('\u0000'), () => {
+  if (tabMenuKey.value && !props.state.tabs.some(item => item.id === tabMenuKey.value)) tabMenuKey.value = null
+})
 
 function revealActiveTab(): void {
   const strip = tabStrip.value
@@ -585,10 +623,11 @@ onBeforeUnmount(() => {
     <template #header>
       <slot name="leading" />
       <div ref="tabStrip" class="browser-tab-strip" role="tablist" aria-label="浏览器标签页" @wheel="scrollTabs">
-        <div v-for="item in state.tabs" :key="item.id" class="browser-tab" :class="{ active: item.id === state.activeTabId }">
+        <div v-for="item in state.tabs" :key="item.id" class="browser-tab" :class="{ active: item.id === state.activeTabId }"
+          @contextmenu="openTabMenu(item.id, $event)">
           <button type="button" role="tab" class="browser-tab-button" :aria-selected="item.id === state.activeTabId"
             :aria-label="showAgentTabIcon ? `${item.title}（AI 正在执行）` : undefined" :title="item.title"
-            @click="command({ action: 'select', tab_id: item.id })">
+            @click="command({ action: 'select', tab_id: item.id })" @contextmenu="openTabMenu(item.id, $event)">
             <BrowserTabIcon :agent-controlled="showAgentTabIcon" :favicon-url="item.faviconUrl" />
             <span class="browser-tab-label">{{ item.title }}</span>
           </button>
@@ -661,6 +700,8 @@ onBeforeUnmount(() => {
         <Send :size="13" />
       </button>
     </form>
+    <ContextMenu v-if="tabMenuKey" :key="tabMenuKey" :items="tabMenuItems" :anchor="tabMenuAnchor" label="标签页菜单"
+      @select="selectTabMenuAction" @close="tabMenuKey = null" />
   </WorkspaceSidePanel>
 </template>
 

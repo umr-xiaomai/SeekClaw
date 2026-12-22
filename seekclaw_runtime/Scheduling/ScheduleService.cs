@@ -198,6 +198,9 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
                 }
             }
             var workspace = ResolveWorkspace(task);
+            if (task.RunInWorktree && !_runtime.Worktrees.Enabled
+                && (task.SessionId is null || _runtime.Worktrees.Get(workspace.Root, task.SessionId)?["status"]?.GetValue<string>() != "active"))
+                throw new InvalidOperationException("计划任务需要创建 Git worktree，但该功能已在高级设置中禁用。");
             var session = task.SessionId is { Length: > 0 } existing
                 ? _runtime.Sessions.Load(workspace, existing)
                     ?? throw new InvalidOperationException("The scheduled conversation no longer exists.")
@@ -269,7 +272,7 @@ public sealed class ScheduleService : IScheduleService, IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(task.Workspace))
         {
             if (!Directory.Exists(task.Workspace)) throw new DirectoryNotFoundException("Scheduled workspace no longer exists.");
-            return _runtime.Workspaces.Detect(task.Workspace);
+            return _runtime.AttachProjectWorkspaceFolders(_runtime.Workspaces.Detect(task.Workspace), task.Workspace);
         }
         return _runtime.Workspaces.CreateGlobal();
     }

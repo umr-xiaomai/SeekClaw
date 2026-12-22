@@ -1183,6 +1183,18 @@ public sealed partial class DaemonServer : IAsyncDisposable
                             _ => Task.FromResult(_admin.UpdateSession(Params(request))), context.ConnectionCt).ConfigureAwait(false);
                         break;
 
+                    case "session.move":
+                        await RunAdminAsync(context.Writer, id, true, async ct =>
+                        {
+                            var moved = await _admin.MoveSessionAsync(Params(request), ct).ConfigureAwait(false);
+                            lock (context.LegacyGate)
+                            {
+                                if (context.LegacySession?.Header.Id == moved) context.LegacySession = null;
+                            }
+                            return moved;
+                        }, context.ConnectionCt).ConfigureAwait(false);
+                        break;
+
                     case "session.archive":
                     {
                         var sessionId = request["params"]?["id"]?.GetValue<string>();
@@ -1243,6 +1255,11 @@ public sealed partial class DaemonServer : IAsyncDisposable
                             break;
                         }
                         var parameters = Params(request);
+                        if (parameters["worktree"]?.GetValue<bool>() == true && !_runtime.Worktrees.Enabled)
+                        {
+                            await WriteAsync(context.Writer, id, "error", "Git worktree 功能已在高级设置中禁用。", context.ConnectionCt).ConfigureAwait(false);
+                            break;
+                        }
                         AgentSession? created = null;
                         string? creationError = null;
                         await _adminGate.WaitAsync(context.ConnectionCt).ConfigureAwait(false);
@@ -1568,7 +1585,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
         var mayNameSession = !resumeGoal && session.Header.ParentSessionId is null;
         var titleInput = SessionTitleGenerator.GetUserText(message);
         var hasTitleInput = !string.IsNullOrWhiteSpace(titleInput);
-        TaskCompletionSource<string?>? replyTitleInput = null;
+        var deferredTitle = mayNameSession && session.Header.TitleSource is "pending" or "input"
+            ? new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
         AgentTurnResult? result = null;
         Exception? failure = null;
 
@@ -1592,7 +1610,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 overflowWatcher = AbortOnTurnEventOverflowAsync(subscription, writer);
                 forwarder = ForwardEventsAsync(
                     subscription, writer, id, session.Header.Id, connectionCt, sessionUsage,
-                    _useIsolatedTurnRuntime ? _runtime.Events : null, tracking);
+                    _useIsolatedTurnRuntime ? _runtime.Events : null, tracking,
+                    hasTitleInput && deferredTitle is not null ? () => deferredTitle.TrySetResult(titleInput) : null);
 
                 runtime.Prompts.SetWorkspaceRoot(workspace.IsGlobal ? null : workspace.PromptsDir);
                 runtime.Skills.Attach(workspace);
@@ -1609,16 +1628,11 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         turnRequestId: id.ToString(), pinSessionModel: true,
                         onModelRouteReady: pinnedModel =>
                         {
-                            if (!mayNameSession || session.Header.TitleSource is not ("pending" or "input")) return;
-                            if (hasTitleInput)
-                                titleTask = GenerateSessionTitleAsync(session, workspace, Task.FromResult<string?>(titleInput), connectionCt, pinnedModel);
-                            else if (session.Messages.Count == 1) // Agent has just appended the first accepted input.
-                            {
-                                // Reserve the title before a queued turn can claim it, but supply the reply after done.
-                                replyTitleInput = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                                titleTask = GenerateSessionTitleAsync(session, workspace, replyTitleInput.Task, turnCt, pinnedModel,
-                                    fromAssistantReply: true);
-                            }
+                            if (deferredTitle is null || session.Header.TitleSource is not ("pending" or "input")) return;
+                            // Reserve now, but give the primary request the first slot on the provider.
+                            if (hasTitleInput || session.Messages.Count == 1)
+                                titleTask = GenerateSessionTitleAsync(session, workspace, deferredTitle.Task,
+                                    hasTitleInput ? connectionCt : turnCt, pinnedModel, fromAssistantReply: !hasTitleInput);
                         }, askUser: askUser, resumeGoal: resumeGoal).ConfigureAwait(false)
                     : await _runTurn(session, workspace, message, turnCt).ConfigureAwait(false);
             }
@@ -1682,7 +1696,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
             finally
             {
-                replyTitleInput?.TrySetResult(failure is null && !turnCt.IsCancellationRequested ? result?.TitleReply : null);
+                deferredTitle?.TrySetResult(failure is null && !turnCt.IsCancellationRequested && result?.Error is null
+                    ? hasTitleInput ? titleInput : result?.TitleReply : null);
             }
 
             if (titleTask is not null)
@@ -1709,7 +1724,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         }
         finally
         {
-            replyTitleInput?.TrySetResult(null);
+            deferredTitle?.TrySetResult(null);
             if (turnRuntime is not null)
                 await turnRuntime.DisposeAsync().ConfigureAwait(false);
         }
@@ -1855,7 +1870,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
         CancellationToken ct,
         SessionUsageAccumulator usage,
         IEventBus? sharedEvents = null,
-        TrackedTurn? tracking = null)
+        TrackedTurn? tracking = null,
+        Action? firstOutput = null)
     {
         var background = tracking?.Background == true;
         await foreach (var evt in subscription.ReadAllAsync(background ? CancellationToken.None : ct).ConfigureAwait(false))
@@ -1868,6 +1884,11 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 continue;
             }
             AccumulateSessionUsage(usage, evt);
+            if (firstOutput is not null && evt is ThinkingDeltaEvent or AssistantTextDeltaEvent or ToolCallStartedEvent)
+            {
+                firstOutput();
+                firstOutput = null;
+            }
             tracking?.Observe(evt);
             if (background && ct.IsCancellationRequested) continue;
             // ErrorEvent is a runtime diagnostic, not a terminal protocol response. The turn
@@ -1948,6 +1969,10 @@ public sealed partial class DaemonServer : IAsyncDisposable
                     Name: (string?)"usage",
                     Data: $"{tokenEvent.ProviderId}/{tokenEvent.ModelId}",
                     Details: UsageDetailsJson(tokenEvent)),
+                ContextUsageUpdatedEvent contextEvent => (
+                    Name: (string?)"context_usage",
+                    Data: contextEvent.ContextUsage.ModelRef,
+                    Details: new JsonObject { ["contextUsage"] = ContextUsageJson(contextEvent.ContextUsage) }),
                 WorkflowEvent workflow => (
                     Name: (string?)"workflow",
                     Data: workflow.Label,
@@ -2057,6 +2082,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
             details["requestUsage"] = JsonSerializer.SerializeToNode(requestUsage, SeekClawJsonContext.Compact.MainRequestUsage);
         else if (usage.ContextUsage is not null)
             details["requestUsage"] = null; // Context-only telemetry, e.g. the auxiliary wrap-up summary.
+        if (usage.OutputElapsedMs is { } outputElapsedMs)
+            details["outputElapsedMs"] = outputElapsedMs;
         return details;
     }
 
@@ -2082,7 +2109,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
                 usage.TotalInputTokens += token.TotalInputTokens;
                 usage.CachedInputTokens += token.CachedInputTokens;
                 usage.OutputTokens += token.OutputTokens;
-                usage.OutputElapsedMs += (long)token.Elapsed.TotalMilliseconds;
+                usage.OutputElapsedMs += (long)(token.OutputElapsedMs ?? token.Elapsed.TotalMilliseconds);
                 break;
         }
     }
@@ -2117,7 +2144,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
             return _globalWorkspace;
 
         var path = parameters["workspace"]?.GetValue<string>();
-        if (string.IsNullOrWhiteSpace(path)) return _runtime.Workspace;
+        if (string.IsNullOrWhiteSpace(path))
+            return _runtime.Workspace;
 
         if (SshPath.TryParse(path, out var connId, out var remotePath))
         {
@@ -2135,7 +2163,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
 
         if (!Directory.Exists(fullPath))
             throw new DaemonRequestException($"Workspace directory not found: {fullPath}");
-        return _runtime.Workspaces.Detect(fullPath);
+        return _runtime.AttachProjectWorkspaceFolders(_runtime.Workspaces.Detect(fullPath), fullPath);
     }
 
     private static IReadOnlyList<ChatImageAttachment> ParseImages(JsonNode? node)
@@ -2358,7 +2386,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
             "skill.list", "skill.import", "skill.toggle", "usage.get", "usage.timeline", "doctor", "doctor.run",
             "project.list", "project.contextUsage", "project.upsert", "project.remove",
             "ssh.list", "ssh.upsert", "ssh.remove", "ssh.test", "ssh.config.hosts", "ssh.fs.list", "ssh.fs.mkdir",
-            "session.list", "session.get", "session.compact", "session.update", "session.archive", "session.delete",
+            "session.list", "session.get", "session.compact", "session.update", "session.move", "session.archive", "session.delete",
             "session.resume", "session.new", "goal.get", "goal.pause",
             "lock.list", "factory.reset", "shutdown"),
     }.ToJsonString();

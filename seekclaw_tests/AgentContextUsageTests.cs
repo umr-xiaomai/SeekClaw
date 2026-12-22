@@ -25,6 +25,85 @@ public sealed class AgentContextUsageTests : IDisposable
     }
 
     [Fact]
+    public async Task AutoDetectedLargeOutput_UsesDefaultRequestLimitAndContextBudget()
+    {
+        var config = new ConfigStore(Path.Combine(_root.FullName, "large-output-config.json"),
+            Path.Combine(_root.FullName, "large-output-state.json"));
+        config.Config.Providers =
+        [
+            new ProviderConfig
+            {
+                Id = "gateway", Kind = "openai", BaseUrl = "https://gateway.invalid/v1",
+                Models =
+                [
+                    new ModelConfig
+                    {
+                        Id = "large", ContextWindow = 1_000_000, MaxOutput = 128_000, MaxOutputAuto = true,
+                        DetectedMaxOutput = 384_000,
+                    },
+                ],
+            },
+        ];
+        config.Config.Provider = "gateway";
+        config.Config.Model = "large";
+        config.Config.Routing.Fallback = ["gateway/large"];
+        config.Config.Routing.Retry.MaxAttempts = 1;
+        config.Config.Agent.EnableContextCompaction = false;
+        config.Config.Agent.EnableCrossSessionMemory = false;
+        config.Config.Agent.AutoVerify = false;
+        var requests = new List<LlmRequest>();
+        var workspace = new WorkspaceInfo { Root = _root.FullName, ProjectKinds = [] };
+        await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+        {
+            services.AddSingleton<IConfigStore>(config);
+            services.AddSingleton(new SeekClawDatabase(Path.Combine(_root.FullName, "large-output.db")));
+            services.AddSingleton<ILlmClientFactory>(new LlmClientFactory([new TestClient(request =>
+            {
+                requests.Add(request);
+                return new LlmCompletion
+                {
+                    Text = "Answer", FinishReason = "stop",
+                    Usage = new TokenUsage(180, 20) { Reported = new(180, 20) },
+                };
+            }, stream: false)]));
+            services.AddSingleton<IUsageTracker>(sp => new UsageTracker(sp.GetRequiredService<IEventBus>(),
+                Path.Combine(_root.FullName, "large-output-usage.jsonl")));
+        });
+        var session = runtime.Sessions.Create(workspace);
+        var result = await runtime.Agent.RunTurnAsync(session, workspace, "Test", CancellationToken.None,
+            captureCrossSessionMemory: false);
+        Assert.Null(result.Error);
+        Assert.Equal(128_000, Assert.Single(requests).MaxTokens);
+        var usage = Assert.IsType<ContextUsage>(runtime.Sessions.ReadModelContext(
+            runtime.Sessions.Load(workspace, session.Header.Id)!).ContextUsage);
+        Assert.Equal(1_000_000, usage.ContextWindow);
+        Assert.Equal(128_000, usage.OutputReserve);
+        Assert.Equal(870_500, usage.SafeInputBudget);
+        Assert.Equal(200, usage.UsedTokens);
+    }
+
+    [Fact]
+    public async Task FirstThinkingDeltaStartsOutputTimingBeforeTextAndPersistsAcrossReload()
+    {
+        await using var runtime = CreateRuntime(_ => new LlmCompletion
+        {
+            Text = "Answer", Thinking = "Plan", FinishReason = "stop",
+            Usage = new TokenUsage(90, 25) { Reported = new(90, 25) },
+        }, stream: true);
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        Assert.Null((await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "Test", default)).Error);
+        var logged = Assert.Single(runtime.Usage.ReadAll());
+        Assert.True(logged.TtftMs >= 0);
+        Assert.True(logged.FirstTextMs > logged.TtftMs);
+        Assert.Null(logged.FirstToolMs);
+        Assert.True(logged.OutputElapsedMs > 0);
+        Assert.Equal(logged.ElapsedMs, logged.OutputElapsedMs.Value + logged.TtftMs.Value, 3);
+        var saved = runtime.Sessions.Load(runtime.Workspace, session.Header.Id)!.LatestTurnUsage!;
+        Assert.Equal(logged.OutputElapsedMs, saved.OutputElapsedMs);
+        Assert.Equal(logged.TtftMs, saved.TtftMs);
+    }
+
+    [Fact]
     public async Task LatestMainSampleUsesReportedTotalsAndSurvivesReload_AuxiliaryUsageDoesNotReplaceIt()
     {
         var calls = 0;
@@ -164,6 +243,8 @@ public sealed class AgentContextUsageTests : IDisposable
         var both = ContextRequestBudget.CaptureUsage("first/preferred", request, estimate, anthropic.Reported);
         Assert.False(both.Estimated);
         Assert.Equal(25, both.UsedTokens);
+        Assert.Equal(estimate.SafeInputBudget, both.SafeInputBudget);
+        Assert.Equal(estimate.OutputReserve, both.OutputReserve);
     }
 
     [Fact]
@@ -231,6 +312,8 @@ public sealed class AgentContextUsageTests : IDisposable
             Assert.Equal("first/preferred", snapshot["modelRef"]!.GetValue<string>());
             Assert.Equal("first/preferred", snapshot["boundModelRef"]!.GetValue<string>());
             Assert.Equal(65_536, snapshot["contextWindow"]!.GetValue<int>());
+            Assert.True(snapshot["safeInputBudget"]!.GetValue<long>() > 0);
+            Assert.True(snapshot["outputReserve"]!.GetValue<int>() >= 0);
             Assert.Equal(725, snapshot["usedTokens"]!.GetValue<long>());
             Assert.False(snapshot["estimated"]!.GetValue<bool>());
             Assert.Equal(700, request["totalInputTokens"]!.GetValue<long>());
@@ -397,7 +480,7 @@ public sealed class AgentContextUsageTests : IDisposable
         return original;
     }
 
-    private SeekClawRuntime CreateRuntime(Func<LlmRequest, LlmCompletion> completion)
+    private SeekClawRuntime CreateRuntime(Func<LlmRequest, LlmCompletion> completion, bool stream = false)
     {
         var config = new ConfigStore(Path.Combine(_root.FullName, "config.json"), Path.Combine(_root.FullName, "state.json"));
         config.Config.Providers = [Model("first", "preferred", 65_536), Model("fallback", "actual", 128_000)];
@@ -414,7 +497,7 @@ public sealed class AgentContextUsageTests : IDisposable
             {
                 services.AddSingleton<IConfigStore>(config);
                 services.AddSingleton(new SeekClawDatabase(Path.Combine(_root.FullName, "session.db")));
-                services.AddSingleton<ILlmClientFactory>(new LlmClientFactory([new TestClient(completion)]));
+                services.AddSingleton<ILlmClientFactory>(new LlmClientFactory([new TestClient(completion, stream)]));
                 services.AddSingleton<IUsageTracker>(sp => new UsageTracker(sp.GetRequiredService<IEventBus>(), Path.Combine(_root.FullName, "usage.jsonl")));
             });
     }
@@ -425,7 +508,7 @@ public sealed class AgentContextUsageTests : IDisposable
         Models = [new ModelConfig { Id = id, ContextWindow = window, MaxOutput = 1_024 }],
     };
 
-    private sealed class TestClient(Func<LlmRequest, LlmCompletion> build) : ILlmClient
+    private sealed class TestClient(Func<LlmRequest, LlmCompletion> build, bool stream) : ILlmClient
     {
         public string Kind => "openai";
 
@@ -433,6 +516,12 @@ public sealed class AgentContextUsageTests : IDisposable
         {
             await Task.Yield();
             ct.ThrowIfCancellationRequested();
+            if (stream)
+            {
+                yield return new LlmThinkingDelta("Plan");
+                await Task.Delay(30, ct);
+                yield return new LlmTextDelta("Answer");
+            }
             yield return new LlmCompleted(build(request));
         }
     }

@@ -25,13 +25,16 @@ public static class PromptVariables
             : new List<string>();
         var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["cwd"] = isSsh ? workspace!.SshTarget!.RemotePath : (hasWorkspace ? workspace!.Root : Directory.GetCurrentDirectory()),
+            ["cwd"] = workspace is null ? Directory.GetCurrentDirectory() : workspace.WorkingDirectory,
             ["datetime"] = DateTimeOffset.Now.ToString("yyyy-MM-dd zzz"),
             ["os"] = isSsh
                 ? $"Remote SSH ({workspace!.SshTarget!.DisplayName} · {workspace.SshTarget.Host})"
                 : RuntimeInformation.OSDescription,
             ["platform"] = isSsh ? "ssh-remote" : RuntimeInformation.RuntimeIdentifier,
             ["workspace"] = hasWorkspace ? workspace!.Root : "",
+            ["workspace_folders"] = hasWorkspace && workspace!.AllWorkspaceFolders().Count > 1
+                ? string.Join(", ", workspace.AllWorkspaceFolders().Skip(1))
+                : "",
             ["project"] = hasWorkspace ? workspace!.Name : "",
             ["ssh_host"] = isSsh ? $"{workspace!.SshTarget!.DisplayName} ({workspace.SshTarget.Host})" : "",
             // "git" is a repository marker, not a language; keep it out of the

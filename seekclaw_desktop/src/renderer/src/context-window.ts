@@ -6,6 +6,8 @@ export interface ContextWindowView {
   modelRef: string
   contextModelRef?: string
   capacity?: number
+  safeInputBudget?: number
+  outputReserve?: number
   usedTokens?: number
   remainingTokens?: number
   remainingPercent?: number
@@ -19,11 +21,13 @@ export interface ContextWindowView {
   cacheHitPercent?: number
   tokensPerSecond?: number
   speedUsesTotalRequestTime?: boolean
+  sessionCacheHitPercent?: number
+  sessionTokensPerSecond?: number
 }
 
 const METRICS = [
   'inputTokens', 'totalInputTokens', 'outputTokens', 'cachedInputTokens', 'cacheCreationInputTokens',
-  'reasoningTokens', 'elapsedMs', 'outputElapsedMs'
+  'reasoningTokens', 'elapsedMs', 'outputElapsedMs', 'ttftMs'
 ] as const satisfies ReadonlyArray<keyof TurnUsageMetrics>
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -87,12 +91,16 @@ export function readContextUsage(value: unknown, liveBoundModelRef?: string): Co
   if (usedTokens === undefined || typeof source.estimated !== 'boolean') return undefined
   const tools = record(source.toolContext)
   const history = readContextRequestHistory(source.history)
+  const safeInputBudget = capacity(source.safeInputBudget)
+  const outputReserve = nonnegative(source.outputReserve)
   return {
     modelRef: source.modelRef.trim(),
     boundModelRef: typeof source.boundModelRef === 'string' && source.boundModelRef.trim()
       ? source.boundModelRef.trim()
       : liveBoundModelRef?.trim() || undefined,
     contextWindow: capacity(source.contextWindow),
+    ...(safeInputBudget && { safeInputBudget }),
+    ...(outputReserve !== undefined && { outputReserve }),
     usedTokens, estimated: source.estimated,
     ...(history && { history }),
     toolContext: tools && {
@@ -135,6 +143,11 @@ export function accumulateTurnUsage(thread: ThreadItem, requestId: number, detai
   for (const key of METRICS) {
     const next = incoming[key]
     const earlier = previous?.[key]
+    if (key === 'ttftMs') {
+      const first = previous ? earlier : next
+      if (first !== undefined) metrics.ttftMs = first
+      continue
+    }
     // An omitted field in any model step makes that turn-wide metric incomplete.
     if (next !== undefined && (!previous || earlier !== undefined)) metrics[key] = (earlier ?? 0) + next
   }
@@ -158,6 +171,7 @@ export function buildContextWindowView(
     && sameModel(snapshot.boundModelRef ?? snapshot.modelRef, modelRef) ? snapshot : undefined
   const window = context?.contextWindow
     ?? (!context || sameModel(context.modelRef, modelRef) ? capacity(catalogCapacity) : undefined)
+  const safeInputBudget = context?.safeInputBudget
   const usedTokens = context?.usedTokens
   const remainingTokens = window !== undefined && usedTokens !== undefined ? Math.max(0, window - usedTokens) : undefined
   const turnUsage = thread?.turnUsage
@@ -169,11 +183,19 @@ export function buildContextWindowView(
   const cacheHitPercent = turn?.cachedInputTokens !== undefined && turn.totalInputTokens !== undefined
     && turn.totalInputTokens > 0 && turn.cachedInputTokens <= turn.totalInputTokens
     ? 100 * turn.cachedInputTokens / turn.totalInputTokens : undefined
+  const sessionCacheHitPercent = stats?.cachedInputTokens !== undefined && stats.totalInputTokens !== undefined
+    && stats.totalInputTokens > 0 && stats.cachedInputTokens <= stats.totalInputTokens
+    ? 100 * stats.cachedInputTokens / stats.totalInputTokens : undefined
+  const sessionTokensPerSecond = stats?.outputTokens !== undefined && stats.outputElapsedMs !== undefined
+    && stats.outputTokens > 0 && stats.outputElapsedMs > 0
+    ? stats.outputTokens * 1000 / stats.outputElapsedMs : undefined
 
   return {
     modelRef,
     contextModelRef: context?.modelRef,
     capacity: window,
+    safeInputBudget,
+    outputReserve: context?.outputReserve,
     usedTokens,
     remainingTokens,
     remainingPercent: remainingTokens !== undefined && window !== undefined ? 100 * remainingTokens / window : undefined,
@@ -186,6 +208,8 @@ export function buildContextWindowView(
     sessionTotalTokens: sessionTotal || undefined,
     cacheHitPercent,
     tokensPerSecond: elapsedMs && turn?.outputTokens !== undefined ? turn.outputTokens * 1000 / elapsedMs : undefined,
-    speedUsesTotalRequestTime: turn?.outputElapsedMs === undefined && turn?.elapsedMs !== undefined
+    speedUsesTotalRequestTime: turn?.outputElapsedMs === undefined && turn?.elapsedMs !== undefined,
+    sessionCacheHitPercent,
+    sessionTokensPerSecond
   }
 }

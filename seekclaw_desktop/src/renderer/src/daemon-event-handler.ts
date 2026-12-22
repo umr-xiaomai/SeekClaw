@@ -253,18 +253,14 @@ export function createDaemonEventHandler(context: DaemonEventContext): (event: D
         thread.stats.outputTokens = (thread.stats.outputTokens ?? 0) + (usage.outputTokens ?? 0)
         thread.stats.totalInputTokens = (thread.stats.totalInputTokens ?? 0) + (usage.totalInputTokens ?? usage.inputTokens ?? 0)
         thread.stats.cachedInputTokens = (thread.stats.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0)
-        thread.stats.outputElapsedMs = (thread.stats.outputElapsedMs ?? 0) + (usage.elapsedMs ?? 0)
+        thread.stats.outputElapsedMs = (thread.stats.outputElapsedMs ?? 0)
+          + (usage.outputElapsedMs ?? usage.elapsedMs ?? 0)
       }
       return
     }
     // Steering acknowledgements have their own request id and must never replace
     // the id of the active chat turn (used by cancellation and stale-event checks).
     if (isChatRequest) thread.requestId ??= event.id
-    if (event.event === 'status' && event.data.toLowerCase() === 'context budget') {
-      const detail = event.details?.detail
-      if (typeof detail === 'string' && detail.trim()) thread.contextBudgetNotice = detail.trim()
-      return
-    }
     let message = thread.messages.find((item) => item.id === thread.assistantId)
     const terminalEvent = event.event === 'done' || event.event === 'cancelled' || event.event === 'error'
     const compactionReset = event.event === 'stream_reset' && event.details?.contextCompactionRetry === true

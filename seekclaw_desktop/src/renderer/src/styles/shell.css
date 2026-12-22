@@ -207,6 +207,28 @@
 .sidebar .project-tasks { padding: 0 0 4px 10px; }
 .sidebar .project-empty { padding-block: 4px; }
 
+.sidebar-scroll :is(.project-row, .thread-row) { cursor: default; user-select: none; }
+.sidebar .thread-heading-row[aria-busy=true] { opacity: .55; pointer-events: none; }
+.sidebar [data-drop=before]::after,
+.sidebar [data-drop=after]::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  inset-inline: 5px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+.sidebar [data-drop=before]::after { top: -1px; }
+.sidebar [data-drop=after]::after { bottom: -1px; }
+.sidebar [data-drop=inside] > :is(.project-heading-row, .section-heading),
+.sidebar [data-drop=inside] .project-empty {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: var(--radius-control);
+}
+
 .sidebar .sidebar-resize-handle {
   width: 8px;
   touch-action: none;

@@ -65,7 +65,7 @@ function buildAppInfo(): Omit<AppInfo, 'runtimeMode'> {
     version: app.getVersion(),
     platform: process.platform as AppInfo['platform'],
     supportsMica,
-    defaultWorkspace: is.dev ? resolve(app.getAppPath(), '..') : app.getPath('userData'),
+    defaultWorkspace: app.getPath('userData'),
     documentsPath: app.getPath('documents'),
     userProfilePath: desktopPaths.userProfile
   }
@@ -145,7 +145,7 @@ async function ensureDaemonRunning(): Promise<void> {
   }
 
   const child = spawn(executable, ['daemon'], {
-    cwd: is.dev ? resolve(app.getAppPath(), '..') : app.getPath('userData'),
+    cwd: app.getPath('userData'),
     env: {
       ...process.env,
       SEEKCLAW_MANAGED_BY_DESKTOP: '1',
@@ -849,7 +849,8 @@ function registerIpc(): void {
 
   daemon.on('event', (message: DaemonMessage) => {
     const changedSession = browserConversationActivity.observe(message)
-    if (changedSession) conversationBrowser?.publishConversationActivity([changedSession])
+    if (changedSession) conversationBrowser?.publishConversationActivity(
+      [changedSession], !browserConversationActivity.isRunning(changedSession))
     if (message.event === 'browser.cancel') {
       if (typeof message.details?.requestId === 'string') conversationBrowser?.cancel(message.details.requestId)
       return

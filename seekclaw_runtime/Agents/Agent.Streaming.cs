@@ -67,15 +67,15 @@ public sealed partial class Agent
                 (includeGoalTool || tool.Name != SeekClaw.Runtime.Goals.GoalTool.ToolName)
                 && (includeAskUser || tool.Name != Tools.Builtin.AskUserTool.ToolName)).ToList()
             : [];
-        var systemPrompt = await ComposeSystemPromptAsync(workspace, model, tools, effectiveNetwork, ct, approvalMode).ConfigureAwait(false);
+        var systemPrompt = await ComposeSystemPromptAsync(workspace, model, tools, effectiveNetwork, session.Header.Id, ct, approvalMode).ConfigureAwait(false);
         systemPrompt = supplementPrompt?.Invoke(systemPrompt) ?? systemPrompt;
         selection = isChild ? ModelCapabilityResolver.ResolveChildDefault(model.Provider, model.Model) : selection.NormalizeUserSelection();
         var clock = allowTools ? state.Ultra?.ReadClock() : null;
         if (!isChild && selection == ReasoningLevel.Ultra)
         {
             systemPrompt = AddUltraCommanderInstructions(systemPrompt, model, tools, session.Header.Id);
-            if (clock is { } ultra)
-                systemPrompt = AddUltraPersistenceInstructions(systemPrompt, tools, ultra);
+            if (clock is not null)
+                systemPrompt = AddUltraPersistenceInstructions(systemPrompt, tools);
         }
 
         const string projectionKey = "history-images-v1";
@@ -88,7 +88,7 @@ public sealed partial class Agent
             System = systemPrompt,
             Tools = tools.Select(tool => DescribeTool(tool, state.Ultra is not null)).ToList(),
             Temperature = workspace.Config?.Temperature ?? config.Temperature,
-            MaxTokens = ModelCapabilityResolver.ResolveCapacity(model.Provider, model.Model).MaxOutput,
+            MaxTokens = ModelCapabilityResolver.ResolveRequestOutputLimit(model.Provider, model.Model),
             EnableThinking = ReasoningLevelAdapter.Normalize(model.Provider, model.Model, selection)
                 is not (ReasoningLevel.None or ReasoningLevel.Auto),
             ThinkingBudgetTokens = config.Agent.ThinkingBudgetTokens,
@@ -129,7 +129,20 @@ public sealed partial class Agent
             };
             sessionStore.SaveModelContext(session, state.ModelContext);
         }
-        state.PendingCompaction |= preparation.CheckpointSaved || preparation.NewFolds.Count > 0;
+        var compacted = preparation.CheckpointSaved || preparation.NewFolds.Count > 0;
+        state.PendingCompaction |= compacted;
+        if (!isChild && compacted && preparation.CanSend)
+        {
+            // Publish the reduced projection immediately; the next completed main request
+            // replaces this estimate with provider-reported usage.
+            var provisionalUsage = ContextRequestBudget.CaptureUsage(model.Ref, preparation.Request, preparation.Estimate,
+                boundModelRef: session.Header.ModelRef ?? model.Ref);
+            if (provisionalUsage.History is null && state.ModelContext.ContextUsage?.History is { } previousHistory)
+                provisionalUsage = provisionalUsage with { History = previousHistory };
+            state.ModelContext = state.ModelContext with { ContextUsage = provisionalUsage };
+            sessionStore.SaveModelContext(session, state.ModelContext);
+            events.Publish(new ContextUsageUpdatedEvent(provisionalUsage));
+        }
         return new CandidateRequest(model, tools, selection, projectionKey, preparation);
     }
 
@@ -153,7 +166,6 @@ public sealed partial class Agent
         var steeringUpdated = false;
         var steeringHasImages = false;
         var preparedRoutes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var reportedDetails = new HashSet<string>(StringComparer.Ordinal);
 
         void ResetStream(string modelRef, bool recovery = false)
         {
@@ -203,8 +215,6 @@ public sealed partial class Agent
             }
             if (!candidate.Preparation.CanSend)
                 throw new ContextRequestRejected(candidate.Preparation.Detail ?? ContextTooLarge);
-            if (candidate.Preparation.Detail is { } detail && reportedDetails.Add(detail))
-                events.Publish(new StatusEvent("Context budget", detail));
             if (!string.Equals(announcedModelRef, model.Ref, StringComparison.OrdinalIgnoreCase))
             {
                 announcedModelRef = model.Ref;
@@ -411,8 +421,10 @@ public sealed partial class Agent
                 contextUsage = contextUsage with { History = state.ModelContext.ContextUsage?.History };
             state.ModelContext = state.ModelContext with { ContextUsage = contextUsage };
             sessionStore.SaveModelContext(session, state.ModelContext);
-            return new ContextCompactionResult(!prepared.CanSend ? "failed" : state.PendingCompaction ? "compacted" : "noop",
-                prepared.Detail, prepared.Estimate.EstimatedInputTokens, prepared.Estimate.SafeInputBudget)
+            var status = !prepared.CanSend || prepared.Failure is not null
+                ? "failed" : state.PendingCompaction ? "compacted" : "noop";
+            return new ContextCompactionResult(status, prepared.Failure ?? prepared.Detail,
+                prepared.Estimate.EstimatedInputTokens, prepared.Estimate.SafeInputBudget)
             {
                 ContextUsage = contextUsage,
             };

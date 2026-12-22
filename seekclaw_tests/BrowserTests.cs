@@ -66,6 +66,44 @@ public sealed class BrowserTests
         Assert.Equal(succeeds, (await result).Success);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Tool_ValidatesAutoClose_AndForwardsItThroughDesktopBridge(bool autoClose)
+    {
+        using var prompts = new FilePromptProvider();
+        JsonObject? request = null;
+        using var bridge = new DesktopBrowserBridge((name, payload) =>
+        {
+            if (name == "browser.request") request = payload;
+            return Task.CompletedTask;
+        }) { Enabled = true };
+        var args = new JsonObject
+        {
+            ["action"] = "open", ["presentation"] = "window", ["url"] = "https://example.com",
+            ["auto_close"] = autoClose,
+        };
+        var context = new ToolContext
+        {
+            Workspace = new WorkspaceManager().Detect(Directory.GetCurrentDirectory()),
+            SessionId = "auto-close", Events = new EventBus(), Agent = new AgentConfig(),
+        };
+        var tool = new BrowserTool(prompts, bridge);
+        var pending = tool.ExecuteAsync(args, context, CancellationToken.None);
+        Assert.NotNull(request);
+        Assert.Equal(autoClose, request!["command"]!["auto_close"]!.GetValue<bool>());
+        Assert.True(bridge.Complete(request["requestId"]!.GetValue<string>(),
+            new JsonObject { ["tab_id"] = "tab", ["auto_close"] = autoClose }));
+        Assert.True((await pending).Success);
+
+        var invalid = await tool.ExecuteAsync(new JsonObject
+        {
+            ["action"] = "open", ["presentation"] = "window", ["auto_close"] = "yes",
+        }, context, CancellationToken.None);
+        Assert.False(invalid.Success);
+        Assert.Contains("auto_close must be a boolean", invalid.Output);
+    }
+
     [Fact]
     public async Task Bridge_CancelsTimesOutAndDisconnects_WithoutReplayingActions()
     {
@@ -214,6 +252,11 @@ public sealed class BrowserTests
 
         Assert.Contains(browser, Available());
         Assert.Contains("navigation, tabs, forms, and screenshot verification", UiToolRouting.AppendInstructions("base", Available()));
+        Assert.NotNull(browser.ParameterSchema["properties"]!["auto_close"]);
+        Assert.Contains("auto_close", browser.Description);
+        Assert.Contains("presentation=panel (the default)", browser.Description);
+        Assert.Contains("presentation=window", browser.Description);
+        Assert.Contains("follow explicit user choice", browser.Description);
         Assert.StartsWith(prompts.Get("tool/browser"), browser.Description);
         Assert.Contains(UiToolRouting.NoBrowserFallback, browser.Description);
         Assert.Contains(UiToolRouting.DesktopOnly, desktop.Description);

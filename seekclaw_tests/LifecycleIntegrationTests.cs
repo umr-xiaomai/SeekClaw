@@ -393,6 +393,46 @@ public sealed class LifecycleIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task EmptyVerificationFailure_SkipsRepairAndKeepsTheFinalAnswer()
+    {
+        var verifier = new ConstantFailureVerifier("dotnet build --nologo -v q", "");
+        var client = new IdenticalRepairClient();
+        var config = new ConfigStore(Path.Combine(_root, "config-verify-empty.json"), Path.Combine(_root, "state-verify-empty.json"));
+        config.Config.Providers = [new ProviderConfig { Id = "test", Kind = "openai", BaseUrl = "https://example.invalid/v1", Models = [new ModelConfig { Id = "model", ContextWindow = 16000, MaxOutput = 256 }] }];
+        config.Config.Provider = "test";
+        config.Config.Model = "model";
+        config.Config.Routing.Fallback = ["test/model"];
+        config.Config.Mcp = new McpConfig();
+        config.Config.Agent.AutoVerify = true;
+        config.Config.Agent.MaxRepairAttempts = 3;
+        config.Config.Agent.EnableCrossSessionMemory = false;
+        config.Config.Agent.Mode = "auto";
+        var workspace = new WorkspaceInfo { Root = _root, ProjectKinds = ["dotnet"] };
+        await using var runtime = SeekClawRuntime.CreateIsolated(workspace, configureServices: services =>
+        {
+            services.AddSingleton<IConfigStore>(config);
+            services.AddSingleton(new SeekClawDatabase(Path.Combine(_root, "verify-empty.db")));
+            services.AddSingleton<ILlmClientFactory>(client);
+            services.AddSingleton<IUsageTracker>(provider => new UsageTracker(provider.GetRequiredService<IEventBus>(), Path.Combine(_root, "verify-empty-usage.jsonl")));
+            services.AddSingleton<SeekClaw.Runtime.Verification.IVerifier>(verifier);
+        });
+
+        var session = runtime.Sessions.Create(runtime.Workspace);
+        using var events = runtime.Events.Subscribe();
+        var result = await runtime.Agent.RunTurnAsync(session, runtime.Workspace, "update note", CancellationToken.None);
+
+        Assert.Equal("updated note", result.Text);
+        Assert.Equal(2, client.Calls);
+        Assert.Equal(1, verifier.Calls);
+        Assert.DoesNotContain(session.Messages, m =>
+            m.Role == ChatRole.User && m.Text.StartsWith("The automatic verification step", StringComparison.Ordinal));
+        var warnings = new List<WarningEvent>();
+        while (events.Reader.TryRead(out var item))
+            if (item is WarningEvent warning) warnings.Add(warning);
+        Assert.Contains(warnings, warning => warning.Message.Contains("没有诊断输出", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task IdenticalVerificationFailure_DoesNotRepeatRepairLoopThreeTimes()
     {
         var verifier = new ConstantFailureVerifier("dotnet build --nologo -v q", "warning MSB3026: DLL locked by PID 30676");

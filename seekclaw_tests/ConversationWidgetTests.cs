@@ -87,11 +87,14 @@ public sealed class ConversationWidgetTests : IDisposable
     [Fact]
     public void GlobalFileRoot_IsTheExecutionDirectory_RatherThanTheConfigurationDirectory()
     {
-        var workspace = new WorkspaceManager().CreateGlobal(Path.Combine(_root, "global-state"));
+        var stateRoot = Path.Combine(_root, "global-state");
+        var workspace = new WorkspaceManager().CreateGlobal(stateRoot);
         var context = Context(new EventBus());
         var global = new ToolContext { Workspace = workspace, Events = context.Events, Agent = context.Agent };
+        var expectedWorkingDirectory = Path.Combine(Path.GetFullPath(stateRoot), "desktop");
         Assert.NotEqual(workspace.Root, workspace.WorkingDirectory);
-        Assert.Equal(Directory.GetCurrentDirectory(), workspace.WorkingDirectory);
+        Assert.Equal(expectedWorkingDirectory, workspace.WorkingDirectory);
+        Assert.True(Directory.Exists(expectedWorkingDirectory));
         Assert.Equal(Path.Combine(workspace.WorkingDirectory, "preview.html"), global.ResolvePath("preview.html"));
     }
 

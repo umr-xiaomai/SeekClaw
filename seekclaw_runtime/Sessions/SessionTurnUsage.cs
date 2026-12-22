@@ -9,6 +9,9 @@ namespace SeekClaw.Runtime.Sessions;
 public sealed record SessionTurnUsage(long? TotalInputTokens, long? OutputTokens, long? CachedInputTokens,
     long? CacheCreationInputTokens, long? ReasoningTokens, double ElapsedMs)
 {
+    public double? TtftMs { get; init; }
+    public double? OutputElapsedMs { get; init; }
+
     internal static SessionTurnUsage Add(SessionTurnUsage? previous, MainRequestUsage request)
     {
         return new(
@@ -17,7 +20,11 @@ public sealed record SessionTurnUsage(long? TotalInputTokens, long? OutputTokens
             Sum(previous?.CachedInputTokens, request.CachedInputTokens),
             Sum(previous?.CacheCreationInputTokens, request.CacheCreationInputTokens),
             Sum(previous?.ReasoningTokens, request.ReasoningTokens),
-            (previous?.ElapsedMs ?? 0) + request.ElapsedMs);
+            (previous?.ElapsedMs ?? 0) + request.ElapsedMs)
+        {
+            TtftMs = previous is null ? request.TtftMs : previous.TtftMs,
+            OutputElapsedMs = previous is null ? request.OutputElapsedMs : previous.OutputElapsedMs + request.OutputElapsedMs,
+        };
 
         // A metric is only a turn-wide total if each counted step reported it.
         long? Sum(long? earlier, long? next)

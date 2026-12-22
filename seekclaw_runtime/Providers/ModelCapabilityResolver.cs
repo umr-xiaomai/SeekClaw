@@ -36,6 +36,7 @@ public static class ModelCapabilityResolver
     private static readonly ReasoningLevel[] DeepSeekLevels = [ReasoningLevel.None, ReasoningLevel.Low, ReasoningLevel.High, ReasoningLevel.Max];
     private static readonly ReasoningLevel[] Binary = [ReasoningLevel.Low, ReasoningLevel.High];
     private static readonly ConcurrentDictionary<EndpointModel, byte> Rejections = new();
+    private static readonly ConcurrentDictionary<EndpointModel, byte> VisionStreamRejections = new();
 
     private readonly record struct EndpointModel(string ProviderId, string EndpointDigest, string ModelId)
     {
@@ -60,6 +61,17 @@ public static class ModelCapabilityResolver
             || OpenCodeRouting.Catalog(provider, model) is not null);
 
     public static ResolvedModelCapacity ResolveCapacity(ModelConfig model) => ResolveCapacity(model, useDetected: true);
+
+    /// <summary>
+    /// Output ceiling carried by actual model requests. Auto-detected provider limits can be a
+    /// large share of the context window; cap those at the default output budget so replies do not
+    /// reserve most of the window, while preserving explicit manual overrides.
+    /// </summary>
+    public static int ResolveRequestOutputLimit(ProviderConfig provider, ModelConfig model)
+    {
+        var output = ResolveCapacity(provider, model).MaxOutput;
+        return model.MaxOutputAuto ? Math.Min(output, ModelConfig.DefaultMaxOutput) : output;
+    }
 
     private static ResolvedModelCapacity ResolveCapacity(ModelConfig model, bool useDetected)
     {
@@ -102,9 +114,18 @@ public static class ModelCapabilityResolver
     public static bool SupportsImageInput(ProviderConfig provider, ModelConfig model) =>
         model.Capabilities.ImageInputSupported ?? MatchingCatalog(provider, model)?.ImageInputSupported ?? true;
 
-    internal static bool CanStreamVision(LlmRequest request) => request.Model.Capabilities.Streaming
-        && SupportsImageInput(request.Provider, request.Model)
-        && (request.Model.Capabilities.VisionStreaming ?? MatchingCatalog(request.Provider, request.Model)?.VisionStreaming) == true;
+    internal static bool CanStreamVision(LlmRequest request)
+    {
+        var provider = request.Provider;
+        var model = request.Model;
+        if (!model.Capabilities.Streaming || !SupportsImageInput(provider, model)) return false;
+        var supported = model.Capabilities.VisionStreaming ?? MatchingCatalog(provider, model)?.VisionStreaming
+            ?? OpenCodeRouting.IsOfficial(provider);
+        return supported && !VisionStreamRejections.ContainsKey(EndpointModel.For(provider, model));
+    }
+
+    internal static void RecordVisionStreamRejection(LlmRequest request) =>
+        VisionStreamRejections.TryAdd(EndpointModel.For(request.Provider, request.Model), 0);
 
     private static ModelCatalogCapabilities? MatchingCatalog(ProviderConfig provider, ModelConfig model)
     {

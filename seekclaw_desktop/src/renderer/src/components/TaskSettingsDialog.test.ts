@@ -6,9 +6,9 @@ import type { ThreadItem } from '../types'
 
 const thread: ThreadItem = { id: 'task', sessionId: 'saved-task', title: '当前任务标题', messages: [], updatedAt: 0 }
 
-function render(renameOnly: boolean): Promise<string> {
+function render(renameOnly: boolean, worktreesEnabled = true): Promise<string> {
   return renderToString(createSSRApp({ render: () => h(TaskSettingsDialog, {
-    open: true, thread, renameOnly, project: { id: 'p1', name: 'Project', path: 'E:/project' }
+    open: true, thread, renameOnly, worktreesEnabled, project: { id: 'p1', name: 'Project', path: 'E:/project' }
   }) }))
 }
 
@@ -30,5 +30,12 @@ describe('task title editing', () => {
     for (const label of ['任务设置', '工作目录', 'Git worktree', '归档', '保存标题']) expect(html).toContain(label)
     expect(html).not.toContain('删除')
     expect(html).not.toContain('命令会话与子任务')
+  })
+
+  it('hides worktree creation when the global worktree setting is disabled', async () => {
+    const html = await render(false, false)
+
+    expect(html).toContain('Git worktree 已在高级设置中禁用')
+    expect(html).not.toContain('创建隔离工作目录')
   })
 })

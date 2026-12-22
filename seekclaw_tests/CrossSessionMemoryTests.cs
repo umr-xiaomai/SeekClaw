@@ -35,12 +35,15 @@ public sealed class CrossSessionMemoryTests
             Assert.Equal("用户偏好中文回复", list[0].Content);
             Assert.Equal("session-2", list[0].SourceSessionId);
             Assert.Null(list[0].SourceWorkspace);
+            Assert.Empty(store.ListRecent(excludeSessionId: "session-2"));
+            Assert.Equal(list[0].Id, Assert.Single(store.ListRecent(excludeSessionId: "session-1")).Id);
 
             Assert.True(store.Delete(list[0].Id));
             Assert.Empty(store.ListRecent());
 
             store.Save("使用 pnpm 管理依赖", global);
             store.Save("提交前运行 dotnet test", global);
+            Assert.Equal(2, store.ListRecent(excludeSessionId: "session-2").Count);
             Assert.Equal(2, store.Clear());
             Assert.Empty(store.ListRecent());
 

@@ -26,6 +26,7 @@ public static class SeekClawPaths
     public static string SkillsDir => Path.Combine(Home, "skills");
     public static string PromptsDir => Path.Combine(Home, "prompts");
     public static string SessionsDir => Path.Combine(Home, "sessions");
+    public static string WorktreesDir => Path.Combine(Home, "worktrees");
 
     public static string GetTemporaryDirectory()
     {

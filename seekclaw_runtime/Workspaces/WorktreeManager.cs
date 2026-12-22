@@ -10,11 +10,14 @@ using SeekClaw.Runtime.Tools;
 namespace SeekClaw.Runtime.Workspaces;
 
 /// <summary>Managed, detached worktrees keyed by source workspace and conversation ID.</summary>
-public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorkspaceManager workspaces, string? storageRoot = null)
+public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorkspaceManager workspaces,
+    string? storageRoot = null, IConfigStore? configStore = null)
 {
-    private readonly string _root = Path.GetFullPath(storageRoot ?? Path.Combine(SeekClawPaths.Home, "worktrees"));
+    private readonly string _root = Path.GetFullPath(storageRoot ?? SeekClawPaths.WorktreesDir);
     private readonly SessionTurnCoordinator _operations = new(
-        Path.GetFullPath(storageRoot ?? Path.Combine(SeekClawPaths.Home, "worktrees")) + ".locks");
+        Path.GetFullPath(storageRoot ?? SeekClawPaths.WorktreesDir) + ".locks");
+    internal string StorageRoot => _root;
+    public bool Enabled => configStore?.Config.Agent.EnableWorktrees ?? true;
     private static string Key(string source, string taskId) => Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(SeekClawDatabase.PathKey(source) + "|" + taskId))).ToLowerInvariant();
 
@@ -39,6 +42,7 @@ public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorks
             if (!(status == "error" && (existingPath is null || !Directory.Exists(existingPath))))
                 throw new InvalidOperationException("This task already has a worktree; restore it or repair its registration first.");
         }
+        EnsureEnabled();
         var repository = (await GitAsync(source, ["rev-parse", "--show-toplevel"], ct).ConfigureAwait(false)).Trim();
         var commit = (await GitAsync(repository, ["rev-parse", "--verify", "--end-of-options", revision + "^{commit}"], ct).ConfigureAwait(false)).Trim();
         Directory.CreateDirectory(_root);
@@ -80,6 +84,7 @@ public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorks
         if (!Directory.Exists(executionRoot)) throw new DirectoryNotFoundException("The project directory is absent from the selected Git revision.");
         var detected = workspaces.Detect(executionRoot);
         return new WorkspaceInfo { Root = executionRoot, ProjectKinds = detected.ProjectKinds, Config = source.Config,
+            WorkspaceFolders = source.WorkspaceFolders,
             ConfigurationRoot = source.ConfigurationRoot ?? source.Root, ProjectStateDirectory = source.SeekClawDir };
     }
 
@@ -124,6 +129,7 @@ public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorks
 
     public async Task<JsonObject> RestoreAsync(string source, string taskId, CancellationToken ct = default)
     {
+        EnsureEnabled();
         var id = Key(source, taskId);
         using var lease = await _operations.AcquireAsync(id, ct).ConfigureAwait(false);
         var record = records.Get("worktree", id) ?? throw new KeyNotFoundException("Managed worktree not found.");
@@ -134,6 +140,11 @@ public sealed partial class WorktreeManager(ExecutionRecordStore records, IWorks
         await GitAsync(record["repository"]!.GetValue<string>(), ["worktree", "add", "--detach", "--", path, revision], ct).ConfigureAwait(false);
         record["status"] = "active"; record.Remove("error"); Save(record);
         return record;
+    }
+
+    private void EnsureEnabled()
+    {
+        if (!Enabled) throw new InvalidOperationException("Git worktree 功能已在高级设置中禁用。");
     }
 
     private void ValidatePath(string path)

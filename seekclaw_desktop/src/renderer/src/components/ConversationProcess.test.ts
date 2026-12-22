@@ -281,6 +281,26 @@ describe('parallel delegation timeline', () => {
 })
 
 describe('conversation process presentation', () => {
+  it('keeps the timeline open through guidance and appends the resumed response below it', async () => {
+    const source: ConversationProcessItem[] = [
+      { message: { id: 'user-1', role: 'user', content: '检查项目', createdAt: 1 }, widgets: [], showFooter: false },
+      { message: { id: 'first-output', role: 'assistant', content: '我已经完成第一轮检查。', state: 'done', createdAt: 2 }, widgets: [], showFooter: false },
+      { message: { id: 'guidance-1', role: 'user', content: '再检查一下测试。', createdAt: 3 }, widgets: [], showFooter: false },
+      { message: { id: 'current-output', role: 'assistant', content: '现在检查测试覆盖。', state: 'streaming', createdAt: 4 }, widgets: [], showFooter: false }
+    ]
+    const turn = projectConversationTurns(source, {
+      running: true, assistantId: 'current-output', activeTurnStartId: 'user-1'
+    })[0]!
+    const html = await renderToString(createSSRApp({
+      render: () => h(ConversationProcess, { turn, assistantId: 'current-output' })
+    }))
+
+    expect(html).toContain('process-live-timeline')
+    expect(html).not.toContain('class="conversation-process"')
+    expect(html.indexOf('我已经完成第一轮检查。')).toBeLessThan(html.indexOf('再检查一下测试。'))
+    expect(html.indexOf('再检查一下测试。')).toBeLessThan(html.indexOf('现在检查测试覆盖。'))
+  })
+
   it('shows intermediate work live while running and collapses into 已完成工作 用时 after completion', async () => {
     const timedItems: ConversationProcessItem[] = [
       { message: { id: 'user-1', role: 'user', content: '检查项目', createdAt: 1_700_000_000_000 }, widgets: [], showFooter: false },

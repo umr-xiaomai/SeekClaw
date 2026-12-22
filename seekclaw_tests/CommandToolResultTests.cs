@@ -39,6 +39,22 @@ public sealed class CommandToolResultTests
     }
 
     [Fact]
+    public async Task ExecCommand_GitMetadataOnlyCommand_IsNotReportedAsWorkspaceMutation()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var prompts = new FilePromptProvider();
+        await using var sessions = new CommandSessionManager();
+        var tool = new ExecCommandTool(prompts, sessions);
+        var result = await tool.ExecuteAsync(new JsonObject
+        {
+            ["cmd"] = "git add -A",
+            ["yield_time_ms"] = 30_000,
+        }, Context("git-metadata-command"), deadline.Token);
+
+        Assert.False(result.Mutated ?? true);
+    }
+
+    [Fact]
     public async Task CommandSession_ExplicitTerminationReturnsCancelledAsSuccess()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));

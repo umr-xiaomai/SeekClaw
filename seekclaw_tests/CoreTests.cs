@@ -350,6 +350,41 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public void ProjectStore_PersistsWorkspaceFoldersAndPreservesThemOnRename()
+    {
+        var root = Path.Combine(_dir, "project-folders");
+        var extra = Path.Combine(_dir, "project-extra");
+        var extra2 = Path.Combine(_dir, "project-extra-2");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(extra);
+        Directory.CreateDirectory(extra2);
+        var projects = new ProjectStore(new SeekClawDatabase(Path.Combine(_dir, "project-folders.db")));
+
+        var created = projects.Upsert("project-id", root, "First", [extra, root, extra, extra2]);
+        Assert.Equal([Path.GetFullPath(root), Path.GetFullPath(extra), Path.GetFullPath(extra2)], created.AllWorkspaceFolders());
+        Assert.Equal([Path.GetFullPath(extra), Path.GetFullPath(extra2)], created.WorkspaceFolders);
+
+        var reloaded = projects.Get("project-id")!;
+        Assert.Equal([Path.GetFullPath(extra), Path.GetFullPath(extra2)], reloaded.WorkspaceFolders);
+
+        var renamed = projects.Upsert("project-id", root, "Renamed");
+        Assert.Equal("Renamed", renamed.Name);
+        Assert.Equal([Path.GetFullPath(extra), Path.GetFullPath(extra2)], renamed.WorkspaceFolders);
+
+        var cleared = projects.Upsert("project-id", root, "Renamed", []);
+        Assert.Empty(cleared.WorkspaceFolders);
+
+        var movedRoot = Path.Combine(_dir, "project-folders-moved");
+        Directory.CreateDirectory(movedRoot);
+        var moved = projects.Upsert("project-id", movedRoot, "Moved");
+        Assert.Equal(Path.GetFullPath(movedRoot), moved.Path);
+        Assert.Empty(moved.WorkspaceFolders);
+
+        projects.Remove(created.Id);
+        Assert.Empty(projects.List());
+    }
+
+    [Fact]
     public void SkillManager_DiscoversWorkspaceSkills_AndTogglesEnabled()
     {
         var workspace = NewWorkspace();
@@ -458,7 +493,7 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
-    public void ToolContext_GlobalTask_ResolvesRelativePathFromProcessCwd()
+    public void ToolContext_GlobalTask_ResolvesRelativePathFromStableDesktopDirectory()
     {
         var workspace = new WorkspaceInfo
         {
@@ -473,7 +508,8 @@ public sealed class CoreTests : IDisposable
             Agent = new AgentConfig(),
         };
 
-        Assert.Equal(Path.GetFullPath("notes.md"), context.ResolvePath("notes.md"));
+        Assert.Equal(Path.Combine(Path.GetFullPath(workspace.Root), "desktop", "notes.md"),
+            context.ResolvePath("notes.md"));
     }
 
     [Fact]

@@ -15,21 +15,27 @@ namespace SeekClaw.Tests;
 public sealed class ContextRequestBudgetTests
 {
     [Fact]
-    public void Waterline_TriggersExactlyAtNinetyPercent_AndUsesSixtyFivePercentTarget()
+    public void Waterline_UsesCodexNinetyPercentTrigger_AndFortyPercentSafeTarget()
     {
-        var estimate = new ContextRequestEstimate(120_000, 18_500, 1_500, 89_999, false);
+        var estimate = new ContextRequestEstimate(120_000, 18_500, 1_500, 99_999, false);
         Assert.Equal(100_000, estimate.SafeInputBudget);
-        Assert.Equal(90_000, estimate.TriggerLine);
-        Assert.Equal(65_000, estimate.TargetLine);
+        Assert.Equal(100_000, estimate.TriggerLine);
+        Assert.Equal(40_000, estimate.TargetLine);
         Assert.False(estimate.ShouldAutoCompact);
-        Assert.True((estimate with { EstimatedInputTokens = 90_000 }).ShouldAutoCompact);
+        Assert.True((estimate with { EstimatedInputTokens = 100_000 }).ShouldAutoCompact);
         Assert.True((estimate with { EstimatedInputTokens = 100_001 }).ExceedsSafeBudget);
         Assert.False((estimate with { EstimatedInputTokens = 100_000 }).ExceedsSafeBudget);
-        Assert.False((estimate with { EstimatedInputTokens = 65_000 }).ShouldAttemptSummary(true, 30_000));
-        Assert.True((estimate with { EstimatedInputTokens = 65_001 }).ShouldAttemptSummary(true, 30_000));
+        Assert.False((estimate with { EstimatedInputTokens = 40_000 }).ShouldAttemptSummary(true, 30_000));
+        Assert.True((estimate with { EstimatedInputTokens = 40_001 }).ShouldAttemptSummary(true, 30_000));
         Assert.False(estimate.ShouldAttemptSummary(false, 80_000, force: true));
         Assert.False(estimate.ShouldAttemptSummary(true, 999, force: true));
         Assert.True(estimate.ShouldAttemptSummary(true, 1_000, force: true));
+        var rawNinety = new ContextRequestEstimate(120_000, 3_000, 1_500, 107_999, false);
+        Assert.Equal(115_500, rawNinety.SafeInputBudget);
+        Assert.Equal(108_000, rawNinety.TriggerLine);
+        Assert.Equal(46_200, rawNinety.TargetLine);
+        Assert.False(rawNinety.ShouldAutoCompact);
+        Assert.True((rawNinety with { EstimatedInputTokens = 108_000 }).ShouldAutoCompact);
         Assert.Equal(91, new ContextRequestEstimate(101, 0, 0, 91, false).TriggerLine);
     }
 
@@ -237,7 +243,7 @@ public sealed class ContextRequestBudgetTests
             var request = Request(source.Messages) with { Provider = provider, Model = model, MaxTokens = 500 };
             var budget = ContextRequestBudget.Estimate(request);
             request = request with { MaxTokens = (int)(model.ContextWindow - budget.SafetyMargin
-                - budget.EstimatedInputTokens * 100 / 90) };
+                - budget.EstimatedInputTokens) };
             budget = ContextRequestBudget.Estimate(request);
             Assert.Equal(budget.TriggerLine, budget.EstimatedInputTokens);
 
@@ -246,8 +252,7 @@ public sealed class ContextRequestBudgetTests
 
             Assert.True(prepared.CanSend);
             Assert.True(prepared.CheckpointSaved);
-            Assert.InRange(prepared.Estimate.EstimatedInputTokens, prepared.Estimate.SafeInputBudget * 60 / 100,
-                prepared.Estimate.TargetLine);
+            Assert.True(prepared.Estimate.EstimatedInputTokens <= prepared.Estimate.TargetLine);
             var summarized = Assert.Single(client.Requests);
             Assert.Equal("compaction", summarized.Purpose);
             Assert.False(ContextRequestBudget.Estimate(summarized).ExceedsSafeBudget);
@@ -270,6 +275,9 @@ public sealed class ContextRequestBudgetTests
             runtime.Sessions.Append(session, ChatMessage.ToolResult("live", "read_file", new string('x', 17_000), true));
             var source = Agent.BuildContextCompactionSource(session, false, turn: live);
             var request = Request(source.Messages) with { Provider = provider, Model = model, MaxTokens = 500 };
+            var estimate = ContextRequestBudget.Estimate(request);
+            request = request with { MaxTokens = (int)(model.ContextWindow - estimate.SafetyMargin
+                - estimate.EstimatedInputTokens) };
             Assert.True(ContextRequestBudget.Estimate(request).ShouldAutoCompact);
             var automatic = await runtime.Agent.PrepareContextRequestAsync(request, session, workspace, live,
                 ContextCompactionTrigger.Automatic, source.TranscriptIndices, CancellationToken.None);
@@ -300,6 +308,9 @@ public sealed class ContextRequestBudgetTests
             runtime.Sessions.Append(session, ChatMessage.Assistant(new string('r', 11_000)));
             var source = Agent.BuildContextCompactionSource(session, false);
             var request = Request(source.Messages) with { Provider = provider, Model = model, MaxTokens = 500 };
+            var baseline = ContextRequestBudget.Estimate(request);
+            request = request with { MaxTokens = (int)(model.ContextWindow - baseline.SafetyMargin
+                - baseline.EstimatedInputTokens) };
             Assert.True(ContextRequestBudget.Estimate(request).ShouldAutoCompact);
             var automatic = await runtime.Agent.PrepareContextRequestAsync(request, session, workspace, new(),
                 ContextCompactionTrigger.Automatic, source.TranscriptIndices, CancellationToken.None);
@@ -310,8 +321,8 @@ public sealed class ContextRequestBudgetTests
                 var prepared = await runtime.Agent.PrepareContextRequestAsync(request, session, workspace, new(),
                     trigger, source.TranscriptIndices, CancellationToken.None);
                 Assert.True(prepared.CanSend);
-                Assert.InRange(prepared.Estimate.EstimatedInputTokens,
-                    prepared.Estimate.SafeInputBudget * 60 / 100, prepared.Estimate.TargetLine);
+                Assert.True(prepared.Estimate.EstimatedInputTokens < baseline.EstimatedInputTokens);
+                Assert.True(prepared.Estimate.EstimatedInputTokens <= prepared.Estimate.SafeInputBudget);
                 Assert.False(prepared.CheckpointSaved);
                 Assert.Single(prepared.NewFolds);
                 Assert.Equal("old", prepared.Request.Messages[2].ToolCallId);
@@ -378,6 +389,9 @@ public sealed class ContextRequestBudgetTests
             runtime.Sessions.Append(session, ChatMessage.Assistant(new string('r', 15_000)));
             var source = Agent.BuildContextCompactionSource(session, false, turn: turn);
             var request = Request(source.Messages) with { Provider = provider, Model = model, MaxTokens = 500 };
+            var estimate = ContextRequestBudget.Estimate(request);
+            request = request with { MaxTokens = (int)(model.ContextWindow - estimate.SafetyMargin
+                - estimate.EstimatedInputTokens) };
             Assert.True(ContextRequestBudget.Estimate(request).ShouldAutoCompact);
             var result = await runtime.Agent.PrepareContextRequestAsync(request, session, workspace, turn,
                 ContextCompactionTrigger.Automatic, source.TranscriptIndices, CancellationToken.None);
@@ -409,6 +423,9 @@ public sealed class ContextRequestBudgetTests
             {
                 var source = Agent.BuildContextCompactionSource(session, false, turn: turn);
                 var request = Request(source.Messages) with { Provider = provider, Model = model, MaxTokens = 500 };
+                var estimate = ContextRequestBudget.Estimate(request);
+                request = request with { MaxTokens = (int)(model.ContextWindow - estimate.SafetyMargin
+                    - estimate.EstimatedInputTokens) };
                 Assert.True(ContextRequestBudget.Estimate(request).ShouldAutoCompact);
                 return await runtime.Agent.PrepareContextRequestAsync(request, session, workspace, turn,
                     trigger, source.TranscriptIndices, CancellationToken.None);

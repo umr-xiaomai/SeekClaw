@@ -192,6 +192,7 @@ public sealed class ProviderManager(
 
             var probeAcquired = Breaker.TryBeginHalfOpenProbe(model.Ref);
             var retriedReasoning = false;
+            var retriedVision = false;
             try
             {
                 for (var attempt = 1; attempt <= (singleSend ? 1 : Math.Max(1, Retry.MaxAttempts)); attempt++)
@@ -226,6 +227,11 @@ public sealed class ProviderManager(
                         break;
                     }
                     var stopwatch = Stopwatch.StartNew();
+                    double? firstTokenMs = null;
+                    double? firstTextMs = null;
+                    double? firstToolMs = null;
+                    var streamedVision = request.HasImages && request.StreamResponse
+                        && OpenCodeRouting.KindForCapabilities(request.Provider, request.Model) != "gemini";
                     var sentReasoning = !singleSend && ReasoningLevelAdapter.HasWireReasoning(request);
                     IAsyncEnumerator<LlmStreamEvent>? stream = null;
 
@@ -261,6 +267,13 @@ public sealed class ProviderManager(
 
                             hasOutput = true;
                             if (evt is LlmVisionStreamStarted) continue;
+                            if (evt is LlmThinkingDelta { Text.Length: > 0 } or LlmTextDelta { Text.Length: > 0 } or LlmToolCallStarted)
+                            {
+                                var elapsed = stopwatch.Elapsed.TotalMilliseconds;
+                                firstTokenMs ??= elapsed;
+                                if (evt is LlmTextDelta) firstTextMs ??= elapsed;
+                                if (evt is LlmToolCallStarted) firstToolMs ??= elapsed;
+                            }
                             if (evt is LlmCompleted done)
                             {
                                 stopwatch.Stop();
@@ -274,7 +287,11 @@ public sealed class ProviderManager(
                                             main.Estimate, reported, main.BoundModelRef),
                                         RequestUsage = request.ExcludeFromTurnUsage ? null : new MainRequestUsage(main.Step,
                                             reported.TotalInputTokens, reported.OutputTokens, reported.CachedInputTokens,
-                                            reported.CacheCreationInputTokens, reported.ReasoningTokens, stopwatch.Elapsed.TotalMilliseconds),
+                                            reported.CacheCreationInputTokens, reported.ReasoningTokens, stopwatch.Elapsed.TotalMilliseconds)
+                                        {
+                                            TtftMs = firstTokenMs,
+                                            OutputElapsedMs = OutputDuration(),
+                                        },
                                     };
                                     evt = new LlmCompleted(completion);
                                 }
@@ -291,11 +308,17 @@ public sealed class ProviderManager(
                             await stream.DisposeAsync().ConfigureAwait(false);
                     }
 
+                    // A buffered reply can emit several synthetic deltas at once. Avoid
+                    // reporting parser time as a generation rate for such replies.
+                    double? OutputDuration() => firstTokenMs is { } first && request.StreamResponse
+                        && stopwatch.Elapsed.TotalMilliseconds - first >= 10
+                        ? stopwatch.Elapsed.TotalMilliseconds - first : null;
+
                     ct.ThrowIfCancellationRequested();
                     if (failure is null && completion is not null)
                     {
                         Breaker.RecordSuccess(model.Ref);
-                        RecordUsage(model, completion, stopwatch, success: true);
+                        RecordUsage(model, completion, stopwatch, success: true, firstTokenMs, firstTextMs, firstToolMs, OutputDuration());
                         yield break;
                     }
 
@@ -303,13 +326,21 @@ public sealed class ProviderManager(
                     failure = OpenCodeRouting.ClassifyError(model.Provider, failure);
                     lastError = failure;
                     var canRetry = failure.Retryable && !LlmApiErrors.IsQuotaExhaustion(failure);
-                    RecordUsage(model, null, stopwatch, success: false);
+                    RecordUsage(model, null, stopwatch, success: false, firstTokenMs, firstTextMs, firstToolMs);
                     if (failure is LlmContextOverflowException) throw failure;
                     if (LlmApiErrors.IsContextOverflow(failure))
                         throw LlmApiErrors.ContextOverflow(model, failure);
                     if (canRetry)
                         Breaker.RecordFailure(model.Ref);
                     if (singleSend) throw failure;
+                    if (streamedVision && !hasOutput && !retriedVision && IsVisionStreamRejection(failure))
+                    {
+                        ModelCapabilityResolver.RecordVisionStreamRejection(request);
+                        retriedVision = true;
+                        eventBus.Publish(new StatusEvent("Retrying image request without streaming", model.Ref));
+                        attempt--;
+                        continue;
+                    }
                     if (plan == "go" && failure.ErrorCode == OpenCodeRouting.QuotaCode)
                     {
                         if (hasOutput || !configStore.Config.Routing.FailoverEnabled) throw failure;
@@ -696,7 +727,8 @@ public sealed class ProviderManager(
         return null;
     }
 
-    private void RecordUsage(ModelInfo model, LlmCompletion? completion, Stopwatch stopwatch, bool success)
+    private void RecordUsage(ModelInfo model, LlmCompletion? completion, Stopwatch stopwatch, bool success,
+        double? ttftMs, double? firstTextMs, double? firstToolMs, double? outputElapsedMs = null)
     {
         stopwatch.Stop();
         var usage = completion?.Usage ?? new TokenUsage(0, 0);
@@ -712,6 +744,10 @@ public sealed class ProviderManager(
             OutputTokens = usage.OutputTokens,
             Cost = completion is not null ? ComputeCost(model.Model, usage) : 0,
             ElapsedMs = elapsedMs,
+            TtftMs = ttftMs,
+            FirstTextMs = firstTextMs,
+            FirstToolMs = firstToolMs,
+            OutputElapsedMs = outputElapsedMs,
             Success = success,
             ContextUsage = completion?.ContextUsage,
             RequestUsage = completion?.RequestUsage,
@@ -720,6 +756,15 @@ public sealed class ProviderManager(
 
     public static decimal ComputeCost(ModelConfig model, TokenUsage usage) =>
         (model.InputPricePerMTok * usage.InputTokens + model.OutputPricePerMTok * usage.OutputTokens) / 1_000_000m;
+
+    private static bool IsVisionStreamRejection(LlmException failure) =>
+        failure.StatusCode is 400 or 422
+        && failure.Message.Contains("stream", StringComparison.OrdinalIgnoreCase)
+        && (failure.Message.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+            || failure.Message.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+            || failure.Message.Contains("does not support", StringComparison.OrdinalIgnoreCase)
+            || failure.Message.Contains("not allowed", StringComparison.OrdinalIgnoreCase)
+            || failure.Message.Contains("must be false", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsReasoningParameterRejection(LlmException failure)
     {

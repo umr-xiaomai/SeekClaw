@@ -14,9 +14,9 @@ public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) 
 {
     public override string Name => "browser";
     public override string Description => base.Description + " " + PresentationPolicy + " " + UiToolRouting.NoBrowserFallback;
-    private const string PresentationPolicy = "Use open with presentation=panel (the default) for ordinary browsing, searches, and forms. Use presentation=window when the user requests a separate window, or when a larger viewport or a free conversation sidebar materially helps. Follow explicit user choice. After opening, use the returned tab_id for subsequent actions; tabs identifies each tab's presentation.";
+    private const string PresentationPolicy = "Use open with presentation=panel (the default) for the conversation sidebar, or presentation=window for a separate window. Choose whichever presentation fits the task and the user's request, and follow explicit user choice. Browsers opened by the agent (panel or standalone window) close automatically when the current turn finishes by default; pass auto_close=false when the user asked to keep the browser open, or when they may want to inspect the page after your reply, and auto_close=true (or omit it) for a temporary task browser. auto_close can also be passed on a later action to change the choice for that presentation. The returned tab_id identifies the tab for subsequent actions; tabs identifies each tab's presentation.";
     protected override string DefaultDescription => """
-        The only tool for operating the SeekClaw Desktop browser, in the conversation panel or a separate window. It works within this conversation's own tabs and web viewport, without moving the system cursor. Use open(url), tabs, select, and navigate for HTTP(S) pages, including localhost. Use snapshot to inspect and target controls with the latest snapshot_id and element_id, and screenshot to verify the page visually. Use fill, select_option, press, click, scroll, and drag for page interaction. Use type(text) to insert text at the caret or replace the selection in the focused editor, including in an iframe. Screenshot coordinates are viewport CSS pixels. After navigation or a UI change, inspect the page again before using element IDs. Use request_permission or download only when the user authorized that task, and follow the Desktop approval dialog.
+        Operates the SeekClaw Desktop browser, in the conversation panel or a separate window. It works within this conversation's own tabs and web viewport, without moving the system cursor. Use open(url), tabs, select, and navigate for HTTP(S) pages, including localhost. Use snapshot to inspect and target controls with the latest snapshot_id and element_id, and screenshot to verify the page visually. Use fill, select_option, press, click, scroll, and drag for page interaction. Use type(text) to insert text at the caret or replace the selection in the focused editor, including in an iframe. Screenshot coordinates are viewport CSS pixels. After navigation or a UI change, inspect the page again before using element IDs. Request permissions or downloads only when the user authorized that task, and follow the Desktop approval dialog.
         """;
     public bool IsAvailable => bridge.IsAvailable;
     public override string StatusLabel => "Using conversation browser";
@@ -27,8 +27,9 @@ public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) 
         ("presentation", new JsonObject
         {
             ["type"] = "string", ["enum"] = new JsonArray("panel", "window"),
-            ["description"] = "Only for open. panel (default) uses the conversation sidebar; window opens or reuses a separate window for this conversation."
+            ["description"] = "Only for open. panel (default) uses the conversation sidebar; window opens or reuses a separate window for this conversation. Choose whichever best fits the task or the user's request."
         }, false),
+        ("auto_close", ToolSchema.Boolean("Browser lifecycle for the active presentation (panel or standalone window). Browsers opened by the agent default to true and close automatically when the current agent turn finishes; set false to keep the browser open. Can be passed on open or any later action."), false),
         ("tab_id", ToolSchema.String("Tab ID returned by open/tabs. Pass it to keep working on the same tab across both presentations."), false),
         ("url", ToolSchema.String("HTTP(S) URL for open, navigate, or download; localhost development servers are supported."), false),
         ("snapshot_id", ToolSchema.String("Latest snapshot ID, required for element actions."), false),
@@ -73,6 +74,9 @@ public sealed class BrowserTool(IPromptProvider prompts, IBrowserBridge bridge) 
         if (args.ContainsKey("presentation") && (actionName != "open" || args["presentation"] is not JsonValue presentation ||
             !presentation.TryGetValue<string>(out var host) || host is not ("panel" or "window")))
             return Fail("presentation is only supported for open and must be panel or window.");
+        if (args.ContainsKey("auto_close") && (args["auto_close"] is not JsonValue autoCloseValue ||
+            !autoCloseValue.TryGetValue<bool>(out _)))
+            return Fail("auto_close must be a boolean.");
         if (mode.IsReadOnly() && actionName is "click" or "right_click" or "double_click" or "drag" or "fill" or "type" or "select_option" or "press" or "evaluate" or "download")
             return Fail("Interactive browser actions are disabled in plan/read-only mode.");
         var scope = Scope((context.SessionWorkspace ?? context.Workspace).Root, context.SessionId);

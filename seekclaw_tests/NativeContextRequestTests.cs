@@ -171,6 +171,59 @@ public sealed class NativeContextRequestTests : IDisposable
     }
 
     [Fact]
+    public void WireEncodingPreservesQuotedToolArgumentsAndUsesUtf8ForNonAsciiText()
+    {
+        var body = new JsonObject { ["content"] = "中文项目与工具调用", ["arguments"] = "{\"path\":\"文档\\\\说明.md\"}" };
+        var bytes = LlmJsonBody.Encode(body);
+        Assert.True(JsonNode.DeepEquals(body, JsonNode.Parse(bytes)));
+        Assert.True(bytes.Length < Encoding.UTF8.GetByteCount(body.ToJsonString()));
+    }
+
+    [Fact]
+    public void OpenCodeVisionDefaultsToStreamingUnlessExplicitlyDisabled()
+    {
+        var model = new ModelConfig { Id = "vision" };
+        var request = new LlmRequest
+        {
+            Model = model,
+            Provider = new ProviderConfig { Id = "go", BaseUrl = "https://opencode.ai/inference/go/openai/v1" },
+            Messages = [ChatMessage.User("Look", [Image("first", "AQID")]), ChatMessage.Assistant("ok"), ChatMessage.User("More")],
+        };
+        Assert.True(request.StreamResponse);
+        model.Capabilities.VisionStreaming = false;
+        Assert.False(request.StreamResponse);
+    }
+
+    [Theory]
+    [InlineData("Streaming is not supported with images", true)]
+    [InlineData("Invalid image data", false)]
+    public async Task VisionOnlyReplaysExplicitStreamingRejections(string reason, bool fallback)
+    {
+        await using var server = new Loopback((request, _) => request["stream"]!.GetValue<bool>()
+            ? (400, "application/json", new JsonObject { ["error"] = new JsonObject { ["message"] = reason } }.ToJsonString())
+            : Loopback.DefaultReply(request, 0));
+        var settings = Config(server);
+        settings.Config.Providers[0].Models[0].Capabilities.VisionStreaming = true;
+        settings.Config.Routing.Retry.MaxAttempts = 1;
+        var workspace = new WorkspaceInfo { Root = _root.FullName, ProjectKinds = [] };
+        await using var runtime = Runtime(settings, workspace);
+        var session = runtime.Sessions.Create(workspace);
+        var result = await runtime.Agent.RunTurnAsync(session, workspace, "Inspect", server.Token, images: [Image("first", "AQID")]);
+        if (fallback)
+        {
+            Assert.Null(result.Error);
+            Assert.Null((await runtime.Agent.RunTurnAsync(session, workspace, "Follow up", server.Token)).Error);
+            Assert.Equal(new[] { true, false, false }, server.Requests.Select(request => request["stream"]!.GetValue<bool>()));
+            Assert.Null(runtime.Sessions.Load(workspace, session.Header.Id)!.LatestTurnUsage!.OutputElapsedMs);
+        }
+        else
+        {
+            Assert.NotNull(result.Error);
+            Assert.Single(server.Requests);
+        }
+    }
+
+    [Fact]
     public async Task VisualSse_StopsAfterFirstFrameWhenNoCompletionIsReceived()
     {
         await using var server = new Loopback((_, _) => (200, "text/event-stream", "data: {\"choices\":[]}\n\n"));
@@ -403,7 +456,8 @@ public sealed class NativeContextRequestTests : IDisposable
             {
                 using var socket = await _listener.AcceptTcpClientAsync(Token);
                 await using var stream = socket.GetStream();
-                using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+                // Content-Length counts bytes. Preserve one byte per character until the JSON decoder.
+                using var reader = new StreamReader(stream, Encoding.Latin1, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
                 var requestLine = await reader.ReadLineAsync(Token);
                 if (requestLine is null) continue;
                 Assert.StartsWith("POST /v1/chat/completions ", requestLine);
@@ -413,7 +467,7 @@ public sealed class NativeContextRequestTests : IDisposable
                         length = int.Parse(header.AsSpan("Content-Length:".Length));
                 var input = new char[length];
                 Assert.Equal(length, await reader.ReadBlockAsync(input, Token));
-                var request = JsonNode.Parse(new string(input))!.AsObject();
+                var request = JsonNode.Parse(Encoding.Latin1.GetBytes(input))!.AsObject();
                 Requests.Enqueue(request);
                 var (status, mediaType, body) = respond(request, Requests.Count);
                 var payload = Encoding.UTF8.GetBytes(body);

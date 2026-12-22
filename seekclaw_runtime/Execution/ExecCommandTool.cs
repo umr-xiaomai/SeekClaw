@@ -32,7 +32,7 @@ internal sealed class ExecCommandTool(IPromptProvider prompts, CommandSessionMan
                     .ConfigureAwait(false);
             }
 
-            var directory = context.ResolvePath(GetString(args, "workdir") ?? ".");
+            var directory = context.ResolveWorkspaceDirectory(GetString(args, "workdir") ?? ".");
             if (!Directory.Exists(directory)) return ToolResult.Fail($"Working directory not found: {directory}");
 
             var tty = GetBool(args, "tty");
@@ -43,7 +43,7 @@ internal sealed class ExecCommandTool(IPromptProvider prompts, CommandSessionMan
                 && result["status"]?.GetValue<string>() == "running" && result["sessionId"]?.GetValue<string>() is { } id)
                 ultra.TrackCommand(id, sessions.Completion(context.SessionId, id));
             return CommandSessionTool.FormatResult(result,
-                mutated: tty || !BashTool.IsReadOnlyCommand(command));
+                mutated: tty || BashTool.CanChangeWorkspaceFiles(command));
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException
             or UnauthorizedAccessException or System.ComponentModel.Win32Exception)

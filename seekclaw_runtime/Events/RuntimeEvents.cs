@@ -90,7 +90,11 @@ public sealed record UsageRecordedEvent(
 {
     public ContextUsage? ContextUsage { get; init; }
     public MainRequestUsage? RequestUsage { get; init; }
+    public double? OutputElapsedMs { get; init; }
 }
+
+/// <summary>Updated context-window occupancy for the session without a provider request completing.</summary>
+public sealed record ContextUsageUpdatedEvent(ContextUsage ContextUsage) : RuntimeEvent;
 
 // ---------------------------------------------------------------- workflow & plan
 

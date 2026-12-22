@@ -115,6 +115,9 @@ import {
   normalizeReasoningLevel,
   pathName,
   plainImages,
+  plainWorkspaceFolders,
+  projectContainsPath,
+  projectWorkspaceFolders,
   daemonErrorDetail,
   queuedImageUrl,
   queuedMessagePreview,
@@ -126,6 +129,7 @@ import type { RuntimeModelCatalogItem, RuntimeProject, RuntimeSession, RuntimeSe
 import {
   applySessionMode,
   invalidateThreadHistory,
+  moveThreadWorkspace,
   loadOlderThreadHistory,
   loadThreadHistoryDiffs,
   readAllThreadHistory,
@@ -399,6 +403,7 @@ const zoomFactor = ref<number>(
 const SESSION_STATS_STORAGE_KEY = 'seekclaw-show-session-stats'
 const showSessionStats = ref(localStorage.getItem(SESSION_STATS_STORAGE_KEY) !== 'false')
 const keepRunning = ref(localStorage.getItem('seekclaw-keep-running') === 'true')
+const worktreesEnabled = ref(true)
 const turnRecoverySupported = ref(false)
 const steerReceiptsSupported = ref(false)
 const steerRequests = new Set<string>()
@@ -505,7 +510,7 @@ const savingDefaultModel = ref(false)
 const pendingModelChanges = reactive(new Set<string>())
 const savingReasoningLevels = shallowReactive(new Map<string, ReasoningLevel>())
 const nextTurnReasoning = shallowReactive(new Map<string, ReasoningLevel>())
-const sessionTruncations = reactive(new Set<string>())
+const sessionEdits = reactive(new Set<string>())
 const modelChangeCompletions = new Map<string, Promise<void>>()
 let defaultModelChangeCompletion: Promise<void> | undefined
 const preparingSessions = new Map<string, Promise<string>>()
@@ -1013,13 +1018,15 @@ const composerSessionStats = computed(() => {
 
   let activity = `${rounds.toLocaleString()} 轮`
   if (steps > 0) activity += ` ${steps.toLocaleString()} 步`
-  if (outputTokens > 0 && outputElapsedMs > 0) {
-    const speed = sessionSpeedFormatter.format(outputTokens * 1000 / outputElapsedMs)
+  const sessionSpeed = composerContextWindow.value?.sessionTokensPerSecond
+    ?? (outputTokens > 0 && outputElapsedMs > 0 ? outputTokens * 1000 / outputElapsedMs : undefined)
+  if (sessionSpeed !== undefined) {
+    const speed = sessionSpeedFormatter.format(sessionSpeed)
     activity += ` · ${speed} tok/s`
   }
 
   const cache = totalInputTokens > 0
-    ? `缓存命中 ${Math.min(100, Math.round(cachedInputTokens / totalInputTokens * 100))}%`
+    ? `会话缓存命中 ${Math.min(100, Math.round(cachedInputTokens / totalInputTokens * 100))}%`
     : ''
   const tokenDetail = [
     `合计 ${total.toLocaleString()} tok`,
@@ -1083,6 +1090,7 @@ function loadStoredProjects(): ProjectItem[] {
       id: project.id,
       name: project.name || pathName(project.path),
       path: project.path,
+      workspaceFolders: project.workspaceFolders ?? [],
       loaded: false
     }))
   } catch {
@@ -1090,19 +1098,25 @@ function loadStoredProjects(): ProjectItem[] {
   }
 }
 
-async function saveProject(project: ProjectItem, name = project.name): Promise<ProjectItem> {
+async function saveProject(project: ProjectItem, name = project.name,
+  workspaceFolders = project.workspaceFolders ?? []): Promise<ProjectItem> {
   const oldId = project.id
+  const folders = plainWorkspaceFolders(workspaceFolders)
   let saved: RuntimeProject
   try {
-    const response = await window.seekclaw.daemon.request('project.upsert', { id: oldId, path: project.path, name })
+    const response = await window.seekclaw.daemon.request('project.upsert', {
+      id: oldId, path: project.path, name, workspaceFolders: folders
+    })
     saved = JSON.parse(response.data) as RuntimeProject
   } catch (error) {
     throw new Error(`无法保存项目文件夹“${project.path}”。${daemonErrorDetail(error)}`)
   }
+  const savedFolders = saved.workspaceFolders ?? folders
   const duplicate = projects.value.find((item) => item !== project && item.id === saved.id)
   if (duplicate) {
     duplicate.path = saved.path
     duplicate.name = saved.name
+    duplicate.workspaceFolders = savedFolders
     threads.value.forEach((thread) => {
       if (thread.projectId === oldId) thread.projectId = duplicate.id
     })
@@ -1113,6 +1127,7 @@ async function saveProject(project: ProjectItem, name = project.name): Promise<P
   project.id = saved.id
   project.path = saved.path
   project.name = saved.name
+  project.workspaceFolders = savedFolders
   if (oldId !== saved.id) {
     threads.value.forEach((thread) => {
       if (thread.projectId === oldId) thread.projectId = saved.id
@@ -1130,7 +1145,8 @@ async function migrateStoredProjects(): Promise<void> {
     await window.seekclaw.daemon.request('project.upsert', {
       id: project.id,
       path: project.path,
-      name: project.name
+      name: project.name,
+      workspaceFolders: plainWorkspaceFolders(project.workspaceFolders)
     })
   }
   localStorage.removeItem(PROJECTS_STORAGE_KEY)
@@ -1494,14 +1510,21 @@ async function loadRuntimeState(): Promise<void> {
   const selectionRevision = modelSelectionRevision
   try {
     await migrateStoredProjects()
-    const [projectResponse, modelResponse, workspaceResponse, catalogResponse, configStatusResponse, protocol] = await Promise.all([
+    const [projectResponse, modelResponse, workspaceResponse, catalogResponse, configStatusResponse, protocol, advancedResponse] = await Promise.all([
       window.seekclaw.daemon.request('project.list'),
       window.seekclaw.daemon.request('model.list'),
       window.seekclaw.daemon.request('workspace.get'),
       window.seekclaw.daemon.request('model.catalog'),
       window.seekclaw.daemon.request('config.status').catch(() => null),
-      window.seekclaw.daemon.request('protocol.info').catch(() => null)
+      window.seekclaw.daemon.request('protocol.info').catch(() => null),
+      window.seekclaw.daemon.request('advanced.get').catch(() => null)
     ])
+    if (advancedResponse) {
+      try {
+        const advanced = JSON.parse(advancedResponse.data) as { worktreesEnabled?: boolean }
+        worktreesEnabled.value = advanced.worktreesEnabled ?? true
+      } catch { /* Older runtimes keep worktree creation enabled by default. */ }
+    }
     let info: { capabilities?: string[]; methods?: string[] } | undefined
     try { if (protocol) info = JSON.parse(protocol.data) } catch { /* Old runtimes omit capabilities. */ }
     turnRecoverySupported.value = info?.capabilities?.includes('turn-recovery') === true
@@ -1526,6 +1549,7 @@ async function loadRuntimeState(): Promise<void> {
       id: project.id,
       name: project.name || pathName(project.path),
       path: project.path,
+      workspaceFolders: project.workspaceFolders ?? [],
       loaded: false
     }))
     projectsReady.value = true
@@ -1534,7 +1558,7 @@ async function loadRuntimeState(): Promise<void> {
     const catalog = await importLegacyReasoningDefaults()
       ?? JSON.parse(catalogResponse.data) as RuntimeModelCatalogItem[]
     const workspace = JSON.parse(workspaceResponse.data) as RuntimeWorkspace
-    const currentProject = projects.value.find((project) => samePath(project.path, workspace.path))
+    const currentProject = projects.value.find((project) => projectContainsPath(project, workspace.path))
     runtimeWorkspacePath.value = workspace.path
     lastOpenedProjectPath = ''
     if (!projects.value.some((project) => project.id === selectedProjectId.value))
@@ -1664,8 +1688,8 @@ async function handleCreateProjectSubmitted(payload: { name: string; path: strin
     window.alert(`无法添加项目文件夹“${path}”。${FORBIDDEN_PROJECT_FOLDER}`)
     return
   }
-  const item = projects.value.find((project) => samePath(project.path, path))
-    ?? reactive<ProjectItem>({ id: makeId(), name: pathName(path), path, loaded: false })
+  const item = projects.value.find((project) => projectContainsPath(project, path))
+    ?? reactive<ProjectItem>({ id: makeId(), name: pathName(path), path, workspaceFolders: [], loaded: false })
   creatingProject = true
   let project: ProjectItem
   try {
@@ -1895,7 +1919,7 @@ async function onEditUserMessage(message: ChatMessage): Promise<void> {
 
 async function truncateConversation(thread: ThreadItem, messageId: string): Promise<boolean> {
   if (thread.running || thread.recoveringTurn || thread.queueDraining || thread.archived || pendingManualCompaction(thread.id)
-    || sessionTruncations.has(thread.id)) return false
+    || sessionEdits.has(thread.id)) return false
   if (thread.queuedMessages?.some(item => item.pendingSteer?.steerId === messageId)) return false
   const promptIndex = thread.messages.findIndex((message) => message.id === messageId)
   if (promptIndex < 0) return false
@@ -1905,7 +1929,7 @@ async function truncateConversation(thread: ThreadItem, messageId: string): Prom
   const project = projects.value.find((item) => item.id === thread.projectId)
   if (thread.projectId && !project) return false
   const sessionId = thread.sessionId
-  sessionTruncations.add(thread.id)
+  sessionEdits.add(thread.id)
   try {
     if (sessionId && persisted) {
       await window.seekclaw.daemon.request('session.truncate', {
@@ -1933,7 +1957,7 @@ async function truncateConversation(thread: ThreadItem, messageId: string): Prom
     void window.seekclaw.notify?.('无法更新会话', '请重新加载会话后重试。')
     return false
   } finally {
-    sessionTruncations.delete(thread.id)
+    sessionEdits.delete(thread.id)
   }
 }
 
@@ -1996,6 +2020,11 @@ async function ensureRuntimeProject(project: ProjectItem): Promise<void> {
   if (isForbiddenProjectPath(path, profile)) {
     throw new Error(`${message}${FORBIDDEN_PROJECT_FOLDER}`)
   }
+  for (const folder of projectWorkspaceFolders(project)) {
+    if (isForbiddenProjectPath(folder, profile)) {
+      throw new Error(`无法打开项目文件夹“${folder}”。${FORBIDDEN_PROJECT_FOLDER}`)
+    }
+  }
   if (samePath(runtimeWorkspacePath.value, path) || samePath(lastOpenedProjectPath, path)) return
   let opened: RuntimeWorkspace
   try {
@@ -2023,7 +2052,7 @@ const historyInput = historyStartInput(requestOlderMessages)
 function requestOlderMessages(): void {
   const thread = activeThread.value
   if (!thread?.historyHasOlder || !conversationContent.value || conversationLoading.value
-    || sessionTruncations.has(thread.id) || !daemonState.value.connected) return
+    || sessionEdits.has(thread.id) || !daemonState.value.connected) return
   void loadOlderMessages(thread)
 }
 
@@ -2165,7 +2194,8 @@ const VIRTUAL_ESTIMATED_HEIGHT = 120
 
 const conversationTurns = computed(() => projectConversationTurns(conversationItems.value, {
   running: activeThread.value?.running,
-  assistantId: activeThread.value?.assistantId
+  assistantId: activeThread.value?.assistantId,
+  activeTurnStartId: activeThread.value?.activeTurnStartId
 }))
 
 const canSearchConversation = computed(() => Boolean(activeThread.value && (
@@ -2539,7 +2569,7 @@ const activeAcpSelection = computed(() => acpSelections.get(activeThread.value?.
 function changeAcpSelection(key: 'mode' | 'model' | 'reasoning', value: string): void {
   const thread = activeThread.value
   if (!acpEnabled.value || !thread || (thread.running && key !== 'reasoning') || thread.archived || activeQuestion.value
-    || acpPreflight.value || acpSwitching.value || conversationLoading.value || sessionTruncations.has(thread.id)) return
+    || acpPreflight.value || acpSwitching.value || conversationLoading.value || sessionEdits.has(thread.id)) return
   const selection = { ...acpSelections.get(thread.id) }
   const options = activeAcpCapabilities.value
   if (key === 'mode') {
@@ -2611,7 +2641,7 @@ async function sendMessage(content: string, images: ImageAttachment[], files?: F
   const thread = activeThread.value
   const project = thread ? projects.value.find((item) => item.id === thread.projectId) : undefined
   if (!thread || (thread.projectId && !project) || thread.archived || activeQuestion.value
-    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
+    || sessionEdits.has(thread.id) || pendingManualCompaction(thread.id)) return
   if (!content.trim() && images.length === 0 && (!files || files.length === 0)) return
   if (acpSwitching.value || acpPreflight.value) return
   if (acpEnabled.value) {
@@ -2817,7 +2847,7 @@ function scheduleQueuedDrain(thread: ThreadItem): void {
   if (thread.queueHeld || thread.recoveringTurn || !daemonState.value.connected || approvalModeChanges.has(thread.id)) return
   if (acpEnabled.value || acpSwitching.value) return
   if (!thread.running && !thread.queueDraining && !thread.archived && !pendingModelChanges.has(thread.id)
-    && !sessionTruncations.has(thread.id) && !pendingManualCompaction(thread.id) && thread.queuedMessages?.length)
+    && !sessionEdits.has(thread.id) && !pendingManualCompaction(thread.id) && thread.queuedMessages?.length)
     void drainQueuedMessages(thread)
 }
 
@@ -2826,7 +2856,7 @@ async function drainQueuedMessages(thread: ThreadItem): Promise<void> {
   if (thread.queueHeld || thread.recoveringTurn || !daemonState.value.connected || approvalModeChanges.has(thread.id)) return
   if (acpEnabled.value || acpSwitching.value) return
   if (thread.running || thread.queueDraining || thread.archived || pendingModelChanges.has(thread.id)
-    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
+    || sessionEdits.has(thread.id) || pendingManualCompaction(thread.id)) return
   const next = thread.queuedMessages?.shift()
   if (!next) return
   thread.queueDraining = true
@@ -3021,7 +3051,7 @@ async function runMessageTurn(
 
   const project = projects.value.find((item) => item.id === thread.projectId)
   if ((thread.projectId && !project) || thread.archived || thread.running || thread.recoveringTurn
-    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || (resumeGoal && !thread.sessionId)) return
+    || sessionEdits.has(thread.id) || pendingManualCompaction(thread.id) || (resumeGoal && !thread.sessionId)) return
   if (acpSwitching.value || acpEnabled.value !== Boolean(acpOptions)) {
     if (!resumeGoal && thread.id === activeThreadId.value) {
       await nextTick()
@@ -3035,10 +3065,8 @@ async function runMessageTurn(
     acpHistoryRetry.delete(thread.id)
   }
   const previousUpdatedAt = thread.updatedAt
-  const previousContextBudgetNotice = thread.contextBudgetNotice
   const previousTurnUsage = thread.turnUsage
   const previousAcpUsage = acpTurn && thread.sessionId ? acpUsage.get(thread.sessionId) : undefined
-  thread.contextBudgetNotice = undefined
   const { modelRef, reasoningLevel } = modelSettingsFor(thread)
   const shouldSendReasoning = !acpOptions && (nextTurnReasoning.has(thread.id)
     || (thread.reasoningLevel !== undefined && thread.reasoningLevel !== reasoningLevel))
@@ -3204,7 +3232,6 @@ async function runMessageTurn(
       // The worker rejected this request before storing the user message or prompting.
       thread.messages.splice(turnStartIndex)
       thread.updatedAt = previousUpdatedAt
-      thread.contextBudgetNotice = previousContextBudgetNotice
       thread.turnUsage = previousTurnUsage
       if (thread.sessionId && previousAcpUsage) acpUsage.set(thread.sessionId, previousAcpUsage)
     }
@@ -3297,6 +3324,46 @@ function openTaskSettings(thread: ThreadItem = activeThread.value!): void {
 
 const taskRenameOnly = ref(false)
 const sidebarActionError = ref('')
+const movingThreadId = ref('')
+
+async function moveSidebarThread(thread: ThreadItem, projectId?: string): Promise<boolean> {
+  if (movingThreadId.value) return false
+  const source = projects.value.find(project => project.id === thread.projectId)
+  const target = projects.value.find(project => project.id === projectId)
+  sidebarActionError.value = ''
+  if ((projectId && !target) || (thread.projectId && !source)) {
+    sidebarActionError.value = '找不到项目，请刷新后重试。'
+    return false
+  }
+  if (sessionEdits.has(thread.id) || pendingManualCompaction(thread.id) || preparingSessions.has(thread.id)
+    || pendingModelChangeFor(thread) || approvalModeChanges.has(thread.id)
+    || (thread === activeThread.value && (acpPreflight.value || conversationLoading.value))) {
+    sidebarActionError.value = '会话正在更新，请稍后再移动。'
+    return false
+  }
+  movingThreadId.value = thread.id
+  sessionEdits.add(thread.id)
+  try {
+    await moveThreadWorkspace(sessionSyncContext, thread, source, target)
+    const key = threadSidePanelKey(thread)
+    imagePreviews.delete(key)
+    sidePanels.close(key)
+    if (thread === activeThread.value) {
+      ++browserOpenSequence
+      selectedSshConnectionId.value = thread.sshConnectionId ?? null
+      void selectThread(thread.id)
+    }
+    return true
+  } catch (error) {
+    const detail = daemonErrorDetail(error)
+    sidebarActionError.value = /unknown method|method not found/i.test(detail)
+      ? '当前后台版本不支持移动会话，请更新并重启 SeekClaw。' : detail
+    return false
+  } finally {
+    sessionEdits.delete(thread.id)
+    movingThreadId.value = ''
+  }
+}
 
 function renameTask(thread: ThreadItem): void {
   openTaskSettings(thread)
@@ -3374,14 +3441,14 @@ function openProjectProperties(project: ProjectItem): void {
   activePropertiesProject.value = project
 }
 
-async function saveProjectName(name: string): Promise<void> {
+async function saveProjectChanges(payload: { name: string; workspaceFolders: string[] }): Promise<void> {
   const project = activePropertiesProject.value
-  const value = name.trim()
+  const value = payload.name.trim()
   if (!project || !value || projectNameSaving.value) return
   projectNameSaving.value = true
   projectNameError.value = ''
   try {
-    await saveProject(project, value)
+    await saveProject(project, value, payload.workspaceFolders)
     activePropertiesProject.value = null
   } catch (reason) {
     projectNameError.value = reason instanceof Error ? reason.message : String(reason)
@@ -3619,11 +3686,11 @@ async function changeNetwork(enabled: boolean): Promise<void> {
 async function updateComposerModel(modelRef: string, reasoningLevel?: ReasoningLevel): Promise<void> {
   const thread = activeThread.value
   if (!thread || thread.archived || thread.running || !modelRef || conversationLoading.value
-    || composerModelChangePending.value || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
+    || composerModelChangePending.value || sessionEdits.has(thread.id) || pendingManualCompaction(thread.id)) return
   const preparingSession = preparingSessions.get(thread.id)
   if (preparingSession) await preparingSession.catch(() => undefined)
   if (thread !== activeThread.value || thread.archived || thread.running || conversationLoading.value
-    || composerModelChangePending.value || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id)) return
+    || composerModelChangePending.value || sessionEdits.has(thread.id) || pendingManualCompaction(thread.id)) return
   const changesModel = modelRef !== (thread.modelRef ?? defaultModel.value)
   if (!changesModel && (reasoningLevel === undefined || reasoningLevel === reasoningForThread(thread, modelRef))) return
   const project = projects.value.find((item) => item.id === thread.projectId)
@@ -3837,7 +3904,7 @@ async function compactActiveSession(): Promise<void> {
   }
   const thread = activeThread.value
   if (!thread || thread.archived || conversationLoading.value || composerModelChangePending.value
-    || sessionTruncations.has(thread.id) || pendingManualCompaction(thread.id) || automaticCompaction.value) return
+    || sessionEdits.has(thread.id) || pendingManualCompaction(thread.id) || automaticCompaction.value) return
   if (thread.running || thread.queueDraining) {
     addManualCompaction(thread, 'busy')
     return
@@ -4295,6 +4362,8 @@ watch(theme, applyTheme)
               :projects-ready="projectsReady"
               :threads="threads"
               :active-thread-id="activeThreadId"
+              :move-thread="moveSidebarThread"
+              :moving-thread-id="movingThreadId"
               :is-manually-compacting="threadId => Boolean(pendingManualCompaction(threadId))"
               :width="effectiveSidebarWidth"
               @new-task="newTask"
@@ -4440,7 +4509,6 @@ watch(theme, applyTheme)
                   data-compaction-source="manual" />
               </div>
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.bottomPad}px` }" />
-              <ConversationCompactionNotice v-if="activeThread.contextBudgetNotice" :message="activeThread.contextBudgetNotice" />
             </div>
             <div v-else-if="activeThread" class="empty-state home-welcome">
               <h1>今天从哪里开始？</h1>
@@ -4601,9 +4669,9 @@ watch(theme, applyTheme)
               :acp-quota-scope="acpQuotaScope" :acp-quota-snapshot="acpQuotaSnapshot"
               :acp-quota-loading="acpQuotaLoading" :acp-quota-error="acpQuotaError" :acp-quota-updated-at="acpQuotaUpdatedAt"
               @change-acp-selection="changeAcpSelection" @refresh-acp-quota="refreshAcpQuota"
-              :disabled="acpPreflight || acpSwitching || !activeThread || activeThread.archived || conversationLoading || sessionTruncations.has(activeThread.id)"
+              :disabled="acpPreflight || acpSwitching || !activeThread || activeThread.archived || conversationLoading || sessionEdits.has(activeThread.id)"
               :model-change-pending="!acpEnabled && composerModelChangePending"
-              :disabled-placeholder="!activeThread ? '请选择或新建一个任务开始对话' : conversationLoading ? '正在加载会话…' : sessionTruncations.has(activeThread.id) ? '正在更新对话…' : '恢复任务后可继续对话'"
+              :disabled-placeholder="!activeThread ? '请选择或新建一个任务开始对话' : conversationLoading ? '正在加载会话…' : sessionEdits.has(activeThread.id) ? '正在更新对话…' : '恢复任务后可继续对话'"
               :workspace-path="activeThread?.executionWorkspace || activeProject?.path"
               :has-active-session="Boolean(activeThread?.sessionId)"
               :compaction-stop="composerCompactionStop"
@@ -4736,6 +4804,7 @@ watch(theme, applyTheme)
 
 
     <SettingsDialog :open="activePage === 'settings'" :theme="theme"
+      :worktrees-enabled="worktreesEnabled" @change-worktrees-enabled="worktreesEnabled = $event"
       :window-material="windowMaterial" :supports-window-material="appInfo.supportsMica && appInfo.runtimeMode !== 'web'"
       :accent-color="accentColor"
       :font-family="fontFamily"
@@ -4776,13 +4845,15 @@ watch(theme, applyTheme)
 
     <TaskSettingsDialog :open="Boolean(taskSettingsThreadId)" :thread="settingsThread" :project="settingsProject"
       :rename-only="taskRenameOnly"
+      :worktrees-enabled="worktreesEnabled"
       :worktree-busy="worktreeBusy" :worktree-error="worktreeError" @worktree="manageTaskWorktree"
       @close="taskSettingsThreadId = ''" @save-title="saveTaskTitle"
       @archive="settingsThread && archiveTask(settingsThread)" @restore="settingsThread && restoreTask(settingsThread)" />
 
     <ProjectPropertiesDialog :open="Boolean(activePropertiesProject)" :project="activePropertiesProject ?? undefined"
       :model="projectPropertiesModel" :saving="projectNameSaving" :save-error="projectNameError"
-      @close="activePropertiesProject = null" @save-name="saveProjectName" />
+      :user-profile-path="appInfo.userProfilePath"
+      @close="activePropertiesProject = null" @save="saveProjectChanges" />
 
 
 

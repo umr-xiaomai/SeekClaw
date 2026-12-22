@@ -264,6 +264,8 @@ public sealed class AgentConfig
     /// and the agent prompt enforces offline operation across all workspaces.
     /// </summary>
     public bool NetworkEnabled { get; set; } = true;
+    /// <summary>Allows creating or restoring managed Git worktrees for task isolation.</summary>
+    public bool EnableWorktrees { get; set; } = true;
     /// <summary>Enables few-shot behavioral boundary calibration examples in the system prompt.</summary>
     public bool EnableCalibration { get; set; } = false;
     /// <summary>Prompt key of the behavioral calibration prompt (relative to prompts/, no extension).</summary>

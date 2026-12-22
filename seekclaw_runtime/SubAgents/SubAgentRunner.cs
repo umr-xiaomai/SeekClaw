@@ -78,6 +78,8 @@ public sealed class SubAgentRunner(
     {
         if (taskServices is null) throw new InvalidOperationException("Persistent sub-agent services are unavailable.");
         if (context.SubAgentDepth >= 1) throw new InvalidOperationException("Sub-agents cannot delegate further tasks.");
+        if (request.Isolated && !taskServices.Worktrees.Enabled)
+            throw new InvalidOperationException("Git worktree 功能已在高级设置中禁用。");
         if (request.Isolated && context.Mode.RequiresProcessIsolation())
             throw new InvalidOperationException("Creating a sub-agent worktree requires a process sandbox in this approval mode.");
         var definition = registry.Resolve(request.Role) ?? throw new ArgumentException("Unknown sub-agent role.");
@@ -196,6 +198,7 @@ public sealed class SubAgentRunner(
             var workspace = new WorkspaceInfo { Root = record["executionWorkspace"]?.GetValue<string>() ?? storedRoot,
                 ProjectKinds = context.Workspace.ProjectKinds, Config = config,
                 IsGlobal = context.Workspace.IsGlobal,
+                WorkspaceFolders = context.Workspace.WorkspaceFolders,
                 ConfigurationRoot = context.Workspace.ConfigurationRoot ?? (context.SessionWorkspace ?? context.Workspace).Root,
                 ProjectStateDirectory = context.Workspace.ProjectStateDirectory ?? (context.SessionWorkspace ?? context.Workspace).SeekClawDir };
             var limitedContext = new ToolContext { Workspace = workspace, Events = context.Events, Agent = context.Agent,
@@ -370,6 +373,7 @@ public sealed class SubAgentRunner(
             childConfig.SystemPrompt = def.PromptKey; childConfig.AutoVerify = false;
             var childWorkspace = new WorkspaceInfo { Root = context.Workspace.Root,
                 ProjectKinds = context.Workspace.ProjectKinds, Config = childConfig, IsGlobal = context.Workspace.IsGlobal,
+                WorkspaceFolders = context.Workspace.WorkspaceFolders,
                 ConfigurationRoot = context.Workspace.ConfigurationRoot, ProjectStateDirectory = context.Workspace.ProjectStateDirectory };
 
             isolatedRuntime.ConfigStore.Config.Provider = route.Model.Provider.Id;

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { Folder, FolderOpen, Globe, LoaderCircle, Monitor, Star, X } from '@lucide/vue'
+import { Folder, FolderOpen, FolderPlus, Globe, LoaderCircle, Monitor, Star, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { isSshWorkspacePath } from '../../../shared/ssh'
-import { pathName } from '../app-helpers'
+import { pathName, samePath } from '../app-helpers'
+import { isForbiddenProjectPath } from '../project-paths'
 import type { ProjectItem } from '../types'
 import AppOverlay from './AppOverlay.vue'
 import ProjectContextUsage from './ProjectContextUsage.vue'
@@ -13,11 +14,12 @@ const props = defineProps<{
   model?: string
   saving?: boolean
   saveError?: string
+  userProfilePath?: string
 }>()
 
 const emit = defineEmits<{
   close: []
-  saveName: [name: string]
+  save: [payload: { name: string; workspaceFolders: string[] }]
 }>()
 
 const maxNameLength = 80
@@ -25,8 +27,10 @@ const visible = computed(() => props.open && Boolean(props.project))
 const dialog = ref<HTMLElement | null>(null)
 const nameInput = ref<HTMLInputElement | null>(null)
 const projectName = ref('')
+const workspaceFolders = ref<string[]>([])
 const folderError = ref('')
 const openingFolder = ref(false)
+const addingFolder = ref(false)
 let previousFocus: HTMLElement | null = null
 let workspaceRevision = 0
 
@@ -38,15 +42,62 @@ const workspaceLocation = computed(() => {
 })
 const canOpenFolder = computed(() => workspaceLocation.value === 'local' && typeof window !== 'undefined'
   && Boolean(window.seekclaw?.openLink))
+const canAddFolder = computed(() => workspaceLocation.value === 'local' && typeof window !== 'undefined'
+  && Boolean(window.seekclaw?.selectWorkspace))
 const normalizedName = computed(() => projectName.value.trim())
 const nameTooLong = computed(() => projectName.value.length > maxNameLength)
+const additionalFolders = computed(() => workspaceFolders.value.slice(1))
+const foldersChanged = computed(() => {
+  const original = props.project?.workspaceFolders ?? []
+  return additionalFolders.value.length !== original.length
+    || additionalFolders.value.some((folder, index) => !samePath(folder, original[index]))
+})
 const canSave = computed(() => visible.value && !props.saving && !nameTooLong.value
-  && Boolean(normalizedName.value) && normalizedName.value !== props.project?.name)
+  && Boolean(normalizedName.value)
+  && (normalizedName.value !== props.project?.name || foldersChanged.value))
 
 function submit(event: KeyboardEvent | SubmitEvent): void {
   if ('isComposing' in event && event.isComposing) return
   event.preventDefault()
-  if (canSave.value) emit('saveName', normalizedName.value)
+  if (canSave.value) emit('save', { name: normalizedName.value, workspaceFolders: [...additionalFolders.value] })
+}
+
+function addFolderPath(path: string): void {
+  if (!path.trim()) return
+  if (isForbiddenProjectPath(path, props.userProfilePath)) {
+    folderError.value = '用户主目录和 SeekClaw 数据目录不能用作项目工作区。'
+    return
+  }
+  if (workspaceFolders.value.some((folder) => samePath(folder, path))) {
+    folderError.value = '该文件夹已在项目工作区中。'
+    return
+  }
+  folderError.value = ''
+  workspaceFolders.value = [...workspaceFolders.value, path]
+}
+
+async function addWorkspaceFolder(): Promise<void> {
+  if (!visible.value || props.saving || addingFolder.value || !canAddFolder.value) return
+  folderError.value = ''
+  addingFolder.value = true
+  try {
+    const picked = await window.seekclaw.selectWorkspace()
+    if (picked && visible.value) addFolderPath(picked)
+  } catch {
+    if (visible.value) folderError.value = '无法选择文件夹。'
+  } finally {
+    addingFolder.value = false
+  }
+}
+
+function removeWorkspaceFolder(folder: string): void {
+  if (samePath(folder, workspaceFolders.value[0])) return
+  folderError.value = ''
+  workspaceFolders.value = workspaceFolders.value.filter((item) => !samePath(item, folder))
+}
+
+function folderLocationLabel(folder: string): string {
+  return isSshWorkspacePath(folder) ? 'SSH' : '此电脑'
 }
 
 async function openWorkspaceFolder(): Promise<void> {
@@ -121,6 +172,10 @@ onBeforeUnmount(restoreFocus)
 watch([visible, () => props.project?.id], ([isVisible], _previous, onCleanup) => {
   if (!isVisible) return
   projectName.value = props.project?.name ?? ''
+  const folders = props.project ? [props.project.path, ...(props.project.workspaceFolders ?? [])] : []
+  workspaceFolders.value = folders.filter((folder, index) => Boolean(folder)
+    && folders.findIndex((item) => samePath(item, folder)) === index)
+  addingFolder.value = false
   let current = true
   onCleanup(() => { current = false })
   void nextTick(() => {
@@ -169,7 +224,7 @@ watch([visible, () => props.project?.id, workspacePath], (_values, _previous, on
           <section aria-labelledby="project-edit-workspace-title">
             <div class="project-edit-row project-edit-workspace-heading">
               <h3 id="project-edit-workspace-title" class="project-edit-workspace-label">
-                工作区 <span v-if="workspacePath" class="project-edit-workspace-count">1</span>
+                工作区 <span v-if="workspaceFolders.length" class="project-edit-workspace-count">{{ workspaceFolders.length }}</span>
               </h3>
               <span v-if="workspaceLocation" class="project-edit-location">
                 <Globe v-if="workspaceLocation === 'ssh'" :size="16" aria-hidden="true" />
@@ -177,15 +232,31 @@ watch([visible, () => props.project?.id, workspacePath], (_values, _previous, on
                 {{ workspaceLocation === 'ssh' ? 'SSH' : '此电脑' }}
               </span>
             </div>
-            <div v-if="workspacePath" class="project-edit-workspace">
-              <div class="project-edit-workspace-card">
-                <Folder :size="21" aria-hidden="true" />
+            <div v-if="workspaceFolders.length" class="project-edit-workspace">
+              <div v-for="(folder, index) in workspaceFolders" :key="folder" class="project-edit-workspace-card">
+                <Globe v-if="isSshWorkspacePath(folder)" :size="21" aria-hidden="true" />
+                <Folder v-else :size="21" aria-hidden="true" />
                 <div class="project-edit-folder">
-                  <span class="project-edit-folder-name">{{ pathName(workspacePath) }}</span>
-                  <span class="project-edit-folder-path" :title="workspacePath">{{ workspacePath }}</span>
+                  <span class="project-edit-folder-name">{{ pathName(folder) }}</span>
+                  <span class="project-edit-folder-path" :title="folder">{{ folder }}</span>
                 </div>
-                <span class="project-edit-primary"><Star :size="13" fill="currentColor" aria-hidden="true" />主要</span>
+                <span v-if="index === 0" class="project-edit-primary"><Star :size="13" fill="currentColor" aria-hidden="true" />主要</span>
+                <template v-else>
+                  <span class="project-edit-folder-location">{{ folderLocationLabel(folder) }}</span>
+                  <button type="button" class="project-edit-remove-folder" :title="'移除文件夹'"
+                    :aria-label="`移除文件夹：${pathName(folder)}`" :disabled="saving || addingFolder"
+                    @click="removeWorkspaceFolder(folder)">
+                    <X :size="15" aria-hidden="true" />
+                  </button>
+                </template>
               </div>
+              <button type="button" class="project-edit-add-folder" :disabled="saving || addingFolder || !canAddFolder"
+                :title="!canAddFolder && workspaceLocation === 'ssh' ? '远程项目暂不支持添加文件夹' : undefined"
+                @click="addWorkspaceFolder">
+                <LoaderCircle v-if="addingFolder" :size="15" class="spin" aria-hidden="true" />
+                <FolderPlus v-else :size="16" aria-hidden="true" />
+                {{ addingFolder ? '正在选择…' : '添加文件夹' }}
+              </button>
             </div>
             <p v-else class="project-edit-hint">暂无主工作区。</p>
             <button v-if="canOpenFolder" type="button" class="project-edit-open-folder" :disabled="saving || openingFolder"
@@ -197,7 +268,8 @@ watch([visible, () => props.project?.id, workspacePath], (_values, _previous, on
             <p v-if="folderError" class="project-edit-error" role="alert">{{ folderError }}</p>
           </section>
 
-          <ProjectContextUsage :key="project.path" :project-id="project.id" :model="model" />
+          <ProjectContextUsage :key="`${project.id}:${project.path}:${(project.workspaceFolders ?? []).join('|')}`"
+            :project-id="project.id" :model="model" />
         </div>
 
         <footer class="project-edit-footer">
@@ -304,13 +376,41 @@ watch([visible, () => props.project?.id, workspacePath], (_values, _previous, on
 .project-edit-workspace-count { display: grid; place-items: center; min-width: 21px; min-height: 21px; padding: 0 4px; background: var(--surface-active); }
 .project-edit-location { min-width: 0; max-width: 100%; padding: 5px 9px; background: var(--surface-hover); }
 
-.project-edit-workspace { padding: 4px; border-radius: calc(var(--radius-popover) + 4px); background: var(--surface-subtle); }
+.project-edit-workspace { display: grid; gap: 4px; padding: 4px; border-radius: calc(var(--radius-popover) + 4px); background: var(--surface-subtle); }
 .project-edit-workspace-card { display: flex; align-items: center; gap: 12px; padding: 9px 11px; border-radius: var(--radius-popover); background: var(--ui-inset); }
+.project-edit-workspace-card + .project-edit-workspace-card { border-top-left-radius: 0; border-top-right-radius: 0; border-top: 1px solid var(--ui-border-subtle, var(--border)); }
 .project-edit-folder { display: grid; flex: 1; gap: 2px; min-width: 0; }
 .project-edit-folder-name { font-weight: var(--font-weight-medium); }
 .project-edit-folder-path, .project-edit-folder-name { overflow-wrap: anywhere; }
 .project-edit-folder-path { color: var(--text-muted); font-size: var(--text-sm-plus); }
 .project-edit-primary { flex: none; }
+.project-edit-folder-location { flex: none; color: var(--text-muted); font-size: var(--text-sm-plus); }
+.project-edit-remove-folder {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-muted);
+}
+.project-edit-remove-folder:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+.project-edit-add-folder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 11px;
+  border-radius: var(--radius-popover);
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: start;
+}
+.project-edit-add-folder:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+.project-edit-add-folder:disabled { opacity: .6; }
 
 .project-edit-open-folder {
   display: inline-flex;

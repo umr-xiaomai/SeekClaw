@@ -16,12 +16,17 @@ internal sealed record ContextCompactionSource(IReadOnlyList<ChatMessage> Messag
 
 internal sealed record ContextRequestPreparation(
     LlmRequest Request, ContextRequestEstimate Estimate, bool CanSend, bool CheckpointSaved,
-    IReadOnlyList<ContextToolResultFold> AppliedFolds, IReadOnlyList<ContextToolResultFold> NewFolds, string? Detail);
+    IReadOnlyList<ContextToolResultFold> AppliedFolds, IReadOnlyList<ContextToolResultFold> NewFolds, string? Detail,
+    string? Failure = null);
 
 public sealed partial class Agent
 {
     private const string ContextTooLarge = "当前请求超过模型安全输入预算。请缩短输入、减少附件或切换到更大上下文的模型。";
-    private const int MaximumBatchesPerCompaction = 4;
+    private const int MaximumBatchesPerCompaction = 6;
+    private const int MinimumSummaryOutputTokens = 1_024;
+    private const int MaximumSummaryOutputTokens = 16_384;
+    private const int SummaryInputPerOutputToken = 16;
+    private const int MinimumSummaryBatchTokens = 16_384;
     private const int RecentFailedSummaryLimit = 256;
     private const string TargetGainFailureSuffix = ":target-gain";
     private static readonly object SummaryFailuresLock = new();
@@ -135,10 +140,13 @@ public sealed partial class Agent
             var minimumSummaryTokens = ContextRequestBudget.EstimateMessageSequence(foldedRequest, [minimumSummary]);
             shouldSummarize = possibleSavings > (checkpointIndex < 0 ? 1 : 0) && removableTokens > minimumSummaryTokens;
         }
+        string? summaryFailure = null;
         if (!remainingEstimate.ExceedsSafeBudget && shouldSummarize)
         {
-            var proposed = await SummarizeContextPrefixAsync(foldedRequest, session, workspace, turn, summarizable,
+            var outcome = await SummarizeContextPrefixAsync(foldedRequest, session, workspace, turn, summarizable,
                 checkpointIndex, localBaseline, manual, ct).ConfigureAwait(false);
+            summaryFailure = outcome.Failure;
+            var proposed = outcome.Checkpoint;
             if (proposed is not null)
             {
                 // Repaired results can be reordered or synthetic. Commit through the last original row covered.
@@ -161,11 +169,14 @@ public sealed partial class Agent
         string? detail = null;
         if (!canSend)
             detail = trigger == ContextCompactionTrigger.Overflow ? ContextInsufficientGain : ContextTooLarge;
+        else if (manual && !changed && summaryFailure is not null)
+            detail = summaryFailure;
         else if (manual && !changed && summarizable.IsEmpty)
             detail = "当前会话没有可压缩的历史。";
         else if (estimate.EstimatedInputTokens > estimate.TargetLine)
             detail = $"上下文占用 {estimate.EstimatedInputTokens:N0}/{estimate.SafeInputBudget:N0} tokens。保留了当前及近期轮次，未达到压缩目标。";
-        return new ContextRequestPreparation(bestRequest, estimate, canSend, checkpointSaved, folds.AppliedFolds, folds.NewFolds, detail);
+        return new ContextRequestPreparation(bestRequest, estimate, canSend, checkpointSaved, folds.AppliedFolds, folds.NewFolds, detail,
+            manual && !changed && summaryFailure is not null ? summaryFailure : null);
     }
 
     private static ContextTranscriptMessage[] BindCompactionSource(AgentSession session, LlmRequest request,
@@ -297,16 +308,18 @@ public sealed partial class Agent
     }
 
     private sealed record ProposedCheckpoint(string Summary, int RequestEnd, LlmRequest Request, ContextRequestEstimate Estimate);
+    private sealed record SummaryCompactionOutcome(ProposedCheckpoint? Checkpoint, string? Failure);
 
-    private async Task<ProposedCheckpoint?> SummarizeContextPrefixAsync(LlmRequest request, AgentSession session, WorkspaceInfo workspace,
-        ContextCompactionTurn turn, SummarizablePrefix prefix, int checkpointIndex, ContextRequestEstimate baseline,
-        bool manual, CancellationToken ct)
+    private async Task<SummaryCompactionOutcome> SummarizeContextPrefixAsync(LlmRequest request, AgentSession session,
+        WorkspaceInfo workspace, ContextCompactionTurn turn, SummarizablePrefix prefix, int checkpointIndex,
+        ContextRequestEstimate baseline, bool manual, CancellationToken ct)
     {
         var instruction = promptProvider.TryGet("builtin/summarize");
-        if (instruction is null) return null;
+        if (instruction is null) return new(null, "上下文压缩提示词缺失。");
         var capacity = ModelCapabilityResolver.ResolveCapacity(request.Provider, request.Model);
-        var maxOutput = Math.Min(capacity.MaxOutput, Math.Clamp((int)(baseline.TargetLine / 4), 32, 4_096));
-        if (maxOutput <= 0) return null;
+        var maxOutput = Math.Min(capacity.MaxOutput, Math.Clamp(capacity.ContextWindow / 16,
+            MinimumSummaryOutputTokens, MaximumSummaryOutputTokens));
+        if (maxOutput <= 0) return new(null, "当前模型没有可用的摘要输出预算。");
         var summaryRequest = new LlmRequest
         {
             Provider = request.Provider,
@@ -329,29 +342,52 @@ public sealed partial class Agent
         ProposedCheckpoint? best = null;
         var workingEstimate = ContextRequestBudget.Estimate(request);
         var minimumSavings = manual ? 1 : baseline.MinimumMeaningfulSavings;
+        var batchInputTarget = Math.Max(MinimumSummaryBatchTokens,
+            (long)maxOutput * SummaryInputPerOutputToken);
+        var attempts = 0;
+        var maximumAttempts = MaximumBatchesPerCompaction * 2;
+        var batch = 0;
+        var announced = false;
+        string? failure = null;
 
-        for (var batch = 0; batch < MaximumBatchesPerCompaction && start < prefix.End; batch++)
+        while (start < prefix.End && batch < MaximumBatchesPerCompaction && attempts < maximumAttempts)
         {
             ct.ThrowIfCancellationRequested();
-            // Manual compaction packs as many whole old rounds as the summary input budget allows.
-            // Target-driven compaction also reserves some space for the first checkpoint.
+            attempts++;
+            // Keep each summary request bounded so the generated checkpoint can fit without truncation.
             var newSummaryReserve = summary is null ? Math.Min(maxOutput, Math.Max(32, baseline.SafeInputBudget / 100)) : 0;
-            var coverageTarget = manual ? long.MaxValue : Math.Max(minimumSavings,
+            var requiredCoverage = manual ? long.MaxValue : Math.Max(minimumSavings,
                 workingEstimate.EstimatedInputTokens - workingEstimate.TargetLine + newSummaryReserve);
+            var coverageTarget = Math.Min(batchInputTarget, requiredCoverage);
             var (messages, end) = BuildHardBudgetedSummaryBatch(summaryRequest, source, start, prefix.End, summary,
                 suffix, coverageTarget, request);
-            if (end == start || SummarizableContentTokens(source, start, end) < minimumSavings) break;
+            if (end == start || SummarizableContentTokens(source, start, end) < minimumSavings)
+            {
+                failure = "没有可压缩的完整历史轮次。";
+                break;
+            }
             var input = summaryRequest with { Messages = messages };
             var failureKey = SummaryFailureKey(session, input);
             var eligiblePrefixKey = SummaryFailureKey(session, summaryRequest, source, start, prefix.End, summary);
-            lock (SummaryFailuresLock)
-                if (RecentSummaryFailures.Contains(failureKey) || RecentSummaryFailures.Contains(eligiblePrefixKey)
-                    || (!manual && (RecentSummaryFailures.Contains(failureKey + TargetGainFailureSuffix)
-                        || RecentSummaryFailures.Contains(eligiblePrefixKey + TargetGainFailureSuffix)))) break;
-            if (batch == 0)
+            if (!manual)
+            {
+                var skipped = false;
+                lock (SummaryFailuresLock)
+                    skipped = RecentSummaryFailures.Contains(failureKey)
+                        || RecentSummaryFailures.Contains(eligiblePrefixKey)
+                        || RecentSummaryFailures.Contains(failureKey + TargetGainFailureSuffix)
+                        || RecentSummaryFailures.Contains(eligiblePrefixKey + TargetGainFailureSuffix);
+                if (skipped)
+                {
+                    failure = "相同历史此前压缩失败，已跳过重复请求。";
+                    break;
+                }
+            }
+            if (!announced)
             {
                 if (turn.Step is { } step) PublishWorkflow(step, "compact", "压缩记忆");
                 events.Publish(new StatusEvent("Compacting context", $"{prefix.End - prefix.Start} earlier messages"));
+                announced = true;
             }
             LlmCompletion? completion;
             try
@@ -365,6 +401,7 @@ public sealed partial class Agent
             catch (LlmException ex) when (ex is LlmContextOverflowException || LlmApiErrors.IsContextOverflow(ex))
             {
                 RecordSummaryFailure(failureKey, eligiblePrefixKey);
+                failure = "上下文摘要请求超过模型的输入窗口。";
                 events.Publish(new WarningEvent("Context compaction summary exceeded the provider's input window."));
                 break;
             }
@@ -375,17 +412,34 @@ public sealed partial class Agent
             }
             catch (Exception ex)
             {
+                failure = "上下文压缩失败，请稍后重试。";
                 events.Publish(new WarningEvent($"Context compaction failed: {ex.Message}"));
                 break;
             }
             if (completion?.ErrorMessage is { } error)
             {
                 if (LlmApiErrors.IsContextMessage(error)) RecordSummaryFailure(failureKey, eligiblePrefixKey);
+                failure = "模型未能完成上下文压缩。";
                 break;
             }
-            if (IsOutputTruncated(completion?.FinishReason) || string.IsNullOrWhiteSpace(completion?.Text))
+            if (IsOutputTruncated(completion?.FinishReason))
+            {
+                if (batchInputTarget > MinimumSummaryBatchTokens && attempts < maximumAttempts)
+                {
+                    batchInputTarget = Math.Max(MinimumSummaryBatchTokens, batchInputTarget / 2);
+                    events.Publish(new WarningEvent(
+                        "Context compaction summary reached the output limit; retrying with a smaller batch."));
+                    continue;
+                }
+                RecordSummaryFailure(failureKey, eligiblePrefixKey);
+                failure = "模型生成的摘要达到输出上限。";
+                events.Publish(new WarningEvent("Context compaction summary reached the model output limit."));
+                break;
+            }
+            if (string.IsNullOrWhiteSpace(completion?.Text))
             {
                 RecordSummaryFailure(failureKey, eligiblePrefixKey);
+                failure = "模型返回了空摘要。";
                 break;
             }
             var text = completion.Text.Trim();
@@ -402,15 +456,17 @@ public sealed partial class Agent
                 // A positive gain below the automatic minimum can still be accepted by Manual.
                 var failureSuffix = textTokens <= maxOutput && contentGain > 0 && requestGain > 0 ? TargetGainFailureSuffix : "";
                 RecordSummaryFailure(failureKey + failureSuffix, eligiblePrefixKey + failureSuffix);
+                failure = "压缩没有显著减少上下文。";
                 break;
             }
             summary = nextSummary;
             start = end;
             workingEstimate = nextEstimate;
             best = new ProposedCheckpoint(text, end, candidate, workingEstimate);
+            batch++;
             if (!manual && workingEstimate.EstimatedInputTokens <= workingEstimate.TargetLine) break;
         }
-        return best;
+        return new(best, best is null ? failure : null);
     }
 
     private static long SummarizableContentTokens(IReadOnlyList<ChatMessage> messages, int start, int end)

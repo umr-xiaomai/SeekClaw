@@ -24,7 +24,7 @@ internal static class ProjectContextUsage
             Provider = model.Provider,
             Model = model.Model,
             Messages = [],
-            MaxTokens = model.Capacity.MaxOutput,
+            MaxTokens = ModelCapabilityResolver.ResolveRequestOutputLimit(model.Provider, model.Model),
         });
         using var prompts = new FilePromptProvider();
         prompts.SetWorkspaceRoot(workspace.PromptsDir);

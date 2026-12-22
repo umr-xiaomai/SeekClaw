@@ -1,5 +1,5 @@
 import type { ChatMessage, ConversationWidget, ToolActivity } from './types'
-import { isHiddenSystemUserMessage, isInternalUserMessage } from './internal-messages'
+import { isHiddenSystemUserMessage, isInternalUserMessage, isVerificationPromptUserMessage } from './internal-messages'
 import { widgetsAtTurnTails } from './conversation-widgets'
 
 /** Presentation metadata already produced by the conversation view. */
@@ -8,6 +8,8 @@ export interface ConversationProcessItem {
   widgets: ConversationWidget[]
   showFooter: boolean
   isIntermediate?: boolean
+  /** Assistant work requested by a hidden automatic-verification repair prompt. */
+  afterVerification?: boolean
 }
 
 export interface ConversationTurnProjection<T extends ConversationProcessItem = ConversationProcessItem> {
@@ -32,6 +34,8 @@ export function hasVisibleProcessMessage(item: ConversationProcessItem): boolean
 export interface ConversationProcessOptions {
   running?: boolean
   assistantId?: string
+  /** Original user message for a live turn, retained across steering messages. */
+  activeTurnStartId?: string
 }
 
 function hasFinalReply(item: ConversationProcessItem, running: boolean): boolean {
@@ -58,19 +62,35 @@ export function projectConversationTurns<T extends ConversationProcessItem>(
   items: readonly T[],
   options: ConversationProcessOptions = {}
 ): ConversationTurnProjection<T>[] {
-  const turns: Array<{ id: string; user: T | null; assistants: T[] }> = []
-  for (const item of items) {
-    if (isHiddenSystemUserMessage(item.message)) continue
+  const turns: Array<{ id: string; user: T | null; assistants: T[]; entries: T[] }> = []
+  let activeTurn: (typeof turns)[number] | undefined
+  let afterVerification = false
+  for (const rawItem of items) {
+    if (isHiddenSystemUserMessage(rawItem.message)) {
+      if (isVerificationPromptUserMessage(rawItem.message)) afterVerification = true
+      continue
+    }
+    const item = rawItem.message.role === 'assistant' && afterVerification && !rawItem.afterVerification
+      ? { ...rawItem, afterVerification: true } as T
+      : rawItem
     if (item.message.role === 'user') {
-      turns.push({ id: `turn:${item.message.id}`, user: item, assistants: [] })
+      afterVerification = false
+      if (options.running && activeTurn) {
+        activeTurn.entries.push(item)
+        continue
+      }
+      const turn = { id: `turn:${item.message.id}`, user: item, assistants: [], entries: [] as T[] }
+      turns.push(turn)
+      if (options.running && item.message.id === options.activeTurnStartId) activeTurn = turn
       continue
     }
     let turn = turns.at(-1)
     if (!turn) {
-      turn = { id: `turn:${item.message.id}`, user: null, assistants: [] }
+      turn = { id: `turn:${item.message.id}`, user: null, assistants: [], entries: [] }
       turns.push(turn)
     }
     turn.assistants.push(item)
+    turn.entries.push(item)
   }
 
   return turns.map((turn, index) => {
@@ -80,12 +100,24 @@ export function projectConversationTurns<T extends ConversationProcessItem>(
       || turn.assistants.length === 0
       || turn.assistants.some((item) => item.message.id === options.assistantId))
     const tail = turn.assistants.at(-1)
-    const candidate = running ? tail : turn.assistants.findLast(item => !isEmptyAssistant(item))
-    const reply = candidate && hasFinalReply(candidate, running) ? candidate : null
+    const followUps = turn.assistants.filter(item => item.afterVerification)
+    const preVerificationReply = !running
+      ? turn.assistants.findLast(item => !item.afterVerification && hasFinalReply(item, false))
+      : null
+    const followUpEditedFiles = followUps.some(item => (item.message.tools ?? []).some(isFileEditingTool))
+    let candidate = running ? tail : turn.assistants.findLast(item => !isEmptyAssistant(item))
+    let reply = candidate && hasFinalReply(candidate, running) ? candidate : null
+    // Verification repair that only investigated the failure must not push the
+    // user's substantive answer into the collapsed work history.
+    if (preVerificationReply && followUps.length > 0 && !followUpEditedFiles) {
+      candidate = preVerificationReply
+      reply = preVerificationReply
+    }
     const resultWidgets = tail?.widgets.length ? tail.widgets : reply?.widgets ?? []
-    const process = turn.assistants.flatMap(item => {
-      if (item === reply) return []
-      return [item === tail && item.widgets.length ? { ...item, widgets: [] } : item]
+    const process = turn.entries.flatMap(item => {
+      if (item.message.role === 'assistant' && item === reply) return []
+      return [item.message.role === 'assistant' && item === tail && item.widgets.length
+        ? { ...item, widgets: [] } : item]
     })
     return {
       id: turn.id,
@@ -97,6 +129,11 @@ export function projectConversationTurns<T extends ConversationProcessItem>(
       resultWidgets
     }
   })
+}
+
+const FILE_EDIT_TOOLS = new Set(['edit_file', 'write_file', 'apply_patch', 'notebook_edit'])
+function isFileEditingTool(tool: ToolActivity): boolean {
+  return tool.state !== 'error' && (FILE_EDIT_TOOLS.has(tool.name.toLowerCase()) || Boolean(tool.diff))
 }
 
 export interface ConversationProcessSummary {
@@ -143,6 +180,16 @@ export function projectConversationItems(
   options: { running?: boolean; activeTurnStartId?: string } = {}
 ): ConversationProcessItem[] {
   const messages = rawMessages.filter((message) => !isHiddenSystemUserMessage(message))
+  const afterVerificationIds = new Set<string>()
+  let afterVerification = false
+  for (const message of rawMessages) {
+    if (isHiddenSystemUserMessage(message)) {
+      if (isVerificationPromptUserMessage(message)) afterVerification = true
+      continue
+    }
+    if (message.role === 'user') afterVerification = false
+    else if (message.role === 'assistant' && afterVerification) afterVerificationIds.add(message.id)
+  }
   const isRunning = options.running === true
   const lastUserIndex = messages.findLastIndex((m) => m.role === 'user' && !isInternalUserMessage(m))
   const turnWidgets = widgetsAtTurnTails(messages, {
@@ -171,7 +218,8 @@ export function projectConversationItems(
         showFooter = !hasLaterAssistant
       }
     }
-    return { message, showFooter, isIntermediate, widgets: turnWidgets.get(message.id) ?? [] }
+    return { message, showFooter, isIntermediate, widgets: turnWidgets.get(message.id) ?? [],
+      ...(afterVerificationIds.has(message.id) ? { afterVerification: true } : {}) }
   })
 }
 
@@ -187,12 +235,13 @@ export interface ConversationProjection {
  */
 export function buildConversationProjection(
   messages: readonly ChatMessage[],
-  options: { running?: boolean; assistantId?: string; activeTurnStartId?: string } = {}
+  options: ConversationProcessOptions = {}
 ): ConversationProjection {
   const items = projectConversationItems(messages, options)
   const turns = projectConversationTurns(items, {
     running: options.running,
-    assistantId: options.assistantId
+    assistantId: options.assistantId,
+    activeTurnStartId: options.activeTurnStartId
   })
   return {
     items,

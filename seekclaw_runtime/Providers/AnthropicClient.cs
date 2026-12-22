@@ -25,7 +25,7 @@ public sealed class AnthropicClient(ILlmHttpFactory httpFactory) : ILlmClient
 
         using var message = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            Content = new StringContent(BuildBody(request).ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = LlmJsonBody.Content(BuildBody(request)),
         };
         ApplyHeaders(message, request);
         if (request.SingleSend) message.Headers.ConnectionClose = true;

@@ -124,6 +124,7 @@ internal sealed partial class DaemonAdminApi(
     public string GetAdvancedConfig() => new JsonObject
     {
         ["networkEnabled"] = runtime.ConfigStore.Config.Agent.NetworkEnabled,
+        ["worktreesEnabled"] = runtime.ConfigStore.Config.Agent.EnableWorktrees,
         ["crossSessionMemoryEnabled"] = runtime.ConfigStore.Config.Agent.EnableCrossSessionMemory,
         ["failoverEnabled"] = runtime.ConfigStore.Config.Routing.FailoverEnabled,
         ["deepSeekOptimizationEnabled"] = runtime.ConfigStore.Config.Routing.DeepSeekOptimizationEnabled,
@@ -221,6 +222,11 @@ internal sealed partial class DaemonAdminApi(
         if (parameters["networkEnabled"] is JsonValue netVal && netVal.TryGetValue<bool>(out var netEnabled))
         {
             runtime.ConfigStore.Config.Agent.NetworkEnabled = netEnabled;
+        }
+
+        if (parameters["worktreesEnabled"] is JsonValue worktreesVal && worktreesVal.TryGetValue<bool>(out var worktreesEnabled))
+        {
+            runtime.ConfigStore.Config.Agent.EnableWorktrees = worktreesEnabled;
         }
 
         if (parameters["crossSessionMemoryEnabled"] is JsonValue memoryVal && memoryVal.TryGetValue<bool>(out var memoryEnabled))
@@ -1000,6 +1006,8 @@ internal sealed partial class DaemonAdminApi(
                 ["id"] = project.Id,
                 ["path"] = project.Path,
                 ["name"] = project.Name,
+                ["workspaceFolders"] = new JsonArray(project.AllWorkspaceFolders().Skip(1)
+                    .Select(folder => (JsonNode)JsonValue.Create(folder)!).ToArray()),
                 ["createdAt"] = project.CreatedAt,
                 ["updatedAt"] = project.UpdatedAt,
             });
@@ -1044,13 +1052,33 @@ internal sealed partial class DaemonAdminApi(
         if (SeekClawPaths.IsForbiddenProjectPath(path))
             throw new DaemonRequestException(
                 "The user profile or the SeekClaw state directory cannot be registered as a project.");
+        List<string>? workspaceFolders = null;
+        if (parameters.ContainsKey("workspaceFolders"))
+        {
+            workspaceFolders = [];
+            if (parameters["workspaceFolders"] is not JsonArray folderArray)
+                throw new DaemonRequestException("params.workspaceFolders must be an array of directory paths.");
+            foreach (var node in folderArray)
+            {
+                if (node is not JsonValue value || !value.TryGetValue<string>(out var folder) || string.IsNullOrWhiteSpace(folder))
+                    throw new DaemonRequestException("params.workspaceFolders must contain non-empty directory paths.");
+                if (SeekClawPaths.IsForbiddenProjectPath(folder))
+                    throw new DaemonRequestException(
+                        "The user profile or the SeekClaw state directory cannot be registered as a project folder.");
+                if (SshPath.TryParse(folder, out _, out _) || SshPath.TryParse(path, out _, out _))
+                    throw new DaemonRequestException("Additional workspace folders are currently supported for local projects only.");
+                workspaceFolders.Add(folder.Trim());
+            }
+        }
         var project = runtime.Projects.Upsert(
-            OptionalString(parameters, "id"), path, OptionalString(parameters, "name"));
+            OptionalString(parameters, "id"), path, OptionalString(parameters, "name"), workspaceFolders);
         return new JsonObject
         {
             ["id"] = project.Id,
             ["path"] = project.Path,
             ["name"] = project.Name,
+            ["workspaceFolders"] = new JsonArray(project.AllWorkspaceFolders().Skip(1)
+                .Select(folder => (JsonNode)JsonValue.Create(folder)!).ToArray()),
             ["createdAt"] = project.CreatedAt,
             ["updatedAt"] = project.UpdatedAt,
         }.ToJsonString();
@@ -1476,10 +1504,13 @@ internal sealed partial class DaemonAdminApi(
         EnsureTaskIdle(id);
     }
 
+    private bool HasActiveTaskProcesses(string id) =>
+        runtime.Commands.List(id).OfType<JsonObject>().Any(x => x["status"]?.GetValue<string>() == "running")
+        || runtime.SubAgentTasks.List(id).OfType<JsonObject>().Any(x => x["status"]?.GetValue<string>() == "running");
+
     private void EnsureTaskIdle(string id)
     {
-        if (runtime.Commands.List(id).OfType<JsonObject>().Any(x => x["status"]?.GetValue<string>() == "running")
-            || runtime.SubAgentTasks.List(id).OfType<JsonObject>().Any(x => x["status"]?.GetValue<string>() == "running"))
+        if (HasActiveTaskProcesses(id))
             throw new DaemonRequestException("Stop active command sessions and sub-agents before deleting the conversation.");
     }
 
@@ -1921,7 +1952,9 @@ internal sealed partial class DaemonAdminApi(
     {
         if (parameters["global"]?.GetValue<bool?>() == true) return globalWorkspace;
         var requested = OptionalString(parameters, "workspace");
-        return requested is null ? runtime.Workspace : ResolveSessionWorkspacePath(requested, allowMissingDirectory);
+        return requested is null
+            ? (runtime.Workspace.IsGlobal ? runtime.Workspace : runtime.AttachProjectWorkspaceFolders(runtime.Workspace))
+            : ResolveSessionWorkspacePath(requested, allowMissingDirectory);
     }
 
     private WorkspaceInfo ResolveSessionWorkspacePath(string requested, bool allowMissingDirectory)
@@ -1942,7 +1975,7 @@ internal sealed partial class DaemonAdminApi(
         {
             throw new DaemonRequestException($"Invalid workspace path: {ex.Message}");
         }
-        if (Directory.Exists(fullPath)) return runtime.Workspaces.Detect(fullPath);
+        if (Directory.Exists(fullPath)) return runtime.AttachProjectWorkspaceFolders(runtime.Workspaces.Detect(fullPath), fullPath);
         if (allowMissingDirectory)
             return new WorkspaceInfo { Root = fullPath, ProjectKinds = [] };
         throw new DaemonRequestException($"Workspace directory not found: {fullPath}");

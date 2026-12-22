@@ -34,6 +34,14 @@ public sealed partial class Agent
         var result = await verifier.VerifyAsync(workspace, ct).ConfigureAwait(false);
         events.Publish(new VerificationCompletedEvent(result.Success, Firstline(result.Output), attempt));
         if (result.Success) return default;
+        if (string.IsNullOrWhiteSpace(result.Output))
+        {
+            // A build command that exits nonzero without diagnostic output is not
+            // actionable for auto-repair; continuing would replace the user's answer
+            // with a verification follow-up that cannot explain what went wrong.
+            events.Publish(new WarningEvent("构建验证未通过且没有诊断输出，已跳过自动修复。"));
+            return default;
+        }
 
         var failureSignature = $"{result.Command}\n\0{result.Output}";
         var template = promptProvider.TryGet("builtin/repair");

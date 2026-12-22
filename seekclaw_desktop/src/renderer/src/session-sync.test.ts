@@ -2,8 +2,11 @@ import { ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   applySessionMode, invalidateThreadHistory, loadMessageHistoryImages, loadOlderThreadHistory, loadThreadHistoryDiffs,
-  readAllThreadHistory, refreshGlobalSessions, refreshProjectSessions, syncThreadSession
+  moveThreadWorkspace, readAllThreadHistory, refreshGlobalSessions, refreshProjectSessions, syncThreadSession
 } from './session-sync'
+import { getTaskDraft, saveTaskDraft, clearTaskDraft } from './composer-drafts'
+import { inputKey } from './local-inputs'
+import { sessionScope } from './app-helpers'
 import { loadTurnDiff } from './conversation-diffs'
 import { extractConversationTurns, groupConversationTimeline } from './components/conversation-turns'
 import { readHistoryTool } from './history-details'
@@ -272,6 +275,54 @@ describe('paged transcript synchronization', () => {
 })
 
 describe('sidebar session synchronization', () => {
+  it('moves the draft and disregards a stale list and stale history from the previous workspace', async () => {
+    const oldList = Promise.withResolvers<{ data: string }>()
+    const oldHistory = Promise.withResolvers<{ data: string }>()
+    const request = vi.fn().mockReturnValueOnce(oldList.promise).mockReturnValueOnce(oldHistory.promise)
+      .mockResolvedValueOnce({ data: 'moving' }).mockResolvedValueOnce({ data: '[]' })
+    vi.stubGlobal('window', { seekclaw: { daemon: { request } } })
+    const threads = ref<ThreadItem[]>([{ id: 'live', sessionId: 'moving', title: 'Before', updatedAt: 1, messages: [] }])
+    const context = { threads, daemonState: ref({ connected: true, endpoint: 'test' }) }
+    const thread = threads.value[0]!
+    const project = { id: 'project', path: 'E:/repo', name: 'Repo' }
+    const originalKey = inputKey(thread)
+    saveTaskDraft(originalKey, 'unfinished draft', [], [])
+    const listing = refreshGlobalSessions(context)
+    const history = syncThreadSession(thread, { global: true })
+    await moveThreadWorkspace(context, thread, undefined, project)
+    expect(request).toHaveBeenCalledWith('session.move', { id: 'moving', global: true, targetProjectId: 'project' })
+    oldList.resolve({ data: JSON.stringify([saved('moving')]) })
+    oldHistory.resolve({ data: JSON.stringify({ ...saved('moving'), messages: [], executionWorkspace: 'old' }) })
+    await listing
+    expect(await history).toBe(false)
+    expect(threads.value).toHaveLength(1)
+    expect(thread.executionWorkspace).toBe(project.path)
+    expect(sessionScope(thread, project)).toEqual({ workspace: project.path })
+    expect(getTaskDraft(originalKey)).toBeUndefined()
+    expect(getTaskDraft(inputKey(thread))?.value).toBe('unfinished draft')
+    clearTaskDraft(inputKey(thread))
+  })
+
+  it('keeps failed and busy moves in their source and unbinds only on success', async () => {
+    const request = vi.fn().mockRejectedValueOnce(new Error('busy')).mockResolvedValue({ data: 'moving' })
+    vi.stubGlobal('window', { seekclaw: { daemon: { request } } })
+    const project = { id: 'p', name: 'P', path: 'E:/repo' }
+    const threads = ref<ThreadItem[]>([{ id: 'live', sessionId: 'moving', title: '', updatedAt: 1,
+      projectId: 'p', executionWorkspace: project.path, running: true, messages: [] }])
+    const context = { threads, daemonState: ref({ connected: true, endpoint: 'test' }) }
+    const thread = threads.value[0]!
+    expect(() => moveThreadWorkspace(context, thread, project)).toThrow()
+    expect(request).not.toHaveBeenCalled()
+    thread.running = false
+    await expect(moveThreadWorkspace(context, thread, project)).rejects.toThrow('busy')
+    expect(thread.projectId).toBe('p')
+    expect(thread.executionWorkspace).toBe(project.path)
+    await moveThreadWorkspace(context, thread, project)
+    expect(request).toHaveBeenLastCalledWith('session.move', { id: 'moving', workspace: project.path, targetGlobal: true })
+    expect(thread.executionWorkspace).toBeUndefined()
+    expect(sessionScope(thread)).toEqual({ global: true })
+  })
+
   it('refreshes remote modes without applying an earlier list over a local change', async () => {
     const list = (approvalMode: string) => ({ data: JSON.stringify([{ ...saved('first'), approvalMode }]) })
     const delayed = Promise.withResolvers<ReturnType<typeof list>>()

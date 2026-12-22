@@ -113,6 +113,37 @@ public sealed class PromptTests : IDisposable
     }
 
     [Fact]
+    public void PromptVariables_Build_IncludesAdditionalWorkspaceFolders()
+    {
+        var workspace = new SeekClaw.Runtime.Workspaces.WorkspaceInfo
+        {
+            Root = "E:\\Project\\Main",
+            ProjectKinds = ["dotnet"],
+            WorkspaceFolders = ["D:\\Shared\\Lib", "E:\\Project\\Main"],
+        };
+
+        var withFolders = PromptVariables.Build(workspace, null);
+        Assert.Equal("D:\\Shared\\Lib", withFolders["workspace_folders"]);
+
+        var single = PromptVariables.Build(new SeekClaw.Runtime.Workspaces.WorkspaceInfo
+        {
+            Root = "E:\\Project\\Main", ProjectKinds = ["dotnet"],
+        }, null);
+        Assert.Equal("", single["workspace_folders"]);
+    }
+
+    [Fact]
+    public void PromptVariables_GlobalCwd_UsesStableDesktopWorkingDirectory()
+    {
+        var stateRoot = Path.Combine(_root, "global-state");
+        var workspace = new SeekClaw.Runtime.Workspaces.WorkspaceManager().CreateGlobal(stateRoot);
+        var variables = PromptVariables.Build(workspace, null);
+
+        Assert.Equal("global", variables["scope"]);
+        Assert.Equal(Path.Combine(Path.GetFullPath(stateRoot), "desktop"), variables["cwd"]);
+    }
+
+    [Fact]
     public void PromptVariables_Build_IncludesRuntimePermissionContext()
     {
         var variables = PromptVariables.Build(
