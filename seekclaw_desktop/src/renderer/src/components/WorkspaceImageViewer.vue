@@ -19,12 +19,19 @@ const fitZoom = computed(() => Math.min(
   Math.max(1, viewportSize.value.height - 2 * padding) / imageSize.value.height
 ))
 const scale = computed(() => loaded.value ? (fit.value ? fitZoom.value : zoom.value) : 1)
+const renderedWidth = computed(() => loaded.value ? Math.max(1, Math.floor(imageSize.value.width * scale.value)) : 0)
+const renderedHeight = computed(() => loaded.value ? Math.max(1, Math.floor(imageSize.value.height * scale.value)) : 0)
 const imageStyle = computed(() => loaded.value ? {
-  width: `${Math.max(1, Math.floor(imageSize.value.width * scale.value))}px`,
-  height: `${Math.max(1, Math.floor(imageSize.value.height * scale.value))}px`
+  width: `${renderedWidth.value}px`,
+  height: `${renderedHeight.value}px`
 } : undefined)
+const canPan = computed(() => loaded.value &&
+  (renderedWidth.value + 2 * padding > viewportSize.value.width + 1 ||
+    renderedHeight.value + 2 * padding > viewportSize.value.height + 1))
+const dragging = ref(false)
 let observer: ResizeObserver | undefined
 let anchorFrame = 0
+let pan: { pointerId: number; x: number; y: number } | null = null
 let pendingAnchor: {
   clientX: number
   clientY: number
@@ -67,6 +74,34 @@ function restorePendingAnchor(): void {
   host.scrollTop += after.top + anchor.ratioY * after.height - anchor.clientY
 }
 
+function startPan(event: PointerEvent): void {
+  const host = viewport.value
+  if (!host || !canPan.value || pan || event.button !== 0) return
+  event.preventDefault()
+  host.focus({ preventScroll: true })
+  host.setPointerCapture(event.pointerId)
+  pan = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+  dragging.value = true
+}
+
+function movePan(event: PointerEvent): void {
+  const host = viewport.value
+  if (!host || !pan || pan.pointerId !== event.pointerId) return
+  host.scrollLeft -= event.clientX - pan.x
+  host.scrollTop -= event.clientY - pan.y
+  pan.x = event.clientX
+  pan.y = event.clientY
+}
+
+function endPan(event: PointerEvent): void {
+  if (!pan || pan.pointerId !== event.pointerId) return
+  if (viewport.value?.hasPointerCapture(event.pointerId)) {
+    viewport.value.releasePointerCapture(event.pointerId)
+  }
+  pan = null
+  dragging.value = false
+}
+
 function onWheel(event: WheelEvent): void {
   const host = viewport.value
   if (!loaded.value || !host || event.deltaY === 0) return
@@ -93,6 +128,8 @@ watch(() => props.src, () => {
   if (anchorFrame) cancelAnimationFrame(anchorFrame)
   anchorFrame = 0
   pendingAnchor = null
+  pan = null
+  dragging.value = false
   imageSize.value = { width: 0, height: 0 }
   fit.value = true
   failed.value = false
@@ -107,6 +144,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (anchorFrame) cancelAnimationFrame(anchorFrame)
+  pan = null
+  dragging.value = false
   observer?.disconnect()
 })
 </script>
@@ -133,7 +172,9 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <div ref="viewport" class="workspace-image-viewport" role="region" :aria-label="name" tabindex="0" @wheel="onWheel">
+    <div ref="viewport" class="workspace-image-viewport" :class="{ 'is-pannable': canPan, 'is-dragging': dragging }"
+      role="region" :aria-label="name" tabindex="0" @wheel="onWheel" @pointerdown="startPan"
+      @pointermove="movePan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan">
       <div class="workspace-image-stage">
         <div v-if="failed" class="workspace-image-error" role="status">
           <ImageOff :size="20" aria-hidden="true" />无法显示图片
@@ -188,6 +229,9 @@ onBeforeUnmount(() => {
   overflow: auto;
   overscroll-behavior: contain;
 }
+.workspace-image-viewport.is-pannable { cursor: grab; }
+.workspace-image-viewport.is-dragging { cursor: grabbing; user-select: none; }
+.workspace-image-viewport.is-dragging * { cursor: grabbing; }
 .workspace-image-viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .workspace-image-stage {
   display: grid;

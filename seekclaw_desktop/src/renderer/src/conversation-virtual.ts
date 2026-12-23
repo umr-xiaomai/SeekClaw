@@ -28,6 +28,24 @@ function validHeight(height: number | undefined, fallback: number): number {
   return height !== undefined && Number.isFinite(height) && height > 0 ? height : fallback
 }
 
+export interface ConversationItemOffsetOptions<T> extends ConversationHeights<T> {
+  index: number
+  /** Distance from the scrolling area's start to the first turn, including padding. */
+  contentOffsetTop?: number
+}
+
+/** Top of a complete turn in the same coordinate space as scrollTop. */
+export function conversationItemOffset<T>(options: ConversationItemOffsetOptions<T>): number {
+  const estimate = validHeight(options.estimatedHeight, 120)
+  const requested = Number.isFinite(options.index) ? Math.floor(options.index) : 0
+  const end = Math.min(Math.max(0, requested), options.items.length)
+  let top = Number.isFinite(options.contentOffsetTop) ? options.contentOffsetTop! : 0
+  for (let index = 0; index < end; index++) {
+    top += validHeight(options.getHeight(options.items[index]!, index), estimate)
+  }
+  return top
+}
+
 /** Window the same complete turn units that the view measures. */
 export function computeConversationVirtualWindow<T>(
   options: ConversationVirtualOptions<T>

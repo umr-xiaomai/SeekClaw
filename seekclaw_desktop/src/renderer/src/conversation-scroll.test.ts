@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { approachingHistoryStart, createConversationScroller, historyStartInput } from './conversation-scroll'
+import {
+  approachingHistoryStart,
+  createConversationScroller,
+  HISTORY_LOAD_THRESHOLD,
+  historyStartInput,
+  restoreHistoryScrollTop
+} from './conversation-scroll'
 
 function setup() {
   let follow = true
@@ -31,7 +37,7 @@ describe('older history loading', () => {
     expect(approachingHistoryStart(48, 0)).toBe(false)
   })
 
-  it('accepts upward input even when the current page does not scroll', () => {
+  it('accepts upward input near the start even when the current page does not scroll', () => {
     const load = vi.fn()
     const input = historyStartInput(load)
     const area = { scrollTop: 0 }
@@ -48,7 +54,16 @@ describe('older history loading', () => {
     expect(load).toHaveBeenCalledTimes(3)
     area.scrollTop = 80
     wheel(-12)
-    expect(load).toHaveBeenCalledTimes(3)
+    expect(load).toHaveBeenCalledTimes(4)
+    area.scrollTop = HISTORY_LOAD_THRESHOLD + 1
+    wheel(-12)
+    expect(load).toHaveBeenCalledTimes(4)
+  })
+
+  it('restores distance from the end without allowing a negative scroll offset', () => {
+    expect(restoreHistoryScrollTop(5000, 800)).toBe(4200)
+    expect(restoreHistoryScrollTop(500, 800)).toBe(0)
+    expect(restoreHistoryScrollTop(Number.NaN, 800)).toBe(0)
   })
 })
 

@@ -9,8 +9,13 @@ namespace SeekClaw.Runtime.Daemon;
 
 public sealed partial class DaemonServer
 {
+    private const int FinishedTurnRetention = 1024;
     private readonly record struct TurnKey(string Scope, string SessionId, string ClientTurnId);
     private readonly ConcurrentDictionary<TurnKey, TrackedTurn> _trackedTurns = new();
+    private readonly ConcurrentDictionary<Guid, TrackedTurn> _liveTrackedTurns = new();
+    private readonly Lock _trackedTurnGate = new();
+    private readonly Dictionary<Guid, FinishedTrackedTurn> _finishedTrackedTurns = new();
+    private readonly Queue<Guid> _finishedTrackedOrder = new();
 
     // Persist only the receipt. Live output stays bounded in memory and is replaced
     // by the canonical session history when the turn finishes.
@@ -27,12 +32,16 @@ public sealed partial class DaemonServer
         public TurnKey Key { get; } = key;
         public ActiveTurn Turn { get; } = turn;
         public bool Background { get; } = background;
+        public Guid ExecutionId => Turn.Identity.ExecutionId;
+        public string ExecutionIdText => Turn.Identity.ExecutionIdText;
+        public bool IsActive => Turn.Identity.IsActive;
         public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public void Observe(RuntimeEvent evt)
         {
             lock (_gate)
             {
+                if (_status != "running") return;
                 switch (evt)
                 {
                     case AssistantTextDeltaEvent delta:
@@ -62,13 +71,23 @@ public sealed partial class DaemonServer
             }
         }
 
-        public bool Finish(string status)
+        public bool TryBeginFinalizing(string status)
         {
             lock (_gate)
             {
                 if (_status != "running") return false;
+                if (!Turn.Identity.TryBeginFinalizing()) return false;
                 _status = status;
                 return true;
+            }
+        }
+
+        public FinishedTrackedTurn CaptureFinished()
+        {
+            lock (_gate)
+            {
+                return new FinishedTrackedTurn(
+                    Key, ExecutionId, _status, _revision, Background, Turn.Session.PendingTurnReceipt is null);
             }
         }
 
@@ -76,7 +95,13 @@ public sealed partial class DaemonServer
         {
             lock (_gate)
             {
-                var result = new JsonObject { ["status"] = _status, ["revision"] = _revision, ["background"] = Background };
+                var result = new JsonObject
+                {
+                    ["status"] = _status,
+                    ["revision"] = _revision,
+                    ["background"] = Background,
+                    ["executionId"] = ExecutionIdText,
+                };
                 if (_status != "running") result["inputStored"] = Turn.Session.PendingTurnReceipt is null;
                 if (_status != "running" || knownRevision == _revision) return result;
                 result["text"] = _text.ToString();
@@ -91,12 +116,39 @@ public sealed partial class DaemonServer
         }
     }
 
+    private sealed record FinishedTrackedTurn(
+        TurnKey Key, Guid ExecutionId, string Status, long Revision, bool Background, bool InputStored)
+    {
+        public JsonObject ToJson() => new()
+        {
+            ["status"] = Status,
+            ["revision"] = Revision,
+            ["background"] = Background,
+            ["executionId"] = ExecutionId.ToString("D"),
+            ["inputStored"] = InputStored,
+        };
+    }
+
+    private static bool TryRemoveOwned<TKey, TValue>(
+        ConcurrentDictionary<TKey, TValue> items, TKey key, TValue expected)
+        where TKey : notnull =>
+        ((ICollection<KeyValuePair<TKey, TValue>>)items).Remove(new(key, expected));
+
     private static string ReadClientTurnId(JsonObject parameters)
     {
         var raw = TryGetString(parameters, "clientTurnId");
         if (!Guid.TryParseExact(raw, "D", out var id) || id == Guid.Empty)
             throw new DaemonRequestException("A valid clientTurnId is required.");
         return id.ToString("D");
+    }
+
+    private static Guid? ReadExecutionId(JsonObject parameters)
+    {
+        if (!parameters.ContainsKey("executionId")) return null;
+        var raw = TryGetString(parameters, "executionId");
+        if (!Guid.TryParseExact(raw, "D", out var id) || id == Guid.Empty)
+            throw new DaemonRequestException("A valid executionId is required.");
+        return id;
     }
 
     private TurnKey ResolveTurnKey(JsonObject parameters)
@@ -120,50 +172,117 @@ public sealed partial class DaemonServer
     {
         var key = new TurnKey(turn.Session.Scope, turn.Session.Header.Id, clientTurnId);
         var tracked = new TrackedTurn(key, turn, background);
-        if (!_trackedTurns.TryAdd(key, tracked)) throw new DaemonRequestException("This turn is already running.");
-        try
+        lock (_trackedTurnGate)
         {
-            using var connection = _runtime.Database.OpenConnection();
-            using var command = ReceiptCommand(connection, key, """
-                INSERT INTO turn_receipts (scope, session_id, client_turn_id, status)
-                VALUES ($scope, $session, $turn, 'running')
-                ON CONFLICT DO NOTHING
-                """);
-            if (command.ExecuteNonQuery() != 1)
-                throw new DaemonRequestException("This turn was already accepted. Check agent.turnStatus.");
-            turn.Tracking = tracked;
-            turn.Session.PendingTurnReceipt = key.ClientTurnId;
-        }
-        catch
-        {
-            _trackedTurns.TryRemove(key, out _);
-            tracked.Stopped.TrySetResult();
-            throw;
+            TrackedTurn? previous = null;
+            if (_trackedTurns.TryGetValue(key, out var existing))
+            {
+                if (existing.IsActive) throw new DaemonRequestException("This turn is already running.");
+                previous = existing;
+            }
+            if (!turn.Identity.TryBind(clientTurnId))
+                throw new DaemonRequestException("This turn could not bind its clientTurnId.");
+            _trackedTurns[key] = tracked;
+            try
+            {
+                using var connection = _runtime.Database.OpenConnection();
+                using var command = ReceiptCommand(connection, key, """
+                    INSERT INTO turn_receipts (scope, session_id, client_turn_id, status, input_stored)
+                    VALUES ($scope, $session, $turn, 'running', 0)
+                    ON CONFLICT(scope, session_id, client_turn_id) DO UPDATE SET
+                        status = 'running',
+                        input_stored = 0
+                    """);
+                command.ExecuteNonQuery();
+                _liveTrackedTurns[tracked.ExecutionId] = tracked;
+                turn.Tracking = tracked;
+                turn.Session.PendingTurnReceipt = key.ClientTurnId;
+            }
+            catch
+            {
+                if (previous is not null) _trackedTurns[key] = previous;
+                else _trackedTurns.TryRemove(key, out _);
+                tracked.Stopped.TrySetResult();
+                throw;
+            }
         }
     }
 
-    private void FinishTrackedTurn(TrackedTurn tracked, string status)
+    private bool FinishTrackedTurn(TrackedTurn tracked, string status)
     {
-        if (!tracked.Finish(status)) return;
-        try
+        lock (_trackedTurnGate)
         {
-            using var connection = _runtime.Database.OpenConnection();
-            using var command = ReceiptCommand(connection, tracked.Key, """
-                UPDATE turn_receipts SET status = $status
-                WHERE scope = $scope AND session_id = $session AND client_turn_id = $turn
-                """);
-            command.Parameters.AddWithValue("$status", status);
-            command.ExecuteNonQuery();
+            if (!_trackedTurns.TryGetValue(tracked.Key, out var current) || !ReferenceEquals(current, tracked))
+                return false;
+            if (!tracked.TryBeginFinalizing(status)) return false;
+            RememberFinishedTurnLocked(tracked.CaptureFinished());
+            try
+            {
+                using var connection = _runtime.Database.OpenConnection();
+                using var command = ReceiptCommand(connection, tracked.Key, """
+                    UPDATE turn_receipts SET status = $status
+                    WHERE scope = $scope AND session_id = $session AND client_turn_id = $turn
+                    """);
+                command.Parameters.AddWithValue("$status", status);
+                command.ExecuteNonQuery();
+            }
+            catch (SqliteException ex)
+            {
+                Console.Error.WriteLine($"Could not finish turn receipt: {ex.SqliteErrorCode}.");
+            }
+            return true;
         }
-        catch (SqliteException ex)
+    }
+
+    private void ReleaseTrackedTurn(TrackedTurn tracked)
+    {
+        lock (_trackedTurnGate)
         {
-            Console.Error.WriteLine($"Could not finish turn receipt: {ex.SqliteErrorCode}.");
+            if (_trackedTurns.TryGetValue(tracked.Key, out var current) && ReferenceEquals(current, tracked))
+                _trackedTurns.TryRemove(tracked.Key, out _);
+            _liveTrackedTurns.TryRemove(tracked.ExecutionId, out _);
+            tracked.Turn.Identity.TryComplete();
+        }
+        tracked.Stopped.TrySetResult();
+    }
+
+    private void RememberFinishedTurnLocked(FinishedTrackedTurn finished)
+    {
+        if (_finishedTrackedTurns.ContainsKey(finished.ExecutionId)) return;
+        _finishedTrackedTurns[finished.ExecutionId] = finished;
+        _finishedTrackedOrder.Enqueue(finished.ExecutionId);
+        while (_finishedTrackedTurns.Count > FinishedTurnRetention
+               && _finishedTrackedOrder.TryDequeue(out var expired))
+        {
+            _finishedTrackedTurns.Remove(expired);
+        }
+    }
+
+    private TrackedTurn? FindLiveTrackedTurn(TurnKey key, Guid executionId) =>
+        _liveTrackedTurns.TryGetValue(executionId, out var tracked) && tracked.Key == key ? tracked : null;
+
+    private FinishedTrackedTurn? FindFinishedTrackedTurn(TurnKey key, Guid executionId)
+    {
+        lock (_trackedTurnGate)
+        {
+            return _finishedTrackedTurns.TryGetValue(executionId, out var finished) && finished.Key == key
+                ? finished
+                : null;
         }
     }
 
     private string TurnStatus(JsonObject parameters)
     {
         var key = ResolveTurnKey(parameters);
+        var executionId = ReadExecutionId(parameters);
+        if (executionId is { } requestedExecution)
+        {
+            if (FindLiveTrackedTurn(key, requestedExecution) is { } live)
+                return live.Snapshot(parameters["revision"]?.GetValue<long>()).ToJsonString();
+            if (FindFinishedTrackedTurn(key, requestedExecution) is { } finished)
+                return finished.ToJson().ToJsonString();
+            return new JsonObject { ["status"] = "unknown" }.ToJsonString();
+        }
         if (_trackedTurns.TryGetValue(key, out var tracked))
             return tracked.Snapshot(parameters["revision"]?.GetValue<long>()).ToJsonString();
         using var connection = _runtime.Database.OpenConnection();
@@ -186,7 +305,7 @@ public sealed partial class DaemonServer
 
     private async Task StopTrackedTurnsAsync()
     {
-        var turns = _trackedTurns.Values.ToArray();
+        var turns = _liveTrackedTurns.Values.ToArray();
         foreach (var tracked in turns) tracked.Turn.TryCancel();
         await Task.WhenAll(turns.Select(tracked => tracked.Stopped.Task)).ConfigureAwait(false);
     }

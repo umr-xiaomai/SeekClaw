@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch, type
 import { Clock3, LoaderCircle, Pause, Square, Terminal, X } from '@lucide/vue'
 import { vAppOverlay } from '../app-overlay'
 import {
+  backgroundTasksBarVisible,
   backgroundTasksLabel,
   formatRemaining,
   sessionRunningCommands,
@@ -18,6 +19,7 @@ const props = defineProps<{
   contextKey?: string
   scheduledRunning?: boolean
   runningName?: string
+  turnExecuting?: boolean
 }>()
 
 const popoverId = useId()
@@ -42,8 +44,13 @@ let anchorObserver: ResizeObserver | undefined
 const schedules = computed(() => sessionSchedules(tasks.value, props.sessionId))
 const runningCommands = computed(() => sessionRunningCommands(commands.value))
 const runningScheduleName = computed(() => props.scheduledRunning === true ? (props.runningName ?? '') : undefined)
-const visible = computed(() => props.scheduledRunning === true
-  || (loaded.value && (schedules.value.length > 0 || runningCommands.value.length > 0)))
+const hasTasks = computed(() => schedules.value.length > 0 || runningCommands.value.length > 0)
+const visible = computed(() => backgroundTasksBarVisible({
+  turnExecuting: props.turnExecuting,
+  scheduledRunning: props.scheduledRunning,
+  loaded: loaded.value,
+  hasTasks: hasTasks.value
+}))
 const label = computed(() => backgroundTasksLabel(
   schedules.value, runningCommands.value, now.value, runningScheduleName.value))
 const unmatchedRunning = computed(() => props.scheduledRunning === true
@@ -136,6 +143,16 @@ function close(restoreFocus = false): void {
   if (restoreFocus) trigger.value?.focus({ preventScroll: true })
 }
 
+function markTransitionHidden(element: Element): void {
+  element.setAttribute('inert', '')
+  element.setAttribute('aria-hidden', 'true')
+}
+
+function markTransitionVisible(element: Element): void {
+  element.removeAttribute('inert')
+  element.removeAttribute('aria-hidden')
+}
+
 function handleOutside(event: PointerEvent): void {
   const path = event.composedPath()
   if ((trigger.value && path.includes(trigger.value)) || (panel.value && path.includes(panel.value))) return
@@ -184,8 +201,8 @@ watch(open, (value) => {
 })
 
 watch(visible, (value) => {
-  if (!value && open.value) open.value = false
-})
+  if (!value) close()
+}, { flush: 'sync' })
 
 watch(() => [props.sessionId, props.contextKey], () => {
   close()
@@ -221,73 +238,75 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="visible" class="background-tasks">
-    <button
-      ref="trigger"
-      type="button"
-      class="background-tasks-trigger"
-      :aria-label="`后台任务：${label}`"
-      :title="label"
-      aria-haspopup="dialog"
-      :aria-expanded="open"
-      :aria-controls="open ? popoverId : undefined"
-      @click="toggle"
-    >
-      <Clock3 :size="14" :stroke-width="1.7" aria-hidden="true" />
-      <span class="thinking-shimmer">{{ label }}</span>
-    </button>
-    <Teleport :to="anchored ?? 'body'">
-      <Transition name="background-tasks-popover">
-        <section v-if="open" v-app-overlay="'floating'" :id="popoverId" ref="panel"
-          class="background-tasks-popover" :class="{ 'is-workspace-anchored': anchored }" :style="position"
-          role="dialog" aria-label="后台任务" tabindex="-1">
-          <header class="background-tasks-heading">
-            <strong>后台任务</strong>
-            <button type="button" class="background-tasks-close" aria-label="关闭后台任务" @click="close(true)">
-              <X :size="14" aria-hidden="true" />
-            </button>
-          </header>
-          <ul class="background-tasks-list">
-            <li v-if="unmatchedRunning" class="background-task-row">
-              <span class="background-task-icon is-running" aria-hidden="true"><LoaderCircle :size="15" class="spin" /></span>
-              <span class="background-task-text">
-                <span class="background-task-title">{{ runningName || '定时任务' }}</span>
-                <span class="background-task-meta">正在运行…</span>
-              </span>
-            </li>
-            <li v-for="task in schedules" :key="task.id" class="background-task-row">
-              <span class="background-task-icon" :class="{ 'is-running': isRunningTask(task) }" aria-hidden="true">
-                <LoaderCircle v-if="isRunningTask(task)" :size="15" class="spin" />
-                <Clock3 v-else :size="15" />
-              </span>
-              <span class="background-task-text">
-                <span class="background-task-title">{{ task.name || '定时任务' }}</span>
-                <span class="background-task-meta">{{ scheduleMeta(task) }}</span>
-              </span>
-              <button type="button" class="background-task-action" :disabled="Boolean(busy)"
-                :aria-label="`暂停定时任务 ${task.name || ''}`.trim()" title="暂停" @click="pause(task)">
-                <LoaderCircle v-if="busy === task.id" :size="14" class="spin" aria-hidden="true" />
-                <Pause v-else :size="14" aria-hidden="true" />
+  <Transition name="background-tasks-bar" @before-enter="markTransitionVisible" @before-leave="markTransitionHidden">
+    <div v-if="visible" class="background-tasks">
+      <button
+        ref="trigger"
+        type="button"
+        class="background-tasks-trigger"
+        :aria-label="`后台任务：${label}`"
+        :title="label"
+        aria-haspopup="dialog"
+        :aria-expanded="open"
+        :aria-controls="open ? popoverId : undefined"
+        @click="toggle"
+      >
+        <Clock3 :size="14" :stroke-width="1.7" aria-hidden="true" />
+        <span class="thinking-shimmer">{{ label }}</span>
+      </button>
+      <Teleport :to="anchored ?? 'body'">
+        <Transition name="background-tasks-popover" @before-enter="markTransitionVisible" @before-leave="markTransitionHidden">
+          <section v-if="open" v-app-overlay="'floating'" :id="popoverId" ref="panel"
+            class="background-tasks-popover" :class="{ 'is-workspace-anchored': anchored }" :style="position"
+            role="dialog" aria-label="后台任务" tabindex="-1">
+            <header class="background-tasks-heading">
+              <strong>后台任务</strong>
+              <button type="button" class="background-tasks-close" aria-label="关闭后台任务" @click="close(true)">
+                <X :size="14" aria-hidden="true" />
               </button>
-            </li>
-            <li v-for="command in runningCommands" :key="command.sessionId" class="background-task-row">
-              <span class="background-task-icon" aria-hidden="true"><Terminal :size="15" /></span>
-              <span class="background-task-text">
-                <code class="background-task-title" :title="command.command">{{ command.command }}</code>
-                <span class="background-task-meta">后台命令 · 运行中</span>
-              </span>
-              <button type="button" class="background-task-action" :disabled="Boolean(busy)"
-                :aria-label="`停止后台命令 ${command.command}`" title="停止" @click="stop(command)">
-                <LoaderCircle v-if="busy === command.sessionId" :size="14" class="spin" aria-hidden="true" />
-                <Square v-else :size="10" fill="currentColor" aria-hidden="true" />
-              </button>
-            </li>
-          </ul>
-          <p v-if="error" class="background-tasks-error" role="alert">{{ error }}</p>
-        </section>
-      </Transition>
-    </Teleport>
-  </div>
+            </header>
+            <ul class="background-tasks-list">
+              <li v-if="unmatchedRunning" class="background-task-row">
+                <span class="background-task-icon is-running" aria-hidden="true"><LoaderCircle :size="15" class="spin" /></span>
+                <span class="background-task-text">
+                  <span class="background-task-title">{{ runningName || '定时任务' }}</span>
+                  <span class="background-task-meta">正在运行…</span>
+                </span>
+              </li>
+              <li v-for="task in schedules" :key="task.id" class="background-task-row">
+                <span class="background-task-icon" :class="{ 'is-running': isRunningTask(task) }" aria-hidden="true">
+                  <LoaderCircle v-if="isRunningTask(task)" :size="15" class="spin" />
+                  <Clock3 v-else :size="15" />
+                </span>
+                <span class="background-task-text">
+                  <span class="background-task-title">{{ task.name || '定时任务' }}</span>
+                  <span class="background-task-meta">{{ scheduleMeta(task) }}</span>
+                </span>
+                <button type="button" class="background-task-action" :disabled="Boolean(busy)"
+                  :aria-label="`暂停定时任务 ${task.name || ''}`.trim()" title="暂停" @click="pause(task)">
+                  <LoaderCircle v-if="busy === task.id" :size="14" class="spin" aria-hidden="true" />
+                  <Pause v-else :size="14" aria-hidden="true" />
+                </button>
+              </li>
+              <li v-for="command in runningCommands" :key="command.sessionId" class="background-task-row">
+                <span class="background-task-icon" aria-hidden="true"><Terminal :size="15" /></span>
+                <span class="background-task-text">
+                  <code class="background-task-title" :title="command.command">{{ command.command }}</code>
+                  <span class="background-task-meta">后台命令 · 运行中</span>
+                </span>
+                <button type="button" class="background-task-action" :disabled="Boolean(busy)"
+                  :aria-label="`停止后台命令 ${command.command}`" title="停止" @click="stop(command)">
+                  <LoaderCircle v-if="busy === command.sessionId" :size="14" class="spin" aria-hidden="true" />
+                  <Square v-else :size="10" fill="currentColor" aria-hidden="true" />
+                </button>
+              </li>
+            </ul>
+            <p v-if="error" class="background-tasks-error" role="alert">{{ error }}</p>
+          </section>
+        </Transition>
+      </Teleport>
+    </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -464,6 +483,12 @@ code.background-task-title { font: 12px/1.4 var(--font-mono, ui-monospace, monos
   overflow-wrap: anywhere;
 }
 
+.background-tasks-bar-enter-active,
+.background-tasks-bar-leave-active { transition: opacity 160ms ease, transform 160ms ease; }
+.background-tasks-bar-leave-active { pointer-events: none; }
+.background-tasks-bar-enter-from,
+.background-tasks-bar-leave-to { opacity: 0; transform: translateY(4px); }
+
 .background-tasks-popover-enter-active,
 .background-tasks-popover-leave-active { transition: opacity 125ms ease, transform 125ms ease; }
 .background-tasks-popover-leave-active { pointer-events: none; }
@@ -476,6 +501,8 @@ code.background-task-title { font: 12px/1.4 var(--font-mono, ui-monospace, monos
 
 @media (prefers-reduced-motion: reduce) {
   .background-task-action,
+  .background-tasks-bar-enter-active,
+  .background-tasks-bar-leave-active,
   .background-tasks-popover-enter-active,
   .background-tasks-popover-leave-active { transition: none; }
 }

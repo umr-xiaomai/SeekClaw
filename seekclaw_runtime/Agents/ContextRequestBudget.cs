@@ -39,6 +39,8 @@ public static class ContextRequestBudget
     private const int AnchorVersion = 1;
     private const int MessageOverhead = 8;
     private const int ImageEstimate = 1_200;
+    private const int ImagePatchSize = 32;
+    private const int ImageMaxPatches = 10_000;
 
     /// <param name="request">The exact request selected for the actual route, after projections.</param>
     /// <param name="anchor">A prior successful sample for this session.</param>
@@ -119,7 +121,24 @@ public static class ContextRequestBudget
     internal static long EstimateToolResult(ChatMessage message, bool gemini = false) =>
         MessageOverhead + TextTokens(gemini && message.ToolSuccess && message.ToolStructuredContent is JsonObject structured
             ? structured.ToJsonString() : message.Text) + TextTokens(message.ToolCallId)
-        + (long)(message.Images?.Count ?? 0) * ImageEstimate;
+        + EstimateImages(message.Images);
+
+    internal static long EstimateImage(ChatImageAttachment image)
+    {
+        if (!ContextImageDimensionCache.TryGet(image, out var width, out var height))
+            return ImageEstimate;
+        var wide = ((long)width + ImagePatchSize - 1) / ImagePatchSize;
+        var high = ((long)height + ImagePatchSize - 1) / ImagePatchSize;
+        return Math.Min(ImageMaxPatches, wide * high);
+    }
+
+    private static long EstimateImages(IReadOnlyList<ChatImageAttachment>? images)
+    {
+        if (images is not { Count: > 0 }) return 0;
+        long tokens = 0;
+        foreach (var image in images) tokens = SaturatingAdd(tokens, EstimateImage(image));
+        return tokens;
+    }
 
     internal static long TextTokens(string? text) => (TextQuarterTokens(text) + 3) / 4;
 
@@ -153,7 +172,7 @@ public static class ContextRequestBudget
     {
         if (message.Role == ChatRole.Tool) return EstimateToolResult(message, wireKind == "gemini");
         if (message.Role == ChatRole.User)
-            return MessageOverhead + TextTokens(message.Text) + (long)(message.Images?.Count ?? 0) * ImageEstimate;
+            return MessageOverhead + TextTokens(message.Text) + EstimateImages(message.Images);
         if (message.Role == ChatRole.System)
             return (wireKind is "openai-responses" or "gemini") && !string.IsNullOrEmpty(message.Text)
                 ? MessageOverhead + TextTokens(message.Text) : 0;

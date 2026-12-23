@@ -10,6 +10,30 @@ export interface BackgroundCommandInfo {
   error?: string
 }
 
+export interface BackgroundTaskTurnState {
+  running?: boolean
+  recoveringTurn?: string
+  queueDraining?: boolean
+}
+
+/** True while the conversation still owns an executing or recovering model turn. */
+export function isTurnExecuting(thread?: BackgroundTaskTurnState | null): boolean {
+  return Boolean(thread && (thread.running === true || thread.recoveringTurn || thread.queueDraining === true))
+}
+
+export interface BackgroundTasksBarVisibility {
+  turnExecuting?: boolean
+  scheduledRunning?: boolean
+  loaded?: boolean
+  hasTasks?: boolean
+}
+
+/** Scheduled runs and task data share one gate: no bar while a turn is executing. */
+export function backgroundTasksBarVisible(options: BackgroundTasksBarVisibility): boolean {
+  if (options.turnExecuting === true) return false
+  return options.scheduledRunning === true || (options.loaded === true && options.hasTasks === true)
+}
+
 /** Enabled schedules bound to this conversation; standalone schedules run in their own conversation. */
 export function sessionSchedules(tasks: readonly ScheduledTaskInfo[], sessionId?: string): ScheduledTaskInfo[] {
   if (!sessionId) return []

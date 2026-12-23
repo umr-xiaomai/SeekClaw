@@ -4,8 +4,15 @@ interface ScrollTarget {
   scrollTo(options: ScrollToOptions): void
 }
 
+export const HISTORY_LOAD_THRESHOLD = 160
+
 export function approachingHistoryStart(top: number, previousTop: number): boolean {
-  return top <= 160 && top < previousTop
+  return top <= HISTORY_LOAD_THRESHOLD && top < previousTop
+}
+
+export function restoreHistoryScrollTop(scrollHeight: number, distanceFromEnd: number): number {
+  if (!Number.isFinite(scrollHeight) || !Number.isFinite(distanceFromEnd)) return 0
+  return Math.max(0, scrollHeight - Math.max(0, distanceFromEnd))
 }
 
 /** The virtual list can unmount the visible message while it measures an older page. */
@@ -17,28 +24,31 @@ export function captureHistoryPosition(area: HTMLElement) {
     return rect.bottom > viewport.top && rect.top < viewport.bottom && rect.height > 0
   })
   const id = message?.id
+  const turnId = message?.closest<HTMLElement>('.virtual-message')?.dataset.turnId
   const offset = message ? message.getBoundingClientRect().top - viewport.top : 0
   return {
     distanceFromEnd,
+    anchor: id ? { id, turnId, offset } : undefined,
     alignMessage() {
-      if (!id) return
+      if (!id) return false
       const target = area.querySelector<HTMLElement>('#' + CSS.escape(id))
-      if (target?.getClientRects().length)
-        area.scrollTop += target.getBoundingClientRect().top - area.getBoundingClientRect().top - offset
+      if (!target?.getClientRects().length) return false
+      area.scrollTop += target.getBoundingClientRect().top - area.getBoundingClientRect().top - offset
+      return true
     }
   }
 }
 
 // At the upper edge (including a page shorter than the viewport) there is no scroll event.
-export function historyStartInput(load: () => void) {
+export function historyStartInput(load: () => void, threshold = HISTORY_LOAD_THRESHOLD) {
   let touchY: number | undefined
   return {
     wheelPassive(event: WheelEvent) {
-      if (event.deltaY < 0 && !event.ctrlKey && (event.currentTarget as HTMLElement).scrollTop <= 0) load()
+      if (event.deltaY < 0 && !event.ctrlKey && (event.currentTarget as HTMLElement).scrollTop <= threshold) load()
     },
     keydown(event: KeyboardEvent) {
       if (event.target === event.currentTarget && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)
-        && (event.currentTarget as HTMLElement).scrollTop <= 0) load()
+        && (event.currentTarget as HTMLElement).scrollTop <= threshold) load()
     },
     touchstartPassive(event: TouchEvent) {
       touchY = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
@@ -46,7 +56,7 @@ export function historyStartInput(load: () => void) {
     touchmovePassive(event: TouchEvent) {
       if (touchY === undefined || event.touches.length !== 1 || event.touches[0]!.clientY - touchY < 24) return
       touchY = undefined
-      if ((event.currentTarget as HTMLElement).scrollTop <= 0) load()
+      if ((event.currentTarget as HTMLElement).scrollTop <= threshold) load()
     }
   }
 }

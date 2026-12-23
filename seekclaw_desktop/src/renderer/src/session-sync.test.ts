@@ -1,7 +1,8 @@
 import { ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  applySessionMode, invalidateThreadHistory, loadMessageHistoryImages, loadOlderThreadHistory, loadThreadHistoryDiffs,
+  applySessionMode, hasOlderThreadHistory, invalidateThreadHistory, loadMessageHistoryImages,
+  loadOlderThreadHistory, loadThreadHistoryDiffs,
   moveThreadWorkspace, readAllThreadHistory, refreshGlobalSessions, refreshProjectSessions, syncThreadSession
 } from './session-sync'
 import { getTaskDraft, saveTaskDraft, clearTaskDraft } from './composer-drafts'
@@ -89,6 +90,106 @@ describe('paged transcript synchronization', () => {
     await loadOlderThreadHistory(thread, scope)
     expect(thread.earlierTurns).toBeUndefined()
     expect(turns().slice(0, 11)).toEqual(initial)
+  })
+
+  it('walks more than two older pages, retries a failed page and keeps the snapshot version', async () => {
+    const earlier = Array.from({ length: 10 }, (_, index) => ({
+      ...prompt(`prompt-${index}`, index), timestamp: 5000 + index
+    }))
+    const request = vi.fn()
+      .mockResolvedValueOnce(response([prompt('latest', 10)], 'latest-end', 'cursor-4', { earlierTurns: earlier }))
+      .mockRejectedValueOnce(new Error('temporary history failure'))
+      .mockResolvedValueOnce(response([prompt('prompt-8', 8), prompt('prompt-9', 9)], 'page-1', 'cursor-3'))
+      .mockResolvedValueOnce(response([prompt('prompt-6', 6), prompt('prompt-7', 7)], 'page-2', 'cursor-2'))
+      .mockResolvedValueOnce(response([prompt('prompt-4', 4), prompt('prompt-5', 5)], 'page-3', 'cursor-1'))
+      .mockResolvedValueOnce(response([prompt('prompt-2', 2), prompt('prompt-3', 3)], 'page-4', 'cursor-0'))
+      .mockResolvedValueOnce(response([prompt('prompt-0', 0), prompt('prompt-1', 1)], 'page-5'))
+    vi.stubGlobal('window', { seekclaw: { daemon: { request } } })
+    const thread = makeThread()
+
+    await syncThreadSession(thread, scope)
+    expect(await loadOlderThreadHistory(thread, scope).catch(error => error.message)).toBe('temporary history failure')
+    expect(thread.messages.map(message => message.content)).toEqual(['latest'])
+    expect(thread.earlierTurns).toHaveLength(10)
+    expect(thread.historyHasOlder).toBe(true)
+
+    // A stale display flag must not hide the still-valid server cursor.
+    thread.historyHasOlder = false
+    expect(hasOlderThreadHistory(thread)).toBe(true)
+    for (const remaining of [8, 6, 4, 2]) {
+      expect(await loadOlderThreadHistory(thread, scope)).toBe(true)
+      expect(thread.earlierTurns).toHaveLength(remaining)
+      expect(thread.historyHasOlder).toBe(true)
+    }
+    expect(await loadOlderThreadHistory(thread, scope)).toBe(true)
+    expect(thread.earlierTurns).toBeUndefined()
+    expect(thread.historyHasOlder).toBe(false)
+    expect(hasOlderThreadHistory(thread)).toBe(false)
+    expect(thread.messages.map(message => message.content)).toEqual(
+      Array.from({ length: 11 }, (_, index) => index === 10 ? 'latest' : `prompt-${index}`)
+    )
+    expect(request.mock.calls.slice(1).map(([, args]) => args.history)).toEqual([
+      { limit: 64, before: 'cursor-4', version: 'v-latest-end', includeTimeline: true },
+      { limit: 64, before: 'cursor-4', version: 'v-latest-end', includeTimeline: true },
+      { limit: 64, before: 'cursor-3', version: 'v-latest-end', includeTimeline: true },
+      { limit: 64, before: 'cursor-2', version: 'v-latest-end', includeTimeline: true },
+      { limit: 64, before: 'cursor-1', version: 'v-latest-end', includeTimeline: true },
+      { limit: 64, before: 'cursor-0', version: 'v-latest-end', includeTimeline: true }
+    ])
+  })
+
+  it('captures the old scroll anchor before applying a reset and continues from its new cursor', async () => {
+    const oldEarlier = [prompt('old-0', 0), prompt('old-1', 1)]
+    const newEarlier = [prompt('new-0', 0), prompt('new-1', 1)]
+    const request = vi.fn()
+      .mockResolvedValueOnce(response([prompt('latest-old', 2)], 'latest-end', 'old-cursor', { earlierTurns: oldEarlier }))
+      .mockResolvedValueOnce(response([prompt('latest-new', 2)], 'reset-end', 'new-cursor', {
+        reset: true, earlierTurns: newEarlier
+      }))
+      .mockResolvedValueOnce(response([prompt('new-0', 0), prompt('new-1', 1)], 'oldest-end'))
+    vi.stubGlobal('window', { seekclaw: { daemon: { request } } })
+    const thread = makeThread()
+    await syncThreadSession(thread, scope)
+
+    let resetAnchorWasOld = false
+    let anchorCalls = 0
+    expect(await loadOlderThreadHistory(thread, scope, () => {
+      anchorCalls++
+      resetAnchorWasOld = thread.earlierTurns?.[0]?.id === 'session:history:old-0'
+    })).toBe(true)
+    expect(anchorCalls).toBe(1)
+    expect(resetAnchorWasOld).toBe(true)
+    expect(thread.earlierTurns?.map(turn => turn.id)).toEqual(['session:history:new-0', 'session:history:new-1'])
+    expect(thread.historyHasOlder).toBe(true)
+    expect(hasOlderThreadHistory(thread)).toBe(true)
+
+    expect(await loadOlderThreadHistory(thread, scope)).toBe(true)
+    expect(thread.messages.map(message => message.content)).toEqual(['new-0', 'new-1', 'latest-new'])
+    expect(thread.earlierTurns).toBeUndefined()
+    expect(request.mock.calls[2]?.[1].history).toEqual({
+      limit: 64, before: 'new-cursor', version: 'v-reset-end', includeTimeline: true
+    })
+  })
+
+  it('does not let a failed older page cancel a newer session reload', async () => {
+    const failedPage = Promise.withResolvers<{ data: string }>()
+    const newerSync = Promise.withResolvers<{ data: string }>()
+    const request = vi.fn()
+      .mockResolvedValueOnce(response([prompt('latest', 1)], 'tail', 'older-cursor'))
+      .mockReturnValueOnce(failedPage.promise)
+      .mockReturnValueOnce(newerSync.promise)
+    vi.stubGlobal('window', { seekclaw: { daemon: { request } } })
+    const thread = makeThread()
+    await syncThreadSession(thread, scope)
+
+    const older = loadOlderThreadHistory(thread, scope)
+    const newer = syncThreadSession(thread, scope)
+    failedPage.reject(new Error('older request failed'))
+    await expect(older).rejects.toThrow('older request failed')
+    newerSync.resolve(response([prompt('newer', 2)], 'new-tail', 'newer-older'))
+    expect(await newer).toBe(true)
+    expect(thread.messages.map(message => message.content)).toEqual(['latest', 'newer'])
+    expect(thread.historyHasOlder).toBe(true)
   })
 
   it('filters internal prompts and replaces previews on reset or invalidation', async () => {

@@ -11,7 +11,8 @@ import { attachSubAgentHistory } from '../subagent-history'
 import { applySubAgentEvent } from '../subagent-activity'
 import { collectTurnDiff } from '../conversation-diffs'
 import type { ChatMessage, SubAgentActivity, SubAgentLifecycleEvent, ThreadItem } from '../types'
-import { buildConversationProjection, projectConversationTurns, type ConversationProcessItem } from '../conversation-process'
+import { buildConversationProjection, projectConversationTurns, type ConversationProcessItem,
+  type ConversationTurnProjection } from '../conversation-process'
 import ConversationProcess from './ConversationProcess.vue'
 
 function items(): ConversationProcessItem[] {
@@ -764,9 +765,12 @@ describe('conversation process presentation', () => {
     ]
     const turn = projectConversationTurns(thinkingItems, { running: true, assistantId: 'a1' })[0]!
     const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn, assistantId: 'a1' }) }))
+    expect(html.match(/process-tail-status/g)).toHaveLength(1)
     expect(html).toContain('thinking-shimmer')
     expect(html).toContain('正在思考')
+    expect(html).not.toContain('正在回复')
     expect(html).not.toContain('lucide-loader-circle')
+    expect(html).not.toContain('thinking-dots')
     expect(html).not.toContain('response-placeholder')
     expect(html).not.toContain('process-live-timeline')
   })
@@ -823,7 +827,9 @@ describe('conversation process presentation', () => {
       emit('delta', '原图与项目一致。')
       const response = await render()
       expect(response).toContain('原图与项目一致。')
-      expect(response).not.toContain('process-tail-status')
+      expect(response).toContain('process-tail-status')
+      expect(response).toMatch(/class="thinking-shimmer"[^>]*>正在回复/)
+      expect(response).not.toContain('等待模型响应…')
     } else {
       emit('tool_start', 'capture_screen', { callId: 'capture' })
       const running = await render()
@@ -874,7 +880,7 @@ describe('conversation process presentation', () => {
     expect(JSON.stringify(source)).toBe(snapshot)
   })
 
-  it('shows the growing response without a redundant status row', async () => {
+  it('keeps a running sub-agent as the only status while the response streams', async () => {
     const source: ConversationProcessItem[] = [
       { message: { id: 'u1', role: 'user', content: '检查项目', createdAt: 0 }, widgets: [], showFooter: false },
       { message: { id: 'a1', role: 'assistant', content: '已经确认入口，正在整理后续内容。', thinking: '不展示原始思考',
@@ -885,8 +891,60 @@ describe('conversation process presentation', () => {
     const html = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn, assistantId: 'a1' }) }))
     expect(html).toContain('已经确认入口，正在整理后续内容。')
     expect(html).not.toContain('process-tail-status')
+    expect(html).not.toContain('正在回复')
     expect(html).not.toContain('不展示原始思考')
     expect(html).not.toContain('已完成思考')
+  })
+
+  it('keeps the working status while the response streams and clears it when the turn stops', async () => {
+    const source: ConversationProcessItem[] = [
+      { message: { id: 'u1', role: 'user', content: '检查项目', createdAt: 0 }, widgets: [], showFooter: false },
+      { message: { id: 'a1', role: 'assistant', content: '正在整理检查结果。', state: 'streaming', createdAt: 1 },
+        widgets: [], showFooter: false }
+    ]
+    const render = (turn: ConversationTurnProjection,
+      options: { awaitingUser?: boolean; contextCompaction?: 'running' } = {}) =>
+      renderToString(createSSRApp({ render: () => h(ConversationProcess, {
+        turn, assistantId: 'a1', ...options
+      }) }))
+
+    const runningTurn = projectConversationTurns(source, { running: true, assistantId: 'a1' })[0]!
+    const streaming = await render(runningTurn)
+    expect(streaming).toContain('正在整理检查结果。')
+    expect(streaming.match(/role="status"/g)).toHaveLength(1)
+    expect(streaming).toContain('process-tail-status')
+    expect(streaming).toMatch(/class="thinking-shimmer"[^>]*>正在回复/)
+    expect(streaming).not.toContain('正在思考')
+
+    const awaiting = await render(runningTurn, { awaitingUser: true })
+    expect(awaiting).toContain('正在整理检查结果。')
+    expect(awaiting).not.toContain('process-tail-status')
+    expect(awaiting).not.toContain('正在回复')
+
+    const compacting = await render(runningTurn, { contextCompaction: 'running' })
+    expect(compacting).toContain('正在整理检查结果。')
+    expect(compacting).not.toContain('process-tail-status')
+    expect(compacting).not.toContain('正在回复')
+
+    source[1]!.message.state = 'error'
+    source[1]!.message.errorMessage = '连接中断'
+    const failedTurn = projectConversationTurns(source, { running: true, assistantId: 'a1' })[0]!
+    const failed = await render(failedTurn)
+    expect(failed).toContain('连接中断')
+    expect(failed).not.toContain('process-tail-status')
+    expect(failed).not.toContain('正在回复')
+
+    source[1]!.message.errorMessage = undefined
+    const failedWithoutDetail = await render(projectConversationTurns(source, { running: true, assistantId: 'a1' })[0]!)
+    expect(failedWithoutDetail).not.toContain('process-tail-status')
+    expect(failedWithoutDetail).not.toContain('正在回复')
+
+    source[1]!.message.state = 'done'
+    const finishedTurn = projectConversationTurns(source)[0]!
+    const finished = await render(finishedTurn)
+    expect(finished).toContain('正在整理检查结果。')
+    expect(finished).not.toContain('process-tail-status')
+    expect(finished).not.toContain('正在回复')
   })
 
   it.each(['模型连接中断，正在重试 (1/3)', '正在压缩上下文'])('preserves the runtime phase as the single live status: %s', async (phase) => {
@@ -913,6 +971,7 @@ describe('conversation process presentation', () => {
     const activeHtml = await renderToString(createSSRApp({ render: () => h(ConversationProcess, { turn: activeTurn, assistantId: 'a1' }) }))
     expect(activeHtml).toContain('正在读取')
     expect(activeHtml).not.toContain('process-tail-status')
+    expect(activeHtml).not.toContain('正在回复')
     expect(activeHtml).not.toContain('thinking-shimmer')
 
     source[1]!.message.tools![0]!.state = 'error'

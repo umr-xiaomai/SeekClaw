@@ -125,6 +125,11 @@ public sealed class ModelConfig : IJsonOnDeserialized
     public decimal OutputPricePerMTok { get; set; }
     /// <summary>Free-form routing tags: fast, quality, cheap, offline…</summary>
     public List<string>? Tags { get; set; }
+    /// <summary>
+    /// Eligible additional-context keys to inject eagerly for this model. When the context
+    /// getter is enabled, an absent, null, or empty list defers every eligible key.
+    /// </summary>
+    public List<string>? InjectedAdditionalContextKeys { get; set; }
 }
 
 public sealed class ModelCatalogCapabilities
@@ -246,6 +251,11 @@ public sealed class AgentConfig
     public bool EnableContextCompaction { get; set; } = true;
     /// <summary>Opt-in distillation and recall of durable facts across otherwise isolated sessions.</summary>
     public bool EnableCrossSessionMemory { get; set; } = false;
+    /// <summary>
+    /// Opt-in lazy loading for eligible workspace context through get_additional_context.
+    /// Disabled by default so existing prompt composition remains unchanged.
+    /// </summary>
+    public bool EnableAdditionalContextGetter { get; set; } = false;
     /// <summary>Consecutive output-cap truncations allowed before a turn gives up instead of ending silently.</summary>
     public int MaxOutputContinuations { get; set; } = 6;
     /// <summary>Agent mode: edit | plan | readonly | auto.</summary>

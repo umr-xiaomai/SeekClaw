@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Buffers.Binary;
 using Microsoft.Extensions.DependencyInjection;
 using SeekClaw.Runtime;
 using SeekClaw.Runtime.Data;
@@ -68,6 +69,125 @@ public sealed class ContextRequestBudgetTests
         Assert.Equal(2_000, estimate.OutputReserve);
         Assert.Equal(1_500, estimate.SafetyMargin);
         Assert.Equal(124_500, estimate.SafeInputBudget);
+    }
+
+    [Fact]
+    public void Estimate_ImageTokensUseDimensionsAndPatchCountAcrossFormats()
+    {
+        var baseline = ContextRequestBudget.Estimate(Request([ChatMessage.User("")])).EstimatedInputTokens;
+        long Delta(ChatImageAttachment image) => ContextRequestBudget.Estimate(
+            Request([ChatMessage.User("", [image])])).EstimatedInputTokens - baseline;
+
+        Assert.Equal(4, Delta(Image(PngHeader(33, 64), "image/png")));
+        Assert.Equal(45, Delta(Image(JpegHeader(257, 129), "image/jpeg")));
+        Assert.Equal(300, Delta(Image(GifHeader(640, 480), "image/gif")));
+        Assert.Equal(1_944, Delta(Image(WebPHeader(2304, 864, "VP8 "), "image/webp")));
+        Assert.Equal(256, Delta(Image(WebPHeader(512, 512, "VP8L"), "image/webp")));
+        Assert.Equal(300, Delta(Image(WebPHeader(640, 480, "VP8X"), "image/webp")));
+        Assert.Equal(4, Delta(Image(PngHeader(33, 64), "image/png")));
+
+        var toolWithImage = ContextRequestBudget.Estimate(Request([
+            ChatMessage.ToolResult("call", "view", "", true, images: [Image(PngHeader(33, 64), "image/png")]),
+        ])).EstimatedInputTokens;
+        var toolWithoutImage = ContextRequestBudget.Estimate(Request([
+            ChatMessage.ToolResult("call", "view", "", true),
+        ])).EstimatedInputTokens;
+        Assert.Equal(4, toolWithImage - toolWithoutImage);
+    }
+
+    [Fact]
+    public void Estimate_ImageTokensCapAtPatchLimit_AndFallBackForInvalidData()
+    {
+        var baseline = ContextRequestBudget.Estimate(Request([ChatMessage.User("")])).EstimatedInputTokens;
+        long Delta(ChatImageAttachment image) => ContextRequestBudget.Estimate(
+            Request([ChatMessage.User("", [image])])).EstimatedInputTokens - baseline;
+
+        Assert.Equal(10_000, Delta(Image(PngHeader(3201, 3201), "image/png")));
+        Assert.Equal(10_000, ContextRequestBudget.EstimateImage(Image(PngHeader(3201, 3201), "image/png")));
+        Assert.Equal(1_200, Delta(Image("not-base64!", "image/png")));
+        Assert.Equal(1_200, Delta(Image(Convert.ToBase64String(PngHeader(33, 64)[..20]), "image/png")));
+        Assert.Equal(1_200, Delta(Image(Convert.ToBase64String(PngHeader(0, 64)), "image/png")));
+        Assert.Equal(1_200, Delta(Image(Convert.ToBase64String(JpegHeader(257, 0)), "image/jpeg")));
+        Assert.Equal(1_200, Delta(Image(Convert.ToBase64String("GIF89a"u8.ToArray()), "image/gif")));
+        Assert.Equal(1_200, Delta(Image(Convert.ToBase64String(WebPHeader(640, 480, "VP8X")[..24]), "image/webp")));
+        Assert.Equal(1_200, Delta(new ChatImageAttachment("empty", "empty.png", "image/png", "", 0)));
+    }
+
+    [Fact]
+    public void Anchor_DoesNotReestimatePrefixImages_AndEstimatesOnlyTheNewSuffix()
+    {
+        var oldImage = Image(PngHeader(64, 64), "image/png");
+        var sent = Request([ChatMessage.User("old", [oldImage])]);
+        var usage = new TokenUsage(900, 10) { TotalInputTokens = 900, CachedInputTokens = 100 };
+        var anchor = Assert.IsType<ContextInputTokenAnchor>(ContextRequestBudget.CaptureAnchor(sent, usage));
+        var newImage = Image(PngHeader(320, 320), "image/png");
+        var next = sent with
+        {
+            Messages =
+            [
+                ChatMessage.User("old", [oldImage]),
+                ChatMessage.Assistant("reply"),
+                ChatMessage.User("next", [newImage]),
+            ],
+        };
+
+        var originalLocal = ContextRequestBudget.Estimate(sent).EstimatedInputTokens;
+        var nextLocal = ContextRequestBudget.Estimate(next).EstimatedInputTokens;
+        var estimate = ContextRequestBudget.Estimate(next, anchor);
+
+        Assert.True(estimate.UsedAnchor);
+        Assert.Equal(900 + nextLocal - originalLocal, estimate.EstimatedInputTokens);
+    }
+
+    [Fact]
+    public void CaptureUsage_ReportedInputSupersedesImageEstimate()
+    {
+        var request = Request([ChatMessage.User("", [Image(PngHeader(320, 320), "image/png")])]);
+        var estimate = ContextRequestBudget.Estimate(request);
+        Assert.True(estimate.EstimatedInputTokens > 100);
+
+        var usage = ContextRequestBudget.CaptureUsage("model/image", request, estimate,
+            new ReportedTokenUsage(TotalInputTokens: 321, OutputTokens: 12));
+
+        Assert.Equal(333, usage.UsedTokens);
+        Assert.False(usage.Estimated);
+    }
+
+    [Fact]
+    public void Estimate_ModelSwitchInvalidatesAnchorAndUsesCachedDimensions()
+    {
+        var image = Image(PngHeader(320, 320), "image/png");
+        var original = Request([ChatMessage.User("", [image])]);
+        var anchor = Assert.IsType<ContextInputTokenAnchor>(
+            ContextRequestBudget.CaptureAnchor(original, new TokenUsage(5_000, 10)));
+        var switched = original with
+        {
+            Model = new ModelConfig { Id = "small-window", ContextWindow = 512, MaxOutput = 16 },
+            MaxTokens = 16,
+        };
+        var baseline = ContextRequestBudget.Estimate(switched with { Messages = [ChatMessage.User("")] });
+
+        var local = ContextRequestBudget.Estimate(switched);
+        var estimate = ContextRequestBudget.Estimate(switched, anchor);
+
+        Assert.False(estimate.UsedAnchor);
+        Assert.Equal(local.EstimatedInputTokens, estimate.EstimatedInputTokens);
+        Assert.Equal(baseline.EstimatedInputTokens + 100, local.EstimatedInputTokens);
+        Assert.False(local.ExceedsSafeBudget);
+    }
+
+    [Fact]
+    public async Task ImageDimensionCache_IsThreadSafeAndBounded()
+    {
+        var inputs = Enumerable.Range(0, 256)
+            .Select(index => (Image: Image(PngHeader(32 * (index + 1), 32), "image/png"), Expected: index + 1))
+            .ToArray();
+
+        var estimates = await Task.WhenAll(inputs.Select(input => Task.Run(() =>
+            ContextRequestBudget.EstimateImage(input.Image))));
+
+        Assert.Equal(inputs.Select(input => (long)input.Expected), estimates);
+        Assert.InRange(ContextImageDimensionCache.CachedCount, 1, ContextImageDimensionCache.Capacity);
     }
 
     [Fact]
@@ -693,6 +813,97 @@ public sealed class ContextRequestBudgetTests
 
     private static ChatMessage Caller(string id, string name, string arguments) =>
         new() { Role = ChatRole.Assistant, ToolCalls = [new ToolCallRequest(id, name, arguments)] };
+
+    private static ChatImageAttachment Image(string data, string mediaType) =>
+        new("image", "image", mediaType, data, data.Length);
+
+    private static ChatImageAttachment Image(byte[] bytes, string mediaType) =>
+        Image(Convert.ToBase64String(bytes), mediaType);
+
+    private static byte[] PngHeader(int width, int height)
+    {
+        var bytes = new byte[24];
+        new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }.CopyTo(bytes, 0);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 13);
+        "IHDR"u8.CopyTo(bytes.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(16, 4), (uint)width);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(20, 4), (uint)height);
+        return bytes;
+    }
+
+    private static byte[] GifHeader(int width, int height)
+    {
+        var bytes = new byte[10];
+        "GIF89a"u8.CopyTo(bytes);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(6, 2), (ushort)width);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(8, 2), (ushort)height);
+        return bytes;
+    }
+
+    private static byte[] JpegHeader(int width, int height)
+    {
+        var bytes = new byte[15];
+        bytes[0] = 0xFF;
+        bytes[1] = 0xD8;
+        bytes[2] = 0xFF;
+        bytes[3] = 0xC0;
+        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(4, 2), 11);
+        bytes[6] = 8;
+        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(7, 2), (ushort)height);
+        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(9, 2), (ushort)width);
+        bytes[11] = 3;
+        return bytes;
+    }
+
+    private static byte[] WebPHeader(int width, int height, string kind)
+    {
+        if (kind == "VP8X")
+        {
+            var bytes = new byte[30];
+            "RIFF"u8.CopyTo(bytes);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), 22);
+            "WEBP"u8.CopyTo(bytes.AsSpan(8));
+            "VP8X"u8.CopyTo(bytes.AsSpan(12));
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, 4), 10);
+            WriteUInt24LittleEndian(bytes.AsSpan(24, 3), width - 1);
+            WriteUInt24LittleEndian(bytes.AsSpan(27, 3), height - 1);
+            return bytes;
+        }
+
+        if (kind == "VP8L")
+        {
+            var bytes = new byte[25];
+            "RIFF"u8.CopyTo(bytes);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), 17);
+            "WEBP"u8.CopyTo(bytes.AsSpan(8));
+            "VP8L"u8.CopyTo(bytes.AsSpan(12));
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, 4), 5);
+            bytes[20] = 0x2F;
+            var bits = (uint)(width - 1) | ((uint)(height - 1) << 14);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(21, 4), bits);
+            return bytes;
+        }
+
+        var vp8 = new byte[30];
+        "RIFF"u8.CopyTo(vp8);
+        BinaryPrimitives.WriteUInt32LittleEndian(vp8.AsSpan(4, 4), 22);
+        "WEBP"u8.CopyTo(vp8.AsSpan(8));
+        "VP8 "u8.CopyTo(vp8.AsSpan(12));
+        BinaryPrimitives.WriteUInt32LittleEndian(vp8.AsSpan(16, 4), 10);
+        vp8[23] = 0x9D;
+        vp8[24] = 0x01;
+        vp8[25] = 0x2A;
+        BinaryPrimitives.WriteUInt16LittleEndian(vp8.AsSpan(26, 2), (ushort)width);
+        BinaryPrimitives.WriteUInt16LittleEndian(vp8.AsSpan(28, 2), (ushort)height);
+        return vp8;
+    }
+
+    private static void WriteUInt24LittleEndian(Span<byte> destination, int value)
+    {
+        destination[0] = (byte)value;
+        destination[1] = (byte)(value >> 8);
+        destination[2] = (byte)(value >> 16);
+    }
 
     private static ContextTranscriptMessage[] Entries(params ChatMessage[] messages) =>
         messages.Select((message, index) => new ContextTranscriptMessage(index + 1, message)).ToArray();

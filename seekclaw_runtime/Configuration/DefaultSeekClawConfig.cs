@@ -37,6 +37,7 @@ public static class DefaultSeekClawConfig
             MaxRepairAttempts = 3,
             EnableContextCompaction = true,
             EnableCrossSessionMemory = false,
+            EnableAdditionalContextGetter = false,
             MaxOutputContinuations = 6,
             SystemPrompt = "system/default",
             ThinkingBudgetTokens = 16_384,

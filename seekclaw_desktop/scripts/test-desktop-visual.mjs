@@ -333,6 +333,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   const historyImage = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHKsAAAAASUVORK5CYII='
   const earlierPrompt = '较早的记录应保留在本轮之前'
   let earlierPage = Promise.withResolvers()
+  let failEarlierPage = false
   const earlierReads = id => requests.filter(({ method, params }) =>
     method === 'session.get' && params.id === id && params.history?.before).length
   const retryPrompt = '分页后重试本条消息'
@@ -467,6 +468,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   let steerReceipt
   const recoveredText = '重连后取回的实时输出'
   const concurrencyLimits = new Map()
+  let pendingBackgroundTurn
+  let backgroundTurnSequence = 0
+  let holdBackgroundTaskLists = false
+  let backgroundListResponses = 0
+  const pendingBackgroundListGates = []
   if (onlyComposerStatus) concurrencyLimits.set(saved.id, 100)
   const backgroundTaskDue = () => new Date(Date.now() + 37 * 60_000).toISOString()
   let backgroundSchedules = []
@@ -523,7 +529,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   handle('app:set-zoom-factor', factor => {
     if (onlyComposerStatus) window.webContents.setZoomFactor(factor)
   })
-  if (onlyReasoningSlider || onlyPermissions) handle('app:notify', (title, body) => { notifications.push({ title, body }) })
+  if (onlyReasoningSlider || onlyPermissions || onlyHistory) {
+    handle('app:notify', (title, body) => { notifications.push({ title, body }) })
+  }
   handle('daemon:connect', async () => {
     if (resumeConnection) await resumeConnection.promise
     if (pendingQuestion) window.webContents.send('daemon:event', pendingQuestion)
@@ -532,8 +540,34 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   handle('daemon:request', async (method, params, options) => {
     requests.push({ method, params })
     if (onlyBackgroundTasks) {
-      if (method === 'schedule.list') return result(backgroundSchedules)
-      if (method === 'command.list') return result(backgroundCommands)
+      if (method === 'schedule.list' || method === 'command.list') {
+        if (holdBackgroundTaskLists) {
+          const gate = Promise.withResolvers()
+          pendingBackgroundListGates.push(gate)
+          await gate.promise
+        }
+        backgroundListResponses++
+        return result(method === 'schedule.list' ? backgroundSchedules : backgroundCommands)
+      }
+      if (method === 'chat') {
+        assert.equal(params.sessionId, saved.id)
+        assert.equal(pendingBackgroundTurn, undefined, 'Only one fixture model turn runs at a time')
+        const request = pendingBackgroundTurn = {
+          id: 810 + backgroundTurnSequence++,
+          message: params.message,
+          ...Promise.withResolvers()
+        }
+        try {
+          const reply = await request.promise
+          sessions.get(saved.id).messages.push(
+            { role: 'user', text: params.message },
+            { role: 'assistant', text: reply }
+          )
+          return { id: request.id, event: 'done', data: reply }
+        } finally {
+          if (pendingBackgroundTurn === request) pendingBackgroundTurn = undefined
+        }
+      }
       if (method === 'schedule.toggle') {
         const schedule = backgroundSchedules.find(item => item.id === params.id)
         assert.ok(schedule, 'Unknown background fixture schedule ' + params.id)
@@ -732,6 +766,11 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
         { role: 'user', ...prompt(start / 2 + i) },
         { role: 'assistant', text: '历史回答 ' + (start / 2 + i + 1) + '\n\n详细信息'.repeat(i % 3) }
       ]).flat()
+      if (before && failEarlierPage) {
+        failEarlierPage = false
+        await earlierPage.promise
+        throw new Error('模拟历史分页失败')
+      }
       if (before) await earlierPage.promise
       return result({ ...other, messages: historyRows(rows, start),
         history: { version: 'v1', before: start ? String(start) : null, after: String(end), reset: false, moreAfter: false, earlierTurns } })
@@ -2813,7 +2852,9 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.equal(earlierReads(saved.id), 1)
     assert.equal(await evaluate(() => document.querySelectorAll('.conversation-content h3').length), 1)
     await click(image)
-    await until(() => visible('.image-preview-panel'), 'history image opens in the preview')
+    await until(async () => await visible('.image-preview-panel')
+      && !await evaluate(() => document.querySelector('.image-preview-panel')?.classList.contains('side-panel-enter-active')),
+    'history image opens and finishes entering the preview')
     assert.deepEqual(details(), ['image'])
     await click('.image-preview-panel .workspace-side-panel-dismiss')
     await until(async () => !await visible('.image-preview-panel'), 'history image preview closes')
@@ -2872,28 +2913,42 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const wheelUp = () => cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: -10000 })
     await wheelUp()
     await until(() => earlierReads(other.id) === 1 && findText(viewport + ' p', '历史回答 65'), 'upward wheel on a short page')
-    for (const [turn, count] of [[65, 2], [33, 3]]) {
+    const historyOffset = (turn) => evaluate((s, text) => [...document.querySelectorAll(s + ' p')]
+      .find(p => p.textContent === text)?.getBoundingClientRect().top, viewport, '历史回答 ' + turn)
+    earlierPage = Promise.withResolvers()
+    failEarlierPage = true
+    await wheelUp()
+    await until(() => earlierReads(other.id) === 2, 'second older page request fails')
+    await until(() => evaluate(s => document.querySelector(s).scrollTop === 0, viewport), 'upward wheel reaches the top')
+    const beforeFailure = await historyOffset(65)
+    assert.ok(Number.isFinite(beforeFailure), 'the current top turn is mounted before the failed page')
+    earlierPage.resolve()
+    await until(() => notifications.some(notification => notification.title === '无法加载更早的消息'),
+      'history failure explains that loading can be retried')
+    assert.ok(Math.abs(await historyOffset(65) - beforeFailure) < 6, 'failed history loading keeps the current anchor')
+    assert.equal(await earlierReads(other.id), 2)
+    assert.ok(await findText(viewport + ' p', '历史回答 97'), 'the current page remains visible after failure')
+
+    for (const [turn, count] of [[65, 3], [33, 4]]) {
       earlierPage = Promise.withResolvers()
       await wheelUp()
       await until(() => earlierReads(other.id) === count, 'load the preceding page once')
-      const offset = () => evaluate((s, text) => [...document.querySelectorAll(s + ' p')]
-        .find(p => p.textContent === text)?.getBoundingClientRect().top, viewport, '历史回答 ' + turn)
-      await until(async () => Number.isFinite(await offset()), 'top turn is mounted')
-      const before = await offset()
+      await until(async () => Number.isFinite(await historyOffset(turn)), 'top turn is mounted')
+      const before = await historyOffset(turn)
       earlierPage.resolve()
       await until(() => evaluate(s => {
         const area = document.querySelector(s)
         return area.classList.contains('virtualized') && area.scrollTop > 1000 && !area.querySelector('[aria-busy="true"]')
       }, viewport), 'virtual window settles on the previous top turn')
       await screenshot('history-virtual-' + turn)
-      const after = await offset()
+      const after = await historyOffset(turn)
       assert.ok(Math.abs(after - before) < 6, 'turn ' + turn + ' moved from ' + before + ' to ' + after)
     }
     await wheelUp()
     await until(() => findText(viewport + ' p', '历史回答 1'), 'oldest turn is reachable')
     await wheelUp()
     await screenshot('history-start')
-    assert.equal(earlierReads(other.id), 3, 'no further requests at the beginning of the transcript')
+    assert.equal(earlierReads(other.id), 4, 'retry completed pagination and no further requests hit the beginning')
     assert.deepEqual(await markers(), originalMarkers, 'prepending pages preserves all marker IDs and numbering')
     const following = () => evaluate(s => {
       const area = document.querySelector(s)
@@ -2901,7 +2956,7 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     }, viewport)
     await click('.conversation-jump-latest')
     await until(async () => await following() && await findText(viewport + ' p', '历史回答 97'), 'jump back to the latest turn')
-    console.log('PASS: upward wheel on short, paginated and virtualized conversations')
+    console.log('PASS: upward wheel on short, paginated and virtualized conversations with retry')
 
     await click('.thread-row', saved.title)
     await until(async () => await following() && await findText(viewport + ' p', '重试已完成'), 'return to a paginated conversation')
@@ -2924,21 +2979,21 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     const previousReads = earlierReads(other.id)
     assert.deepEqual(await markers(), originalMarkers)
     await showFirstGroup()
-    const target = row + '[title="历史问题 4"]'
+    const target = row + '[title="历史问题 1"]'
     const targetId = await evaluate(s => document.querySelector(s).dataset.turnId, target)
     await movePointer(target)
     await click(target)
     await until(() => evaluate((s, id) => {
       const area = document.querySelector(s)
       const message = document.getElementById('message-' + id)
-      return message?.textContent.includes('历史问题 4') &&
+      return message?.textContent.includes('历史问题 1') &&
         Math.abs(message.getBoundingClientRect().top - area.getBoundingClientRect().top) < 6
     }, viewport, targetId), 'selecting an unloaded preview reaches the exact user message')
     await screenshot('history-timeline-jump')
     assert.equal(earlierReads(other.id) - previousReads, 3)
     assert.deepEqual(await markers(), originalMarkers)
     assert.ok(await visible(capsule + ':first-child[aria-current="location"]'))
-    console.log('PASS: timeline previews are available on open, stay stable and navigate across history pages')
+    console.log('PASS: timeline previews stay stable, retry and jump to the oldest timeline turn')
   }
 
   async function recoveryScenario() {
@@ -3101,12 +3156,59 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
   }
 
   async function backgroundTasksScenario() {
-    await cdp('Emulation.setEmulatedMedia', { features: [
-      { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'no-preference' }
-    ] })
+    const setMotion = async (value) => {
+      await cdp('Emulation.setEmulatedMedia', { features: [
+        { name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value }
+      ] })
+      await until(() => evaluate(mode => matchMedia(`(prefers-reduced-motion: ${mode})`).matches, value),
+        `prefers-reduced-motion ${value}`)
+    }
+    await setMotion('no-preference')
     const bar = '.background-tasks-trigger'
+    const barRoot = '.background-tasks'
     const popover = '.background-tasks-popover'
     const barText = () => evaluate(s => document.querySelector(s)?.innerText.replace(/\s+/g, ' ').trim() ?? '', bar)
+    const listRequestCount = () => requests.filter(({ method }) =>
+      method === 'schedule.list' || method === 'command.list').length
+    const motionTrace = () => evaluate(() => window.__backgroundTaskMotion ?? [])
+    const resetMotionTrace = () => evaluate(() => { window.__backgroundTaskMotion = [] })
+    const waitForMotion = async (phase, label) => {
+      await until(async () => (await motionTrace()).some(record => record.phase === phase), label)
+      return (await motionTrace()).findLast(record => record.phase === phase)
+    }
+    const transitionStyle = () => evaluate((rootSelector) => {
+      const source = document.querySelector(rootSelector)
+      if (!(source instanceof HTMLElement)) return null
+      const read = (phase) => {
+        const probe = source.cloneNode(false)
+        probe.classList.add(`background-tasks-bar-${phase}-active`)
+        probe.style.position = 'absolute'
+        probe.style.visibility = 'hidden'
+        probe.style.pointerEvents = 'none'
+        document.body.append(probe)
+        const style = getComputedStyle(probe)
+        const value = { duration: style.transitionDuration, properties: style.transitionProperty }
+        probe.remove()
+        return value
+      }
+      return { enter: read('enter'), leave: read('leave') }
+    }, barRoot)
+    const sendBackgroundTurn = async (text) => {
+      assert.equal(pendingBackgroundTurn, undefined, 'previous fixture model turn must be settled')
+      assert.equal(await evaluate(s => document.querySelector(s)?.value, selectors.composer), '',
+        'composer starts empty before a new model turn')
+      // Keep an open popover open until the turn state changes instead of
+      // dismissing it with the pointerdown that focuses the composer.
+      await evaluate(s => document.querySelector(s)?.focus(), selectors.composer)
+      await until(() => focusIs(selectors.composer), 'composer receives focus for the next turn')
+      await cdp('Input.insertText', { text })
+      await until(() => evaluate(s => !document.querySelector(s).disabled, selectors.send), 'model prompt is ready')
+      await pressKey('Enter', 'Enter', 13)
+      await until(() => Boolean(pendingBackgroundTurn), 'model turn reaches the fixture')
+      assert.match(pendingBackgroundTurn.message, new RegExp(text))
+      return pendingBackgroundTurn
+    }
+
     await until(() => visible(bar), 'background tasks trigger appears under the last turn')
     await until(async () => (await barText()).includes('等待 1 个定时任务'), 'timer count is shown below the reply')
     assert.match(await barText(), /1 个后台命令运行中/)
@@ -3129,6 +3231,23 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await layout('background tasks bar', [bar])
     await screenshot('background-tasks-bar')
 
+    const normalTransition = await transitionStyle()
+    for (const phase of ['enter', 'leave']) {
+      const style = normalTransition?.[phase]
+      assert.ok(style && style.duration.split(',').every(value => parseFloat(value) > 0),
+        `${phase} transition has a duration: ${JSON.stringify(style)}`)
+      assert.match(style.properties, /opacity/, `${phase} transition animates opacity`)
+      assert.match(style.properties, /transform/, `${phase} transition animates transform`)
+    }
+    await setMotion('reduce')
+    const reducedTransition = await transitionStyle()
+    for (const phase of ['enter', 'leave']) {
+      const style = reducedTransition?.[phase]
+      assert.ok(style && style.duration.split(',').every(value => parseFloat(value) <= 0.001),
+        `${phase} transition is disabled for reduced motion: ${JSON.stringify(style)}`)
+    }
+    await setMotion('no-preference')
+
     await click(bar)
     await until(() => visible(popover), 'background tasks popover opens')
     await until(() => findText(`${popover} .background-task-title`, '巡检构建'), 'bound schedule is listed')
@@ -3140,6 +3259,103 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     await layout('background tasks popover', [popover])
     await screenshot('background-tasks-popover')
 
+    await evaluate(() => {
+      window.__backgroundTaskMotion = []
+      const seen = new WeakMap()
+      const inspect = (node) => {
+        if (!(node instanceof Element)) return
+        const roots = node.matches('.background-tasks') ? [node] : [...node.querySelectorAll('.background-tasks')]
+        for (const root of roots) {
+          if (!(root instanceof HTMLElement)) continue
+          let phases = seen.get(root)
+          if (!phases) {
+            phases = new Set()
+            seen.set(root, phases)
+          }
+          for (const phase of ['enter', 'leave']) {
+            const className = `background-tasks-bar-${phase}-active`
+            if (!root.classList.contains(className) || phases.has(phase)) continue
+            phases.add(phase)
+            const style = getComputedStyle(root)
+            window.__backgroundTaskMotion.push({
+              phase,
+              duration: parseFloat(style.transitionDuration),
+              properties: style.transitionProperty,
+              inert: root.hasAttribute('inert'),
+              ariaHidden: root.getAttribute('aria-hidden'),
+              pointerEvents: style.pointerEvents
+            })
+          }
+        }
+      }
+      document.querySelectorAll('.background-tasks').forEach(inspect)
+      new MutationObserver(records => {
+        for (const record of records) {
+          if (record.type === 'attributes') inspect(record.target)
+          for (const node of record.addedNodes) {
+            inspect(node)
+            if (node instanceof Element) node.querySelectorAll('.background-tasks').forEach(inspect)
+          }
+        }
+      }).observe(document.documentElement, {
+        subtree: true, childList: true, attributes: true, attributeFilter: ['class']
+      })
+    })
+
+    const firstTrigger = await evaluate(s => {
+      const rect = document.querySelector(s)?.getBoundingClientRect()
+      return rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null
+    }, bar)
+    assert.ok(firstTrigger, 'background task trigger has a clickable box before the turn')
+    await resetMotionTrace()
+    await sendBackgroundTurn('核对后台任务状态条的第一轮')
+    const firstLeave = await waitForMotion('leave', 'turn start triggers the bar leave transition')
+    assert.ok(firstLeave.duration > 0, 'leave transition animates over time: ' + JSON.stringify(firstLeave))
+    assert.match(firstLeave.properties, /opacity/)
+    assert.match(firstLeave.properties, /transform/)
+    assert.equal(firstLeave.inert, true, 'leaving bar is inert immediately')
+    assert.equal(firstLeave.ariaHidden, 'true', 'leaving bar is hidden from assistive technology')
+    assert.equal(firstLeave.pointerEvents, 'none', 'leaving bar cannot receive pointer input')
+    await until(() => evaluate((selector, point) => {
+      const hit = document.elementFromPoint(point.x, point.y)
+      return !hit?.closest(selector) && !hit?.closest('.background-tasks')
+    }, bar, firstTrigger), 'hidden bar no longer hit-tests at its previous trigger')
+    await until(async () => !(await visible(bar)) && !(await visible(popover)),
+      'bar and open popover both leave when the turn starts')
+    assert.equal(await evaluate((root, panel) => Boolean(document.querySelector(root) || document.querySelector(panel)),
+      barRoot, popover), false, 'leaving bar and popover do not linger in the DOM')
+    await until(() => visible('.thread-row .thread-running-spinner'), 'sidebar marks the model turn as running')
+    await screenshot('background-tasks-turn-running')
+
+    const refreshRequests = listRequestCount()
+    const refreshResponses = backgroundListResponses
+    holdBackgroundTaskLists = true
+    backgroundSchedules[0].nextRunAt = new Date(Date.now() + 12 * 60_000).toISOString()
+    contents.send('daemon:event', { id: 0, event: 'schedule.changed', data: '' })
+    await until(() => pendingBackgroundListGates.length >= 2, 'task lists still refresh while the bar is hidden')
+    assert.equal(await visible(bar), false, 'refreshing task data does not reveal the bar during a turn')
+    holdBackgroundTaskLists = false
+    for (const gate of pendingBackgroundListGates.splice(0)) gate.resolve()
+    await until(() => backgroundListResponses >= refreshResponses + 2, 'hidden task list refresh completes')
+    assert.ok(listRequestCount() >= refreshRequests + 2)
+    await delay(30)
+    const requestsBeforeTurnEnd = listRequestCount()
+    await resetMotionTrace()
+    pendingBackgroundTurn.resolve('第一轮完成')
+    const firstEnter = await waitForMotion('enter', 'turn completion triggers the bar enter transition')
+    assert.ok(firstEnter.duration > 0, 'enter transition animates over time: ' + JSON.stringify(firstEnter))
+    assert.match(firstEnter.properties, /opacity/)
+    assert.match(firstEnter.properties, /transform/)
+    await until(() => visible(bar), 'bar returns as soon as the first turn ends')
+    await until(async () => (await barText()).includes('12 分钟后'),
+      'bar shows the task data refreshed while hidden without another request')
+    assert.match(await barText(), /1 个后台命令运行中/)
+    assert.equal(listRequestCount(), requestsBeforeTurnEnd,
+      'turn completion uses cached task data instead of waiting for another list request')
+    await screenshot('background-tasks-after-turn')
+
+    await click(bar)
+    await until(() => visible(popover), 'popover reopens after the first turn')
     contents.send('daemon:event', { id: 0, event: 'schedule.run', data: '巡检构建',
       details: { taskId: 'inspect-build', name: '巡检构建', sessionId: saved.id, phase: 'started' } })
     await until(() => visible('.thread-row .thread-running-spinner'), 'sidebar marks the scheduled conversation as running')
@@ -3150,13 +3366,45 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       `${popover} .background-task-meta`)).some(text => text.includes('正在运行')), 'popover schedule row reports the running task')
     assert.equal(await visible('.composer-caption'), false, 'scheduled run state stays out of the composer footer')
     await screenshot('background-tasks-running')
+
+    await resetMotionTrace()
+    await sendBackgroundTurn('核对定时任务运行中的第二轮')
+    const secondLeave = await waitForMotion('leave', 'next turn hides the scheduled-running bar with a transition')
+    assert.ok(secondLeave.duration > 0)
+    assert.equal(secondLeave.inert, true)
+    assert.equal(secondLeave.ariaHidden, 'true')
+    assert.equal(secondLeave.pointerEvents, 'none')
+    await until(async () => !(await visible(bar)) && !(await visible(popover)),
+      'starting the next turn hides the bar and closes its popover')
+    assert.equal(await evaluate((root, panel) => Boolean(document.querySelector(root) || document.querySelector(panel)),
+      barRoot, popover), false, 'no popover residue remains after the next turn starts')
+    assert.ok(await visible('.thread-row .thread-running-spinner'),
+      'scheduledRunning stays true while the model turn is executing')
+    assert.equal(await visible(bar), false, 'scheduledRunning cannot bypass the turn visibility rule')
+    await screenshot('background-tasks-scheduled-turn-running')
+
+    await resetMotionTrace()
+    pendingBackgroundTurn.resolve('第二轮完成')
+    const secondEnter = await waitForMotion('enter', 'second turn completion brings the bar back with a transition')
+    assert.ok(secondEnter.duration > 0)
+    assert.match(secondEnter.properties, /opacity/)
+    assert.match(secondEnter.properties, /transform/)
+    await until(async () => (await barText()).includes('定时任务「巡检构建」正在运行'),
+      'bar returns with scheduledRunning after the second turn ends')
+    assert.match(await barText(), /1 个后台命令运行中/)
+    assert.ok(await visible('.thread-row .thread-running-spinner'), 'scheduled run remains active after the user turn ends')
+    await screenshot('background-tasks-scheduled-after-turn')
+
     contents.send('daemon:event', { id: 0, event: 'schedule.run', data: '巡检构建',
       details: { taskId: 'inspect-build', name: '巡检构建', sessionId: saved.id, phase: 'finished', status: 'success' } })
     await until(async () => !(await visible('.thread-row .thread-running-spinner')), 'finished scheduled run clears the sidebar spinner')
     await until(async () => (await barText()).includes('等待 1 个定时任务'), 'status line returns to the waiting countdown')
     assert.doesNotMatch(await barText(), /正在运行/)
+    assert.match(await barText(), /12 分钟后/)
+    await click(bar)
+    await until(() => visible(popover), 'popover opens after the scheduled run settles')
     await until(async () => (await evaluate(s => [...document.querySelectorAll(s)].map(el => el.innerText),
-      `${popover} .background-task-meta`)).some(text => text.includes('37 分钟后')), 'popover schedule row returns to its countdown')
+      `${popover} .background-task-meta`)).some(text => text.includes('12 分钟后')), 'popover schedule row returns to its refreshed countdown')
 
     await click(`${popover} .background-task-action[title="暂停"]`)
     await until(() => requests.some(({ method }) => method === 'schedule.toggle'), 'pause reaches the daemon')
@@ -3165,11 +3413,17 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
     assert.equal(await visible(`${popover} .background-task-row`), true)
     await screenshot('background-tasks-after-pause')
 
+    await setMotion('reduce')
+    await resetMotionTrace()
     await click(`${popover} .background-task-action[title="停止"]`)
     await until(() => requests.some(({ method }) => method === 'command.terminate'), 'stop reaches the daemon')
+    const reducedLeave = await waitForMotion('leave', 'reduced motion removes the bar without a transition duration')
+    assert.ok(reducedLeave.duration <= 0.001,
+      'reduced motion disables the leave transition: ' + JSON.stringify(reducedLeave))
     await until(async () => !(await visible(bar)), 'indicator hides after all background tasks end')
     assert.equal(await visible(popover), false)
-    console.log('PASS: background tasks indicator, popover pause/stop controls and scheduled run running state')
+    await setMotion('no-preference')
+    console.log('PASS: background tasks visibility follows model turns, refreshes while hidden, preserves popover controls and honors motion preferences')
   }
 
   async function composerStatusScenario() {
@@ -4178,6 +4432,20 @@ async function run({ BrowserWindow, ipcMain, nativeTheme, isolated, networkAttem
       await evaluate(s => document.querySelector(s).scrollLeft > 0, imageViewport),
     'mouse wheel zooms and anchors the image in')
     const zoomedScale = await readScale()
+    const panBefore = await evaluate(s => document.querySelector(s).scrollLeft, imageViewport)
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...imagePoint, button: 'left', clickCount: 1 })
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x: imagePoint.x - 48, y: imagePoint.y, button: 'left', buttons: 1
+    })
+    await until(() => evaluate(s => document.querySelector(s).classList.contains('is-dragging'), imageViewport),
+      'zoomed image enters drag-pan mode')
+    const panAfter = await evaluate(s => document.querySelector(s).scrollLeft, imageViewport)
+    assert.ok(panAfter > panBefore + 20, 'dragging pans the zoomed image horizontally')
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', x: imagePoint.x - 48, y: imagePoint.y, button: 'left', clickCount: 1
+    })
+    await until(() => evaluate(s => !document.querySelector(s).classList.contains('is-dragging'), imageViewport),
+      'releasing the mouse ends drag-pan mode')
     await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...imagePoint, deltaX: 0, deltaY: 120 })
     await until(async () => await readScale() < zoomedScale, 'mouse wheel zooms the image out')
     await click('.image-preview-panel .workspace-side-panel-dismiss')

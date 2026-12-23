@@ -62,6 +62,36 @@ export function extractConversationTurns(messages: ChatMessage[] = [], earlier: 
   return turns
 }
 
+/**
+ * Preview rows use a short server excerpt and a signed history reference.
+ * A history reset can re-sign that reference, so fall back to the turn's
+ * stable position, timestamp and preview prefix.
+ */
+export type ConversationTurnIdentity = Pick<ConversationTurn, 'id' | 'userText' | 'timestamp'> & {
+  index?: number
+}
+
+export function sameConversationTurn(left: ConversationTurnIdentity, right: ConversationTurnIdentity): boolean {
+  if (left.id === right.id) return true
+  if (left.index !== undefined && right.index !== undefined && left.index !== right.index) return false
+  if (left.timestamp !== undefined && right.timestamp !== undefined && left.timestamp !== right.timestamp) return false
+  const leftText = left.userText.trim()
+  const rightText = right.userText.trim()
+  if (leftText === rightText) return true
+  if (!leftText || !rightText) return false
+  if (leftText.endsWith('…')) return rightText.startsWith(leftText.slice(0, -1))
+  if (rightText.endsWith('…')) return leftText.startsWith(rightText.slice(0, -1))
+  return false
+}
+
+export function findConversationTurn<T extends ConversationTurnIdentity>(
+  turns: readonly T[],
+  target: ConversationTurnIdentity
+): T | undefined {
+  return turns.find((turn) => turn.id === target.id)
+    ?? turns.find((turn) => sameConversationTurn(turn, target))
+}
+
 const TIMELINE_GROUP_SIZE = 10
 
 export interface ConversationTimelineMarker {

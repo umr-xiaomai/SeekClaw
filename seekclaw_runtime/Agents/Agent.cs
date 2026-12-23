@@ -203,6 +203,9 @@ public sealed partial class Agent(
                     contextState.Ultra?.OnSteering();
                     commandLoop.Reset();
                     ResetRepeatToolTracking(ref lastRepeatToolName, ref lastRepeatToolArgs, ref consecutiveRepeatToolCount);
+                    // Steering supersedes an output continuation even when it arrives during request preparation.
+                    truncatedSteps = 0;
+                    isContinuation = false;
                 }
                 return guidance;
             }

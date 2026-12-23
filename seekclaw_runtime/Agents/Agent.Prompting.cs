@@ -5,6 +5,7 @@ using SeekClaw.Runtime.Prompts;
 using SeekClaw.Runtime.Providers;
 using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Tools;
+using SeekClaw.Runtime.Tools.Builtin;
 using SeekClaw.Runtime.Workspaces;
 
 namespace SeekClaw.Runtime.Agents;
@@ -44,6 +45,9 @@ public sealed partial class Agent
             ProjectKinds = workspace.ProjectKinds,
             WorkspaceConfig = workspace.Config,
             CatalogTokenBudget = ContextPlanner.CatalogTokenBudget(model),
+            EnableAdditionalContextGetter = configStore.Config.Agent.EnableAdditionalContextGetter
+                && tools.Any(tool => tool is GetAdditionalContextTool),
+            InjectedAdditionalContextKeys = model.Model.InjectedAdditionalContextKeys ?? [],
         };
         var basePrompt = await promptComposer.ComposeAsync(context, ct).ConfigureAwait(false);
         return UiToolRouting.AppendInstructions(basePrompt, tools);
@@ -141,6 +145,9 @@ public sealed partial class Agent
         {
             available = available.Where(t => !t.Mutating).ToList();
         }
+
+        if (!config.EnableAdditionalContextGetter)
+            available = available.Where(tool => tool is not GetAdditionalContextTool).ToList();
 
         // The complete tool schema is part of the provider's cached prompt prefix. MCP
         // discovery order is not a semantic concern, so canonicalize it for cache stability.

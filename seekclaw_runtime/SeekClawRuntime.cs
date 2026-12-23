@@ -321,11 +321,21 @@ public sealed class SeekClawRuntime : IAsyncDisposable, IDisposable
                 additional + "\n" +
                 "They are part of the workspace. Use absolute paths when reading, searching, editing, or running commands in these folders.");
         }));
+
+        // Only optional, non-authority context is eligible for lazy loading. System,
+        // developer, permission, mode, and workspace-boundary contributions stay eager.
+        registry.RegisterAdditionalContext(new AdditionalContextDescriptor(
+            "agents_md", "Repository instructions and workspace rules from AGENTS.md.", "agents-md"));
+        registry.RegisterAdditionalContext(new AdditionalContextDescriptor(
+            "cross_session_memory", "Facts recalled from earlier conversations; these may be stale.", "cross-session-memory"));
+        registry.RegisterAdditionalContext(new AdditionalContextDescriptor(
+            "skills", "Available skill names and descriptions. Use load_skill for full skill instructions.", "skills"));
     }
 
     private void RegisterBuiltinTools()
     {
         var prompts = Prompts;
+        Tools.Register(new GetAdditionalContextTool(prompts, PromptRegistry, Workspaces, Memories));
         if (Sessions is ISessionHistoryReader reader)
         {
             // Transient specialists use memory for their own turns. A delegated

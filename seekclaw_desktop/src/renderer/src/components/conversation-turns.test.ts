@@ -3,7 +3,9 @@ import type { ChatMessage } from '../types'
 import {
   cleanMarkdownPreview,
   extractConversationTurns,
+  findConversationTurn,
   groupConversationTimeline,
+  sameConversationTurn,
   type ConversationTurn
 } from './conversation-turns'
 
@@ -139,5 +141,34 @@ describe('groupConversationTimeline', () => {
     expect(groupConversationTimeline(turns).map((marker) => [marker.heading, marker.range])).toEqual([
       ['Check audio mixing', '第 1–10 轮'], ['第 11 轮', '第 11 轮']
     ])
+  })
+})
+
+describe('timeline target resolution', () => {
+  const target: ConversationTurn = {
+    id: 'session:history:old-token',
+    index: 4,
+    userText: '请检查长会话历史分页和滚动锚点恢复。'.repeat(8) + '…',
+    assistantPreview: '',
+    timestamp: 1730455200000
+  }
+
+  it('keeps the clicked turn through re-signed history references and truncated previews', () => {
+    const reset: ConversationTurn = {
+      ...target,
+      id: 'session:history:new-token',
+      userText: '请检查长会话历史分页和滚动锚点恢复。'.repeat(8) + '完整正文继续'
+    }
+    expect(sameConversationTurn(target, reset)).toBe(true)
+    expect(findConversationTurn([reset], target)).toBe(reset)
+  })
+
+  it('prefers the exact reference and rejects a different turn at the same position', () => {
+    const exact = { ...target, timestamp: target.timestamp! + 1, userText: 'changed' }
+    const otherTime = { ...target, id: 'other-token', timestamp: target.timestamp! + 1 }
+    const otherText = { ...target, id: 'other-token', userText: '另一个完全不同的问题'.repeat(30) + '…' }
+    expect(findConversationTurn([otherTime, exact], target)).toBe(exact)
+    expect(sameConversationTurn(target, otherTime)).toBe(false)
+    expect(sameConversationTurn(target, otherText)).toBe(false)
   })
 })

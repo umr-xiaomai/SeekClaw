@@ -266,7 +266,7 @@ const liveStatus = computed(() => {
     : props.turn.process.findLast(({ message }) => message.id === props.assistantId) ?? tail
   const current = currentItem?.message
   const hasImageAttachment = Boolean(props.turn.user?.message.images?.length)
-  if (current?.errorMessage?.trim()) return null
+  if (current?.errorMessage?.trim() || current?.state === 'error') return null
   // Active operations already have dedicated rows.
   if (processSteps.value.some((step) => step.kind === 'activity'
     && step.tools.some((tool) => tool.state === 'running'))) return null
@@ -279,12 +279,14 @@ const liveStatus = computed(() => {
     return { label: heading && !/^(思考|thinking)$/i.test(heading) ? heading : '正在思考', shimmer: true }
   }
   if (batches.value.some(batch => batch.agents.some(agent => agent.live && agent.status === 'running'))) return null
+  if (props.turn.response && current?.id === props.turn.response.message.id && current.content.trim()) {
+    return { label: '正在回复', shimmer: true }
+  }
   if (hasImageAttachment) {
     const hasOutput = currentItem && (hasVisibleProcessMessage(currentItem) || currentItem.message.thinking?.trim()
       || currentItem.message.tools?.length || batches.value.some(batch => batch.messageId === currentItem.message.id))
     return hasOutput ? null : { label: '等待模型响应…', shimmer: true }
   }
-  if (props.turn.response && current?.id === props.turn.response.message.id && current.content.trim()) return null
   return { label: '正在思考', shimmer: true }
 })
 
@@ -473,7 +475,6 @@ function onToggle(event: Event): void {
       @open-diff-preview="(preview, trigger) => emit('openDiffPreview', preview, trigger)" />
     <div v-if="liveStatus" class="process-tail-status" :class="{ 'process-thinking-row': liveStatus.shimmer }"
       role="status" aria-live="polite">
-      <span v-if="liveStatus.shimmer" class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
       <span :class="{ 'thinking-shimmer': liveStatus.shimmer }">{{ liveStatus.label }}</span>
     </div>
   </div>
@@ -503,23 +504,7 @@ function onToggle(event: Event): void {
 .process-step { display: flow-root; min-width: 0; }
 .turn-response-note { margin: 4px 0 12px; color: var(--text-secondary); font-size: 14px; line-height: 1.5; }
 .process-tail-status { display: flex; align-items: center; min-height: 27px; padding: 1px 0; margin: 4px 0; color: var(--text-muted); font-size: 14px; line-height: 1.5; }
-.process-thinking-row > span:not(.thinking-dots) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thinking-dots { display: inline-flex; align-items: center; flex: none; gap: 3px; margin-right: 7px; }
-.thinking-dots i {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.3;
-  animation: thinking-dot 1.7s cubic-bezier(0.45, 0, 0.25, 1) infinite;
-}
-.thinking-dots i:nth-child(2) { animation-delay: 180ms; }
-.thinking-dots i:nth-child(3) { animation-delay: 360ms; }
-@keyframes thinking-dot {
-  0%, 62%, 100% { opacity: 0.28; transform: translateY(0) scale(0.86); }
-  28% { opacity: 0.95; transform: translateY(-2px) scale(1); }
-}
-@media (prefers-reduced-motion: reduce) { .thinking-dots { display: none; } }
+.process-thinking-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-response-host { display: flow-root; min-width: 0; }
 .collapse-wipe-host { display: flow-root; min-width: 0; }
 .collapse-wipe-host :deep(.collapse-wipe-shell) { overflow: hidden; margin-bottom: 8px; pointer-events: none; will-change: height, opacity; }

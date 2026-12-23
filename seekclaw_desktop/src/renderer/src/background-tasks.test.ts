@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  backgroundTasksBarVisible,
   backgroundTasksLabel,
   formatCountdown,
   formatRemaining,
+  isTurnExecuting,
   nextScheduleRun,
   sessionRunningCommands,
   sessionSchedules,
@@ -43,6 +45,28 @@ describe('background tasks helpers', () => {
       command({ sessionId: 'cmd-2', status: 'exited' }),
       command({ sessionId: 'cmd-3', status: 'cancelled' })
     ]).map((item) => item.sessionId)).toEqual(['cmd-1'])
+  })
+
+  it('treats active, recovering and draining turns as executing', () => {
+    expect(isTurnExecuting()).toBe(false)
+    expect(isTurnExecuting({})).toBe(false)
+    expect(isTurnExecuting({ running: false, recoveringTurn: '', queueDraining: false })).toBe(false)
+    expect(isTurnExecuting({ running: true })).toBe(true)
+    expect(isTurnExecuting({ recoveringTurn: 'turn-1' })).toBe(true)
+    expect(isTurnExecuting({ queueDraining: true })).toBe(true)
+  })
+
+  it('hides the background tasks bar while a turn is executing, including scheduled state', () => {
+    expect(backgroundTasksBarVisible({})).toBe(false)
+    expect(backgroundTasksBarVisible({ loaded: false, hasTasks: true })).toBe(false)
+    expect(backgroundTasksBarVisible({ scheduledRunning: true })).toBe(true)
+    expect(backgroundTasksBarVisible({ loaded: true, hasTasks: true })).toBe(true)
+    expect(backgroundTasksBarVisible({
+      turnExecuting: true, scheduledRunning: true, loaded: true, hasTasks: true
+    })).toBe(false)
+    expect(backgroundTasksBarVisible({
+      turnExecuting: false, scheduledRunning: true, loaded: false, hasTasks: false
+    })).toBe(true)
   })
 
   it('picks the earliest valid next run time', () => {

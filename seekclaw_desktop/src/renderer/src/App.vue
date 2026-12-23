@@ -85,7 +85,7 @@ import { clearTaskDraft, getTaskDraft, saveTaskDraft, taskDrafts, type ComposerD
 import { clearLocalInputs, copyQueuedMessage, inputKey, openLocalInputs, saveInput, saveQueue } from './local-inputs'
 import { createTurnRecovery, holdQueue, restoreQueue, type TurnSnapshot } from './turn-recovery'
 import { parseSteerStatus, settleSteer, steerConfirmationParams } from './steer-recovery'
-import { extractConversationTurns, type ConversationTurn } from './components/conversation-turns'
+import { extractConversationTurns, findConversationTurn, type ConversationTurn } from './components/conversation-turns'
 
 import ProjectPropertiesDialog from './components/ProjectPropertiesDialog.vue'
 import ServerFilePickerDialog from './components/ServerFilePickerDialog.vue'
@@ -129,6 +129,7 @@ import {
 import type { RuntimeModelCatalogItem, RuntimeProject, RuntimeSession, RuntimeSessionHeader, RuntimeWorkspace } from './app-helpers'
 import {
   applySessionMode,
+  hasOlderThreadHistory,
   invalidateThreadHistory,
   moveThreadWorkspace,
   loadOlderThreadHistory,
@@ -156,14 +157,25 @@ import {
   type PendingToolApproval
 } from './tool-approval'
 import { useSidebarVisibility } from './sidebar-expansion'
-import { approachingHistoryStart, captureHistoryPosition, createConversationScroller, historyStartInput } from './conversation-scroll'
+import {
+  approachingHistoryStart,
+  captureHistoryPosition,
+  createConversationScroller,
+  historyStartInput,
+  restoreHistoryScrollTop
+} from './conversation-scroll'
 import {
   collectMessageImageSources,
   projectConversationItems,
   projectConversationTurns
 } from './conversation-process'
 import { conversationSubAgentEmblemIndices } from './subagent-groups'
-import { computeConversationVirtualWindow, correctConversationMeasurement } from './conversation-virtual'
+import {
+  computeConversationVirtualWindow,
+  conversationItemOffset,
+  correctConversationMeasurement
+} from './conversation-virtual'
+import { isTurnExecuting } from './background-tasks'
 
 const PROJECTS_STORAGE_KEY = 'seekclaw-projects-v2'
 const IMPLICIT_DOCUMENTS_MIGRATION_KEY = 'seekclaw-projects-remove-implicit-documents-v2'
@@ -1003,6 +1015,7 @@ const backgroundTasksTarget = computed(() => {
     || acpEnabled.value || acpSwitching.value || (thread.projectId && !activeProject.value)) return undefined
   return { sessionId: thread.sessionId, scope: sessionScope(thread, activeProject.value), contextKey: thread.id }
 })
+const backgroundTasksTurnExecuting = computed(() => isTurnExecuting(activeThread.value))
 const compactSessionTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
 const sessionSpeedFormatter = new Intl.NumberFormat('en', { maximumFractionDigits: 1, useGrouping: false })
 const composerSessionStats = computed(() => {
@@ -1306,7 +1319,7 @@ const userTurns = computed<ConversationTurn[]>(() => {
 })
 
 const activeTurnId = ref<string>('')
-type TimelineJump = { threadId: string; scrollTop?: number }
+type TimelineJump = { threadId: string; turn?: ConversationTurn; scrollTop?: number }
 let timelineJump: TimelineJump | null = null
 
 function atTimelineJump(container: HTMLElement): boolean {
@@ -1341,7 +1354,15 @@ function updateActiveTurn(): void {
 watch(
   () => userTurns.value.map((t) => t.id).join(','),
   () => {
-    if (timelineJump && !userTurns.value.some((turn) => turn.id === activeTurnId.value)) timelineJump = null
+    if (timelineJump?.turn) {
+      const current = findConversationTurn(userTurns.value, timelineJump.turn)
+      if (!current) {
+        timelineJump = null
+      } else {
+        timelineJump.turn = current
+        activeTurnId.value = current.id
+      }
+    }
     void nextTick(updateActiveTurn)
   },
   { immediate: true }
@@ -1361,13 +1382,20 @@ async function handleTimelineNavigate(turn: ConversationTurn): Promise<void> {
   const thread = activeThread.value
   if (!container || !thread || conversationLoading.value) return
 
-  const jump: TimelineJump = { threadId: activeThreadId.value }
+  let targetTurn = findConversationTurn(userTurns.value, turn) ?? turn
+  const jump: TimelineJump = { threadId: activeThreadId.value, turn: targetTurn }
   timelineJump = jump
-  activeTurnId.value = turn.id
+  activeTurnId.value = targetTurn.id
   autoFollowConversation.value = false
 
   // A preview can precede the loaded transcript. Only fetch as far as the chosen turn.
-  while (thread.earlierTurns?.some(item => item.id === turn.id)) {
+  while (true) {
+    const current = findConversationTurn(userTurns.value, targetTurn)
+    if (!current) break
+    targetTurn = current
+    jump.turn = current
+    activeTurnId.value = current.id
+    if (current.index > (thread.earlierTurns?.length ?? 0)) break
     const loaded = await loadOlderMessages(thread)
     if (timelineJump !== jump || scrollArea.value !== container || thread !== activeThread.value) return
     if (!loaded) {
@@ -1377,28 +1405,39 @@ async function handleTimelineNavigate(turn: ConversationTurn): Promise<void> {
     }
   }
 
-  const targetId = 'message-' + turn.id
+  const resolved = findConversationTurn(userTurns.value, targetTurn)
+  if (resolved) {
+    targetTurn = resolved
+    jump.turn = resolved
+    activeTurnId.value = resolved.id
+  }
+  const targetId = 'message-' + targetTurn.id
   let target = document.getElementById(targetId)
   if (!target || !container.contains(target)) {
     const projected = conversationTurns.value
-    const index = projected.findIndex((item) => item.user?.message.id === turn.id)
+    const index = projected.findIndex((item) => item.user?.message.id === targetTurn.id)
     if (index < 0) {
       timelineJump = null
       updateActiveTurn()
       return
     }
     measureConversationViewport()
-    let top = conversationContentOffset.value
-    for (let i = 0; i < index; i++) {
-      top += turnHeights.get(turnViewKey(projected[i]!.id)) ?? VIRTUAL_ESTIMATED_HEIGHT
-    }
     // Update the virtual window immediately. Once its items mount and report their
     // heights, use the exact bubble position instead of the estimated offset.
-    container.scrollTo({ top, behavior: 'instant' })
-    conversationScrollTop.value = container.scrollTop
-    await nextTick()
-    if (timelineJump !== jump || scrollArea.value !== container || activeThreadId.value !== jump.threadId) return
-    target = document.getElementById(targetId)
+    for (let attempt = 0; attempt < 3 && (!target || !container.contains(target)); attempt++) {
+      const top = conversationItemOffset({
+        items: projected,
+        getHeight: (item) => turnHeights.get(turnViewKey(item.id)),
+        index,
+        contentOffsetTop: conversationContentOffset.value,
+        estimatedHeight: VIRTUAL_ESTIMATED_HEIGHT
+      })
+      container.scrollTo({ top, behavior: 'instant' })
+      conversationScrollTop.value = container.scrollTop
+      await nextTick()
+      if (timelineJump !== jump || scrollArea.value !== container || activeThreadId.value !== jump.threadId) return
+      target = document.getElementById(targetId)
+    }
   }
 
   if (!target || !container.contains(target)) {
@@ -2075,16 +2114,21 @@ async function reloadThreadSession(thread: ThreadItem, project?: ProjectItem): P
 
 const loadingOlder = shallowReactive(new Map<ThreadItem, Promise<boolean>>())
 const historyInput = historyStartInput(requestOlderMessages)
+let restoringHistoryPosition = false
+
+function canLoadOlderMessages(thread: ThreadItem | undefined): thread is ThreadItem {
+  return Boolean(thread && !thread.running && hasOlderThreadHistory(thread))
+}
 
 function requestOlderMessages(): void {
   const thread = activeThread.value
-  if (!thread?.historyHasOlder || !conversationContent.value || conversationLoading.value
+  if (!canLoadOlderMessages(thread) || !conversationContent.value || conversationLoading.value
     || sessionEdits.has(thread.id) || !daemonState.value.connected) return
   void loadOlderMessages(thread)
 }
 
 async function loadOlderMessages(thread: ThreadItem): Promise<boolean> {
-  if (thread.running || !thread.historyHasOlder) return false
+  if (!canLoadOlderMessages(thread)) return false
   const pending = loadingOlder.get(thread)
   if (pending) return pending
   const project = projects.value.find(item => item.id === thread.projectId)
@@ -2103,25 +2147,52 @@ async function prependOlderMessages(thread: ThreadItem, project?: ProjectItem): 
   const selection = conversationSelectionToken.value
   const current = () => area === scrollArea.value && thread === activeThread.value && selection === conversationSelectionToken.value
   let position: ReturnType<typeof captureHistoryPosition> | undefined
+  let restoring = false
   try {
     const loaded = await loadOlderThreadHistory(thread, sessionScope(thread, project), () => {
       // The user can keep scrolling while the page is in flight.
-      if (area && current()) position = captureHistoryPosition(area)
+      if (area && current()) {
+        position = captureHistoryPosition(area)
+        restoringHistoryPosition = true
+        restoring = true
+      }
     })
     await nextTick()
     if (loaded && area && current() && position) {
-      area.scrollTop = area.scrollHeight - position.distanceFromEnd
+      area.scrollTop = restoreHistoryScrollTop(area.scrollHeight, position.distanceFromEnd)
       conversationScrollTop.value = area.scrollTop
       await nextTick()
       if (!current()) return loaded
-      position.alignMessage()
+      const aligned = position.alignMessage()
+      const anchor = position.anchor
+      if (!aligned && anchor?.turnId) {
+        const index = conversationTurns.value.findIndex((turn) => turn.id === anchor.turnId)
+        if (index >= 0) {
+          const top = conversationItemOffset({
+            items: conversationTurns.value,
+            getHeight: (turn) => turnHeights.get(turnViewKey(turn.id)),
+            index,
+            contentOffsetTop: conversationContentOffset.value,
+            estimatedHeight: VIRTUAL_ESTIMATED_HEIGHT
+          })
+          area.scrollTo({ top: Math.max(0, top - anchor.offset), behavior: 'instant' })
+          conversationScrollTop.value = area.scrollTop
+          await nextTick()
+          if (!current()) return loaded
+          position.alignMessage()
+        }
+      }
       conversationScrollTop.value = area.scrollTop
+      restoringHistoryPosition = false
+      restoring = false
       handleConversationScroll()
     }
     return loaded
   } catch {
     if (current()) void window.seekclaw.notify?.('无法加载更早的消息', '请检查运行时连接后重试。')
     return false
+  } finally {
+    if (restoring) restoringHistoryPosition = false
   }
 }
 
@@ -2282,7 +2353,7 @@ watch([searchOpen, searchScope, () => Boolean(searchQuery.value.trim())], async 
   if (!open || scope !== 'conversation' || !hasQuery) return
   const thread = activeThread.value
   while (thread && thread === activeThread.value && searchOpen.value && searchScope.value === 'conversation'
-    && searchQuery.value.trim() && thread.historyHasOlder) {
+    && searchQuery.value.trim() && canLoadOlderMessages(thread)) {
     if (!await loadOlderMessages(thread)) break
   }
 })
@@ -2403,7 +2474,7 @@ const vMeasure = {
       const prev = turnHeights.get(binding.value)
       if (height <= 0 || (prev !== undefined && Math.abs(prev - height) < 0.5)) return
       const container = scrollArea.value
-      if (container && virtualWindow.value.active) {
+      if (container && virtualWindow.value.active && !restoringHistoryPosition) {
         const top = correctConversationMeasurement({
           items: conversationTurns.value,
           getHeight: (turn) => turnHeights.get(turnViewKey(turn.id)),
@@ -2465,7 +2536,7 @@ async function regenerateMessage(message: ChatMessage): Promise<void> {
     promptIndex = thread.messages.slice(0, index + 1).findLastIndex(
       candidate => candidate.role === 'user' && !isInternalUserMessage(candidate))
     if (promptIndex >= 0) break
-    if (!thread.historyHasOlder || !await loadOlderMessages(thread) || thread !== activeThread.value) return
+    if (!canLoadOlderMessages(thread) || !await loadOlderMessages(thread) || thread !== activeThread.value) return
   }
   const promptMessage = thread.messages[promptIndex]!
   let images: ImageAttachment[]
@@ -3412,7 +3483,8 @@ async function copyTask(thread: ThreadItem, format: 'text' | 'id'): Promise<void
     const project = projects.value.find((item) => item.id === thread.projectId)
     if (thread.projectId && !project) return
     let messages = thread.messages
-    if (thread.sessionId && (thread.running || !thread.sessionLoaded || thread.historyHasOlder))
+    if (thread.sessionId && (thread.running || !thread.sessionLoaded || thread.historyHasOlder
+      || hasOlderThreadHistory(thread)))
       messages = await readAllThreadHistory(thread, sessionScope(thread, project))
     await navigator.clipboard.writeText(messages.filter((message) => !isHiddenSystemUserMessage(message) && message.content.trim())
       .map((message) => `${message.role === 'user' ? '用户' : 'SeekClaw'}\n${message.content}`).join('\n\n'))
@@ -4504,10 +4576,12 @@ watch(theme, applyTheme)
                 <button class="secondary-button empty-state-action" @click="selectThread(activeThreadId)">重新加载</button>
               </div>
             </div>
-            <div v-else-if="activeThread && (activeThread.messages.length > 0 || activeThread.historyHasOlder)"
+            <div v-else-if="activeThread && (activeThread.messages.length > 0 || activeThread.historyHasOlder
+              || hasOlderThreadHistory(activeThread))"
               ref="conversationContent" class="conversation-content" :aria-busy="loadingOlder.has(activeThread)">
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.topPad}px` }" />
-              <div v-for="turn in virtualWindow.items" :key="turnViewKey(turn.id)" v-measure="turnViewKey(turn.id)" class="virtual-message">
+              <div v-for="turn in virtualWindow.items" :key="turnViewKey(turn.id)" :data-turn-id="turn.id"
+                v-measure="turnViewKey(turn.id)" class="virtual-message">
                 <template v-if="turn.id === conversationTurns[0]?.id">
                   <ConversationCompactionNotice v-for="row in compactionsByTurn.get(undefined)" :key="row.id"
                     :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
@@ -4534,13 +4608,14 @@ watch(theme, applyTheme)
                 <ConversationCompactionNotice v-for="row in compactionsByTurn.get(turn.id)" :key="row.id"
                   :message="row.message" :detail="row.detail" :pending="row.status === 'running' || row.status === 'cancelling'"
                   data-compaction-source="manual" />
-                <BackgroundTasksBar v-if="turn.id === conversationTurns.at(-1)?.id && backgroundTasksTarget"
-                  :session-id="backgroundTasksTarget.sessionId" :scope="backgroundTasksTarget.scope"
-                  :context-key="backgroundTasksTarget.contextKey"
-                  :scheduled-running="activeThread?.scheduledRunning === true"
-                  :running-name="activeThread?.scheduledRunName" />
               </div>
               <div v-if="virtualWindow.active" class="virtual-pad" :style="{ height: `${virtualWindow.bottomPad}px` }" />
+              <BackgroundTasksBar v-if="conversationTurns.length && backgroundTasksTarget"
+                :session-id="backgroundTasksTarget.sessionId" :scope="backgroundTasksTarget.scope"
+                :context-key="backgroundTasksTarget.contextKey"
+                :scheduled-running="activeThread?.scheduledRunning === true"
+                :running-name="activeThread?.scheduledRunName"
+                :turn-executing="backgroundTasksTurnExecuting" />
             </div>
             <div v-else-if="activeThread" class="empty-state home-welcome">
               <h1>今天从哪里开始？</h1>

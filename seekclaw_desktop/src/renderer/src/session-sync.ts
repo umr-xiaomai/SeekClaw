@@ -220,6 +220,12 @@ function clearThreadHistory(thread: ThreadItem): void {
   thread.earlierTurns = undefined
 }
 
+/** The cached cursor is authoritative if the renderer's display flag is stale. */
+export function hasOlderThreadHistory(thread: ThreadItem): boolean {
+  const cached = threadHistory.get(thread)
+  return Boolean(cached?.page.before && cached.sessionId === thread.sessionId)
+}
+
 export function invalidateThreadHistory(thread: ThreadItem, keepCount?: number): void {
   sessionReloads.delete(thread)
   clearThreadHistory(thread)
@@ -232,13 +238,13 @@ export function invalidateThreadHistory(thread: ThreadItem, keepCount?: number):
 
 export function beginThreadSessionReload(
   thread: ThreadItem, scope?: Record<string, unknown>
-): (saved?: RuntimeSessionWithUsage, history?: ThreadHistory) => boolean {
+): ((saved?: RuntimeSessionWithUsage, history?: ThreadHistory) => boolean) & { cancel(): void } {
   const reload = {}
   sessionReloads.set(thread, reload)
   const { sessionId, modelRef, reasoningLevel, stats, contextUsage, turnUsage, approvalMode } = thread
   const revision = ++modeRevision
   const tail = thread.messages.at(-1)?.id
-  return (saved, history) => {
+  const apply = ((saved, history) => {
     // Neither reloads started before this one nor responses for a superseded
     // model/session or in-flight turn may overwrite newer renderer state.
     if (sessionReloads.get(thread) !== reload || thread.running || thread.sessionId !== sessionId
@@ -301,7 +307,11 @@ export function beginThreadSessionReload(
     thread.stats = nextStats
     if (scope) attachSubAgentHistory(thread, saved, scope, (method, params) => window.seekclaw.daemon.request(method, params))
     return true
+  }) as ((saved?: RuntimeSessionWithUsage, history?: ThreadHistory) => boolean) & { cancel(): void }
+  apply.cancel = () => {
+    if (sessionReloads.get(thread) === reload) sessionReloads.delete(thread)
   }
+  return apply
 }
 
 async function requestHistory(sessionId: string, scope: Record<string, unknown>, params: {
@@ -326,16 +336,27 @@ export async function syncThreadSession(
     invalidateThreadHistory(thread)
   const cached = threadHistory.get(thread)
   const apply = beginThreadSessionReload(thread, scope)
-  let saved = await requestHistory(sessionId, scope, {
-    includeTimeline: true, ...(cached && { after: cached.page.after, version: cached.page.version })
-  })
+  let saved: RuntimeSessionWithUsage
+  try {
+    saved = await requestHistory(sessionId, scope, {
+      includeTimeline: true, ...(cached && { after: cached.page.after, version: cached.page.version })
+    })
+  } catch (error) {
+    apply.cancel()
+    throw error
+  }
   if (!saved.history) return apply(saved)
 
   let reuse = cached && !saved.history.reset ? cached : undefined
   let before = reuse ? reuse.page.before : saved.history.before
   let messages = [...(reuse?.session.messages ?? []), ...saved.messages]
   while (saved.history?.moreAfter) {
-    saved = await requestHistory(sessionId, scope, { after: saved.history.after, version: saved.history.version, includeTimeline: true })
+    try {
+      saved = await requestHistory(sessionId, scope, { after: saved.history.after, version: saved.history.version, includeTimeline: true })
+    } catch (error) {
+      apply.cancel()
+      throw error
+    }
     if (!saved.history) return apply(saved)
     if (saved.history.reset) {
       reuse = undefined
@@ -356,17 +377,30 @@ export async function loadOlderThreadHistory(
   if (!cached?.page.before || cached.sessionId !== thread.sessionId
     || cached.scopeKey !== JSON.stringify(scope) || thread.running) return false
   const apply = beginThreadSessionReload(thread, scope)
-  const saved = await requestHistory(cached.sessionId, scope, {
-    before: cached.page.before, version: cached.page.version, includeTimeline: true
-  })
-  if (!saved.history) return apply(saved)
+  let saved: RuntimeSessionWithUsage
+  try {
+    saved = await requestHistory(cached.sessionId, scope, {
+      before: cached.page.before, version: cached.page.version, includeTimeline: true
+    })
+  } catch (error) {
+    apply.cancel()
+    throw error
+  }
+  if (!saved.history) {
+    beforePrepend?.()
+    return apply(saved)
+  }
   if (saved.history.reset) {
+    beforePrepend?.()
     return apply(saved, {
       sessionId: cached.sessionId, scopeKey: cached.scopeKey, session: saved, page: saved.history,
       details: createHistoryDetails(cached.sessionId, scope)
     })
   }
-  if (saved.history.before === cached.page.before) throw new Error('会话历史游标未更新。')
+  if (saved.history.before === cached.page.before) {
+    apply.cancel()
+    throw new Error('会话历史游标未更新。')
+  }
   // Older pages may arrive after an external append. Keep our existing end
   // cursor until synchronization has read every intervening message.
   const page = { ...cached.page, before: saved.history.before, earlierTurns: undefined }

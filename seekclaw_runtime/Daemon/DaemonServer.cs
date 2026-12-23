@@ -700,6 +700,8 @@ public sealed partial class DaemonServer : IAsyncDisposable
                                 }
                             }
                             finally { _adminGate.Release(); }
+                            if (!turn.Identity.TryStartExecuting())
+                                throw new DaemonRequestException("The turn execution is no longer reserved.");
                             turn.Task = RunAdmittedTurnAsync(lease, turn, parameters, message, images, reasoningLevel, id, context, resumeGoal);
                             lease = null; // The turn owns the lease through process teardown and post-turn effects.
                             await ObserveAsync(turn.Task).ConfigureAwait(false);
@@ -713,19 +715,20 @@ public sealed partial class DaemonServer : IAsyncDisposable
                             lease?.Dispose();
                             if (turn is not null)
                             {
-                                context.ActiveTurns.TryRemove(id, out _);
+                                TryRemoveOwned(context.ActiveTurns, id, turn);
                                 if (turn.Backend == ExecutionBackend.Native)
-                                {
-                                    var turnKey = ActiveTurnKey(turn.Session.Scope, turn.Session.Header.Id);
-                                    if (_activeNativeTurns.TryGetValue(turnKey, out var registered) && ReferenceEquals(registered, turn))
-                                        _activeNativeTurns.TryRemove(turnKey, out _);
-                                }
+                                    TryRemoveOwned(_activeNativeTurns,
+                                        ActiveTurnKey(turn.Session.Scope, turn.Session.Header.Id), turn);
                                 turn.Cancellation.Dispose();
                                 if (turn.Tracking is { } tracked)
                                 {
                                     FinishTrackedTurn(tracked, "interrupted");
-                                    _trackedTurns.TryRemove(tracked.Key, out _);
-                                    tracked.Stopped.TrySetResult();
+                                    ReleaseTrackedTurn(tracked);
+                                }
+                                else
+                                {
+                                    turn.Identity.TryBeginFinalizing();
+                                    turn.Identity.TryComplete();
                                 }
                             }
                         }
@@ -875,14 +878,31 @@ public sealed partial class DaemonServer : IAsyncDisposable
                         }
 
                         var cancelParameters = Params(request);
-                        var targets = cancelParameters.ContainsKey("clientTurnId")
-                            ? _trackedTurns.TryGetValue(ResolveTurnKey(cancelParameters), out var tracked)
-                                ? new List<ActiveTurn> { tracked.Turn } : []
-                            : requestedId is { } specific
-                            ? context.ActiveTurns.Where(item => item.Key == specific).Select(item => item.Value).ToList()
-                            : context.ActiveTurns.Values
-                                .Where(turn => turn.Session.Header.Id.Equals(requestedSessionId, StringComparison.Ordinal))
+                        var requestedExecutionId = ReadExecutionId(cancelParameters);
+                        List<ActiveTurn> targets;
+                        if (cancelParameters.ContainsKey("clientTurnId"))
+                        {
+                            var key = ResolveTurnKey(cancelParameters);
+                            var tracked = requestedExecutionId is { } executionId
+                                ? FindLiveTrackedTurn(key, executionId)
+                                : _trackedTurns.GetValueOrDefault(key);
+                            targets = tracked is null ? [] : [tracked.Turn];
+                        }
+                        else if (requestedId is { } specific)
+                        {
+                            targets = context.ActiveTurns
+                                .Where(item => item.Key == specific
+                                    && (requestedExecutionId is null || item.Value.Identity.Matches(requestedExecutionId.Value)))
+                                .Select(item => item.Value)
                                 .ToList();
+                        }
+                        else
+                        {
+                            targets = context.ActiveTurns.Values
+                                .Where(turn => turn.Session.Header.Id.Equals(requestedSessionId, StringComparison.Ordinal)
+                                    && (requestedExecutionId is null || turn.Identity.Matches(requestedExecutionId.Value)))
+                                .ToList();
+                        }
                         if (targets.Count == 0)
                         {
                             await WriteAsync(context.Writer, id, "result", "no active turn", context.ConnectionCt).ConfigureAwait(false);
@@ -1753,17 +1773,23 @@ public sealed partial class DaemonServer : IAsyncDisposable
             if (tracking is not null)
                 FinishTrackedTurn(tracking, failure is not null || result?.Error is not null ? "error"
                     : result?.Cancelled == true ? "cancelled" : result?.Paused == true ? "paused" : "done");
+            var terminalDetails = tracking is null
+                ? null
+                : new JsonObject { ["executionId"] = tracking.ExecutionIdText };
 
             try
             {
                 if (failure is not null)
-                    await WriteAsync(writer, id, "error", failure.Message, connectionCt, session.Header.Id).ConfigureAwait(false);
+                    await WriteAsync(writer, id, "error", failure.Message, connectionCt, session.Header.Id,
+                        terminalDetails).ConfigureAwait(false);
                 else if (result!.Cancelled)
-                    await WriteAsync(writer, id, "cancelled", result.Text, connectionCt, session.Header.Id).ConfigureAwait(false);
+                    await WriteAsync(writer, id, "cancelled", result.Text, connectionCt, session.Header.Id,
+                        terminalDetails).ConfigureAwait(false);
                 else
                     await WriteAsync(writer, id,
                         result.Error is null ? "done" : "error",
-                        result.Error ?? result.Text, connectionCt, session.Header.Id).ConfigureAwait(false);
+                        result.Error ?? result.Text, connectionCt, session.Header.Id,
+                        terminalDetails).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
             {
@@ -2323,12 +2349,14 @@ public sealed partial class DaemonServer : IAsyncDisposable
         public AgentSession Session { get; } = session;
         public WorkspaceInfo Workspace { get; } = workspace;
         public CancellationTokenSource Cancellation { get; } = cancellation;
+        public ActiveTurnIdentity Identity { get; } = new();
         public AgentSteeringQueue Steering { get; } = new();
         public TrackedTurn? Tracking { get; set; }
         public Task? Task { get; set; }
 
         public void TryCancel()
         {
+            if (Identity.Phase == ActiveTurnPhase.Completed) return;
             try { Cancellation.Cancel(); }
             catch (ObjectDisposedException) { }
         }
@@ -2439,7 +2467,7 @@ public sealed partial class DaemonServer : IAsyncDisposable
         ["version"] = ProtocolVersion,
         ["transport"] = "jsonl",
         ["capabilities"] = new JsonArray(
-            "chat", "image-input", "concurrent-turns", "turn-recovery", "reasoning-level", "agent.steer", "agent.steer-receipts", "agent.cancel", "agent.approval", "user-questions", "agent.mode", "workspace", "provider",
+            "chat", "image-input", "concurrent-turns", "turn-recovery", "turn-execution-id", "reasoning-level", "agent.steer", "agent.steer-receipts", "agent.cancel", "agent.approval", "user-questions", "agent.mode", "workspace", "provider",
             "model", "mcp", "skill", "usage", "project", "session", "global-session", "memory", "doctor", "file-locks", "routing", "schedule", "factory-reset", "prompt-optimize", "config-status", "config-rebuild",
             "worktree", "command-session", "lazy-skills", "mcp-auth", "mcp-content", "subagent-lifecycle", "schedule-context", "schedule-run-events", "conversation-widgets", "desktop-browser", "session-goal", "mcp-tool-search", "ssh"),
         ["methods"] = new JsonArray(

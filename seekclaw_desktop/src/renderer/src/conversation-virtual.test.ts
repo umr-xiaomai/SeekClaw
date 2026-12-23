@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { computeConversationVirtualWindow, correctConversationMeasurement } from './conversation-virtual'
+import {
+  computeConversationVirtualWindow,
+  conversationItemOffset,
+  correctConversationMeasurement
+} from './conversation-virtual'
 
 function setup() {
   const items = Array.from({ length: 100 }, (_, index) => `turn-${index}`)
@@ -88,5 +92,14 @@ describe('conversation turn virtualization', () => {
     expect(correctConversationMeasurement({ ...options, measuredIndex: -1, height: 50, following: false })).toBe(6000)
     expect(correctConversationMeasurement({ ...options, measuredIndex: 100, height: 50, following: false })).toBe(6000)
     expect(correctConversationMeasurement({ ...options, measuredIndex: 0, height: 0, following: false })).toBe(6000)
+  })
+
+  it('computes an exact coordinate for timeline navigation and unmounted anchor restoration', () => {
+    const { options, heights } = setup()
+    heights.set('turn-0', 500)
+    heights.set('turn-1', Number.NaN)
+    expect(conversationItemOffset({ ...options, index: 0, contentOffsetTop: 28 })).toBe(28)
+    expect(conversationItemOffset({ ...options, index: 2, contentOffsetTop: 28 })).toBe(28 + 500 + 120)
+    expect(conversationItemOffset({ ...options, index: 200, contentOffsetTop: 28 })).toBe(28 + 500 + 99 * 120)
   })
 })
