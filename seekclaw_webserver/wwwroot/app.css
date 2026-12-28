@@ -172,6 +172,15 @@ html.dark .site-nav, html[data-theme="dark"] .site-nav {
     object-fit: contain;
 }
 
+html.dark .brand img,
+html[data-theme="dark"] .brand img,
+html[data-bs-theme="dark"] .brand img,
+html.dark .admin-brand img,
+html[data-theme="dark"] .admin-brand img,
+html[data-bs-theme="dark"] .admin-brand img {
+    filter: brightness(0) invert(1);
+}
+
 .brand:hover {
     color: var(--vp-c-brand-1);
 }

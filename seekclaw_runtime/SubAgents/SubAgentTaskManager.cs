@@ -11,7 +11,7 @@ namespace SeekClaw.Runtime.SubAgents;
 public sealed class SubAgentTaskManager(ExecutionRecordStore records, IEventBus? events = null,
     ExecutionBackendGate? backendGate = null) : IAsyncDisposable
 {
-    internal const int DefaultConcurrentRunsPerParent = 3;
+    internal const int DefaultConcurrentRunsPerParent = 6;
     internal const int MaxConcurrentRunsPerParent = 100;
 
     private readonly ConcurrentDictionary<string, RunningTask> _running = new(StringComparer.Ordinal);

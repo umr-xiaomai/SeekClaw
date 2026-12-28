@@ -25,9 +25,9 @@ public sealed partial class DaemonServerTests
 
         var defaults = ParseData(await Call(10, "get", new() { ["id"] = session }));
         Assert.Null(defaults["sessionLimit"]);
-        Assert.Equal(3, (int?)defaults["normalLimit"]);
-        Assert.Equal(3, (int?)defaults["ultraLimit"]);
-        Assert.Equal(3, (int?)defaults["defaultLimit"]);
+        Assert.Equal(6, (int?)defaults["normalLimit"]);
+        Assert.Equal(6, (int?)defaults["ultraLimit"]);
+        Assert.Equal(6, (int?)defaults["defaultLimit"]);
         Assert.Equal(100, (int?)defaults["maxLimit"]);
         Assert.Null(defaults["globalLimit"]);
         Assert.Null(defaults["normalProviderLimit"]);
@@ -44,11 +44,11 @@ public sealed partial class DaemonServerTests
 
         var otherSnapshot = ParseData(await Call(12, "get", new() { ["id"] = other }));
         Assert.Null(otherSnapshot["sessionLimit"]);
-        Assert.Equal(3, (int?)otherSnapshot["normalLimit"]);
+        Assert.Equal(6, (int?)otherSnapshot["normalLimit"]);
         var reset = ParseData(await Call(13, "set", new() { ["id"] = session, ["limit"] = null }));
         Assert.Null(reset["sessionLimit"]);
-        Assert.Equal(3, (int?)reset["normalLimit"]);
-        Assert.Equal(3, (int?)reset["ultraLimit"]);
+        Assert.Equal(6, (int?)reset["normalLimit"]);
+        Assert.Equal(6, (int?)reset["ultraLimit"]);
 
         Assert.Equal("error", (string?)(await Call(14, "set", new() { ["id"] = session, ["limit"] = 101 }))["event"]);
         Assert.Equal("error", (string?)(await Call(15, "get", new() { ["id"] = session, ["global"] = true }))["event"]);

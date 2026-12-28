@@ -64,6 +64,7 @@ vi.mock('./browser-window.js', () => ({
     window: {
       isDestroyed: () => false,
       destroy: vi.fn(),
+      setIcon: vi.fn(),
       contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
       webContents: { send: vi.fn() }
     },
@@ -410,6 +411,20 @@ describe('conversation browser lifecycle', () => {
     dispatch(2, 'result', undefined, 'chat')
     expect(window.destroy).toHaveBeenCalledOnce()
     expect(browser.state(a, 'window').tabs).toHaveLength(0)
+    browser.dispose()
+  })
+
+  it('updates standalone window icons when the theme switches', async () => {
+    const browser = host(undefined, vi.fn(), { preload: 'preload', rendererFile: 'renderer', icon: '/icons/light.png' })
+    await browser.execute(a, 'first', { action: 'open', presentation: 'window', url: 'https://example.com' }, 'open-window')
+    const { window } = vi.mocked(createBrowserWindow).mock.results[0]!.value
+    expect(vi.mocked(createBrowserWindow).mock.calls[0]![0]).toMatchObject({ icon: '/icons/light.png' })
+
+    browser.setIcon('/icons/dark.png')
+    expect(window.setIcon).toHaveBeenCalledWith('/icons/dark.png')
+
+    await browser.execute(b, 'second', { action: 'open', presentation: 'window', url: 'https://example.com' }, 'open-window-2')
+    expect(vi.mocked(createBrowserWindow).mock.calls[1]![0]).toMatchObject({ icon: '/icons/dark.png' })
     browser.dispose()
   })
 

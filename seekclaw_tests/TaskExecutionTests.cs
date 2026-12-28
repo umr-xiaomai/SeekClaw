@@ -271,7 +271,7 @@ public sealed class TaskExecutionTests : IDisposable
             catch (SubAgentBusyException) { return false; }
         }
         var results = await Task.WhenAll(Enumerable.Range(0, 16).Select(index => Task.Run(() => Start(index))));
-        Assert.Equal(3, results.Count(x => x));
+        Assert.Equal(SubAgentTaskManager.DefaultConcurrentRunsPerParent, results.Count(x => x));
         await manager.DisposeAsync();
         Assert.All(manager.List("parent").OfType<JsonObject>(), x => Assert.Equal("cancelled", x["status"]!.GetValue<string>()));
     }

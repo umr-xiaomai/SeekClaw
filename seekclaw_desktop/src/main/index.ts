@@ -6,7 +6,8 @@ import { release } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, shell, Tray } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
-import icon from '../../resources/logo.png?asset'
+import appIconLight from '../../resources/logo.png?asset'
+import appIconDark from '../../resources/logo-white.png?asset'
 import type { AppInfo, DaemonMessage, DaemonRequestOptions, DaemonState, OpenLinkResult, RevertDiffItem, WindowMaterial } from '../shared/ipc.js'
 import { isExecutableLinkPath, resolveMarkdownLinkTarget } from '../shared/markdown-links.js'
 import { readLocalLinkPreview } from './file-preview.js'
@@ -270,6 +271,10 @@ const desktopUpdateHandoff = createDesktopUpdateHandoff({
   onError: logDesktopUpdateError
 })
 
+function currentAppIcon(): string {
+  return nativeTheme.shouldUseDarkColors ? appIconDark : appIconLight
+}
+
 function nativeWindowColors(): { background: string; titlebar: string; symbols: string } {
   const dark = nativeTheme.shouldUseDarkColors
   return {
@@ -280,16 +285,23 @@ function nativeWindowColors(): { background: string; titlebar: string; symbols: 
 }
 
 function syncNativeWindowTheme(): void {
-  if (!mainWindow) return
-  const colors = nativeWindowColors()
-  if (!supportsMica) mainWindow.setBackgroundColor(colors.background)
-  if (process.platform !== 'darwin') {
-    mainWindow.setTitleBarOverlay({
-      color: supportsMica ? '#00000000' : colors.titlebar,
-      symbolColor: colors.symbols,
-      height: 46
-    })
+  const iconPath = currentAppIcon()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const colors = nativeWindowColors()
+    if (!supportsMica) mainWindow.setBackgroundColor(colors.background)
+    if (process.platform !== 'darwin') {
+      mainWindow.setTitleBarOverlay({
+        color: supportsMica ? '#00000000' : colors.titlebar,
+        symbolColor: colors.symbols,
+        height: 46
+      })
+      mainWindow.setIcon(iconPath)
+    } else if (app.dock) {
+      app.dock.setIcon(iconPath)
+    }
   }
+  tray?.setImage(iconPath)
+  conversationBrowser?.setIcon(iconPath)
 }
 
 function notificationText(message: DaemonMessage, key: string): string {
@@ -310,7 +322,7 @@ function showMainWindow(): void {
 function createTray(): void {
   if (tray) return
   try {
-    tray = new Tray(icon)
+    tray = new Tray(currentAppIcon())
     tray.setToolTip('SeekClaw')
 
     const contextMenu = Menu.buildFromTemplate([
@@ -392,7 +404,7 @@ function createWindow(): void {
     roundedCorners: true,
     hasShadow: true,
     title: 'SeekClaw',
-    icon,
+    icon: currentAppIcon(),
     titleBarStyle: 'hidden',
     titleBarOverlay: process.platform === 'darwin' ? false : {
       color: supportsMica ? '#00000000' : colors.titlebar,
@@ -452,7 +464,8 @@ function createWindow(): void {
     {
       preload: join(__dirname, '../preload/browser-window.cjs'),
       rendererFile: join(__dirname, '../renderer/index.html'),
-      rendererUrl: is.dev ? process.env.ELECTRON_RENDERER_URL : undefined
+      rendererUrl: is.dev ? process.env.ELECTRON_RENDERER_URL : undefined,
+      icon: currentAppIcon()
     },
     browserConversationActivity
   )

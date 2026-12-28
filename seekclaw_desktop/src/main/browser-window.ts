@@ -6,6 +6,7 @@ export interface BrowserWindowOptions {
   preload: string
   rendererFile: string
   rendererUrl?: string
+  icon?: string
 }
 
 interface BrowserWindowHandlers {
@@ -26,6 +27,7 @@ export function createBrowserWindow(options: BrowserWindowOptions, handlers: Bro
     minHeight: 300,
     show: false,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#181818' : '#ffffff',
+    ...(options.icon ? { icon: options.icon } : {}),
     autoHideMenuBar: true,
     webPreferences: {
       preload: options.preload,

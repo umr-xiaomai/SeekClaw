@@ -8,6 +8,7 @@ using SeekClaw.Runtime.Configuration;
 using SeekClaw.Runtime.Data;
 using SeekClaw.Runtime.Events;
 using SeekClaw.Runtime.Providers;
+using SeekClaw.Runtime.SubAgents;
 using SeekClaw.Runtime.Tools;
 using SeekClaw.Runtime.Workspaces;
 
@@ -31,7 +32,8 @@ public sealed partial class UltraDelegationTests : IDisposable
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var firstWaveEntered = Signal();
         var releaseFirstWave = Signal();
-        var firstWaveSize = Math.Min(accepted, limit ?? 3);
+        var effectiveLimit = limit ?? SubAgentTaskManager.DefaultConcurrentRunsPerParent;
+        var firstWaveSize = Math.Min(accepted, effectiveLimit);
         var childCount = 0;
         var parentCount = 0;
         var calls = Enumerable.Range(1, requested).Select(index => Invoke($"delegate-{index}", $"Inspect parser case {index}")).ToArray();
@@ -95,7 +97,7 @@ public sealed partial class UltraDelegationTests : IDisposable
 
         var parentRequests = factory.Requests.Where(request => request.ReasoningLevel == ReasoningLevel.Ultra).ToArray();
         Assert.Equal(2, parentRequests.Length);
-        Assert.Contains($"{Math.Max(10, limit ?? 3)} new sub-agents per turn and {limit ?? 3} at a time", parentRequests[0].System);
+        Assert.Contains($"{Math.Max(10, effectiveLimit)} new sub-agents per turn and {effectiveLimit} at a time", parentRequests[0].System);
         AssertPairedBatch(parentRequests[1].Messages);
         Assert.Equal(200, saved.LatestTurnUsage?.TotalInputTokens);
 
@@ -242,7 +244,7 @@ public sealed partial class UltraDelegationTests : IDisposable
         var factory = new ScriptedFactory(async (request, ct) =>
         {
             if (request.ReasoningLevel == ReasoningLevel.Ultra) return Calls(calls);
-            if (Interlocked.Increment(ref childCount) == 3) entered.TrySetResult();
+            if (Interlocked.Increment(ref childCount) == SubAgentTaskManager.DefaultConcurrentRunsPerParent) entered.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             return Reply("Unexpected");
         });
@@ -255,9 +257,9 @@ public sealed partial class UltraDelegationTests : IDisposable
         var result = await running.WaitAsync(timeout.Token);
         Assert.True(result.Cancelled);
         Assert.Null(result.Error);
-        Assert.Equal(4, factory.Requests.Count);
+        Assert.Equal(1 + SubAgentTaskManager.DefaultConcurrentRunsPerParent, factory.Requests.Count);
         var tasks = runtime.SubAgentTasks.List(parent.Header.Id);
-        Assert.Equal(3, tasks.Count);
+        Assert.Equal(SubAgentTaskManager.DefaultConcurrentRunsPerParent, tasks.Count);
         Assert.All(tasks, task => Assert.Equal("cancelled", task!["status"]!.GetValue<string>()));
         var saved = runtime.Sessions.Load(runtime.Workspace, parent.Header.Id)!;
         Assert.Equal(100, saved.LatestTurnUsage?.TotalInputTokens);

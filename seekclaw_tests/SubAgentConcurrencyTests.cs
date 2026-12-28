@@ -54,7 +54,7 @@ public sealed class SubAgentConcurrencyTests : IDisposable
             await Task.WhenAll(preparing.Task, blocked.Task).WaitAsync(ct);
             Assert.Equal(new SubAgentConcurrencySnapshot(1, 0, 1, 0), manager.GetConcurrency("parent"));
             Assert.Empty(manager.List("parent"));
-            Assert.Equal(3, manager.GetConcurrency("different-parent").Limit);
+            Assert.Equal(6, manager.GetConcurrency("different-parent").Limit);
         }
         finally
         {
@@ -91,7 +91,7 @@ public sealed class SubAgentConcurrencyTests : IDisposable
             await Hold("parent", "two", secondEntered);
             await Task.WhenAll(firstEntered.Task, secondEntered.Task).WaitAsync(ct);
             Assert.Equal(new SubAgentConcurrencySnapshot(1, 2, 0, null), manager.SetConcurrency("parent", 1));
-            Assert.Equal(3, manager.GetConcurrency("other-parent").Limit);
+            Assert.Equal(6, manager.GetConcurrency("other-parent").Limit);
             await Assert.ThrowsAsync<SubAgentBusyException>(() => Hold("parent", "three", Signal()));
             Assert.Equal("running", (string?)manager.Get("parent", "one")["status"]);
             Assert.Equal("running", (string?)manager.Get("parent", "two")["status"]);
@@ -128,10 +128,10 @@ public sealed class SubAgentConcurrencyTests : IDisposable
         {
             for (var i = 0; i < 100; i++) await Hold("parent", i, budget);
             await Assert.ThrowsAsync<SubAgentBusyException>(() => Hold("parent", 100));
-            for (var i = 0; i < 3; i++) await Hold("other", i);
-            await Assert.ThrowsAsync<SubAgentBusyException>(() => Hold("other", 3));
+            for (var i = 0; i < 6; i++) await Hold("other", i);
+            await Assert.ThrowsAsync<SubAgentBusyException>(() => Hold("other", 6));
             Assert.Equal(new SubAgentConcurrencySnapshot(100, 100, 0, 100), manager.GetConcurrency("parent"));
-            Assert.Equal(new SubAgentConcurrencySnapshot(null, 3, 0, null), manager.GetConcurrency("other"));
+            Assert.Equal(new SubAgentConcurrencySnapshot(null, 6, 0, null), manager.GetConcurrency("other"));
             await manager.CancelAsync("parent", "parent-0", ct);
             await Hold("parent", 100);
             Assert.Equal(100, manager.GetConcurrency("parent").Running);

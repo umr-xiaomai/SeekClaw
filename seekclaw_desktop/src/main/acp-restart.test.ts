@@ -45,6 +45,7 @@ vi.mock('electron', async () => {
     hide = vi.fn()
     setBackgroundMaterial = vi.fn()
     setBackgroundColor = vi.fn()
+    setIcon = vi.fn()
     isDestroyed() { return false }
     constructor() { super(); BrowserWindow.current = this }
     async loadFile(path: string) { this.webContents.mainFrame.url = pathToFileURL(path).href }
@@ -52,6 +53,7 @@ vi.mock('electron', async () => {
   class Tray extends EventEmitter {
     setToolTip() {}
     setContextMenu() {}
+    setImage() {}
     destroy() {}
   }
   return {
@@ -73,6 +75,7 @@ vi.mock('node:fs', async importOriginal => ({
 }))
 vi.mock('@electron-toolkit/utils', () => ({ electronApp: { setAppUserModelId() {} }, is: { dev: false }, optimizer: {} }))
 vi.mock('../../resources/logo.png?asset', () => ({ default: '/test/icon' }))
+vi.mock('../../resources/logo-white.png?asset', () => ({ default: '/test/icon-white' }))
 vi.mock('./desktop-paths.js', () => ({ configureDesktopPaths: () => ({}) }))
 vi.mock('./desktop-update-ipc.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('./desktop-update-ipc.js')>(),

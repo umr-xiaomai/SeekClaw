@@ -399,6 +399,15 @@ export class ConversationBrowser {
     private readonly conversationActivity = new BrowserConversationActivity()
   ) {}
 
+  setIcon(iconPath: string): void {
+    if (this.windowOptions) this.windowOptions.icon = iconPath
+    if (this.disposed) return
+    for (const owner of this.sessions.values()) {
+      const standalone = owner.standalone
+      if (standalone && !standalone.window.isDestroyed()) standalone.window.setIcon(iconPath)
+    }
+  }
+
   publishConversationActivity(sessionIds: Iterable<string>, finished = false): void {
     const changed = new Set(sessionIds)
     for (const owner of this.sessions.values()) {

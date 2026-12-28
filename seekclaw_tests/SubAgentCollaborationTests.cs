@@ -816,9 +816,9 @@ public sealed class SubAgentCollaborationTests : IDisposable
         await everyoneDecided.Task.WaitAsync(timeout.Token);
         finishPreparation.SetResult();
         var results = await Task.WhenAll(attempts).WaitAsync(timeout.Token);
-        Assert.Equal(3, results.Count(result => result is null));
+        Assert.Equal(SubAgentTaskManager.DefaultConcurrentRunsPerParent, results.Count(result => result is null));
         Assert.All(results.OfType<string>(), reason => Assert.Contains("parent session", reason));
-        Assert.Equal(3, records.List("subagent").Count);
+        Assert.Equal(SubAgentTaskManager.DefaultConcurrentRunsPerParent, records.List("subagent").Count);
     }
 
     [Fact]
@@ -862,9 +862,11 @@ public sealed class SubAgentCollaborationTests : IDisposable
         Assert.Equal("other/former", (string?)Assert.Single(resumed["runs"]!.AsArray())!["model"]);
         var other = await runner.StartAsync(new("researcher", "Non-Ultra cross-provider route", "other/available"), resumeContext, timeout.Token);
         Assert.Equal("other/available", (string?)other["model"]);
+        for (var i = 0; i < SubAgentTaskManager.DefaultConcurrentRunsPerParent - 3; i++)
+            await runner.StartAsync(new("researcher", "Fill parent session slots", "test/model"), resumeContext, timeout.Token);
         var busy = await Assert.ThrowsAsync<SubAgentBusyException>(() =>
-            runner.StartAsync(new("researcher", "Fourth in same parent"), ultra, timeout.Token));
-        Assert.Contains("parent session is busy (3", busy.Message);
+            runner.StartAsync(new("researcher", "Overflow in same parent"), ultra, timeout.Token));
+        Assert.Contains($"parent session is busy ({SubAgentTaskManager.DefaultConcurrentRunsPerParent}", busy.Message);
         blocked.SetResult();
     }
 
